@@ -1,13 +1,14 @@
 //! 离线静态表面虚拟光照贴图（Surface Tangent-Plane SpatialHash 8×8 Tile Virtual Lightmap）原生烘焙模块
 //!
-//! 高层架构思路启发自 `johanholwerda/virtualLightmaps`（空间哈希光照砖块与 Radiance Cache 自举多跳概念），
-//! 面向 Bevy Meshlet 管线独立从零实现并针对低功耗 GPU 优化：
-//! 1. 无需第二套 UV（UV2），直接按世界坐标 + 6 主法线方向 + 深度切片 `w_slice` 组织 8×8 表面砖块（Tile），与 Meshlet 多级 LOD 完全解耦；
+//! 高层思路（空间哈希光照砖块与 Radiance Cache 自举多跳）受 `johanholwerda/virtualLightmaps` 启发；
+//! 砖块键的哈希构造（整数哈希原语与键/槽位组合形式）与其 `getTileKey` 相同，见 tools/makemeshlet/README.md §6。
+//! 本实现面向 Bevy Meshlet 管线编写，并针对低功耗 GPU 优化：
+//! 1. 无需第二套 UV（UV2），直接按世界坐标 + 6 主法线方向 + 深度切片 `w_slice` 组织 8×8 表面砖块（Tile），与 Meshlet 多级 LOD 基本解耦（世界空间寻址）；
 //! 2. 离线计算：
 //!    - `A` 通道：主平行光（Sun）软阴影可见度（Shadow Mask，0..=1），使运行时可关闭所有静态物体实时阴影投射，仅保留动态角色实时阴影；
 //!    - `RGB` 通道：静态局部光（Point / Spot）直接阴影漫反射 + 太阳/局部光/HDRI 天光的多次反弹间接漫反射（GI，已预除 PI）；
-//! 3. 切平面 3×3 边缘保持双边滤波 + 砖块内空纹素形态学膨胀 + 10×10 带 1px 跨邻块边界硬件 2D `Rgba16Float` 图集打包，
-//!    保证运行时仅需 1 次 SSBO 哈希查找 + 1 次硬件 `textureSampleLevel` 即可完成无缝双线性插值。
+//! 3. 切平面 3×3 法线感知平滑（仅 RGB）+ 砖块内空纹素形态学膨胀 + 10×10 带 1px 跨邻块边界硬件 2D `Rgba16Float` 图集打包，
+//!    运行时典型路径为 1 次 SSBO 哈希查找 + 1 次硬件 `textureSampleLevel` 即可完成无缝双线性插值（未命中时会回退查找，见 `virtual_lightmap.wesl`）。
 
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_4, PI, TAU};
@@ -234,7 +235,7 @@ pub fn estimate_gltf_image_avg_linear_rgb(data: &gltf::image::Data) -> [f32; 3] 
 }
 
 // ============================================================================
-// 共享空间哈希函数（与 virtual_lightmap.wesl 保持位级完全一致）
+// 共享空间哈希函数（与 virtual_lightmap.wesl 保持位级完全一致；砖块键的构造与原项目 getTileKey 相同，见 README §6）
 // ============================================================================
 
 #[inline]
@@ -1463,7 +1464,7 @@ fn fetch_texel_in_neighborhood<'a>(
     Some(&tile_list[idx].texels[ly * 8 + lx])
 }
 
-/// 切平面 3×3 边缘保持双边滤波（仅对间接光 RGB 平滑，太阳阴影 A 仅做极轻微平滑以保持锐利边缘）
+/// 切平面 3×3 法线感知平滑（仅对 RGB 平滑；太阳阴影 A 不做滤波，以保持阴影边缘）
 fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mut [TileData]) {
     let n_tiles = tile_list.len();
     let pool = AsyncComputeTaskPool::get();
@@ -2087,7 +2088,7 @@ pub fn bake_and_save_vlm(
     }
 
     // ------------------------------------------------------------------------
-    // Pass 3: 切平面双边降噪 + 空纹素形态学膨胀
+    // Pass 3: 切平面 3×3 法线感知平滑 + 空纹素形态学膨胀
     // ------------------------------------------------------------------------
     let t_filter = Instant::now();
     bilateral_filter_and_dilate(&tiles_map, &mut tile_list);

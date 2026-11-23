@@ -1,7 +1,7 @@
 //! 离线 Virtual Lightmap 的 headless `wgpu` Compute Shader GPU 加速后端
 //!
 //! 仅将计算密集的 Pass 1（直接光 + 太阳软阴影）与 Pass 2（多跳间接反弹路径追踪）卸载到 GPU Compute，
-//! BVH 构建、表面体素化、3×3 双边滤波、10×10 硬件边框打包与 LZ4 压缩保持在 CPU 端执行，
+//! BVH 构建、表面体素化、3×3 法线感知平滑、10×10 硬件边框打包与 LZ4 压缩保持在 CPU 端执行，
 //! 保证与 CPU 后端输出格式 100% 一致；若环境无硬件 GPU 或超出显存/Buffer 限制，则优雅返回 `Err` 自动回退到 CPU 后端。
 
 use std::sync::mpsc;

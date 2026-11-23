@@ -22,7 +22,7 @@
    - [3.4 Virtual Lightmap (VLM) Baking](#34-virtual-lightmap-vlm-baking)
 4. [Blender Node Tags & Automatic Routing](#4-blender-node-tags--automatic-routing)
 5. [Output Directory Layout](#5-output-directory-layout)
-6. [Virtual Lightmap Conceptual Inspiration & Attribution](#6-virtual-lightmap-conceptual-inspiration--attribution)
+6. [Virtual Lightmap Reference Relationship & Implementation Notes](#6-virtual-lightmap-reference-relationship--implementation-notes)
 
 ---
 
@@ -154,7 +154,7 @@ Enabled by default in `--scene` mode, or invoked standalone via `--vlm-only`.
 | `--vlm-only` | Flag | `false` | Bake only `<stem>.vlm.bin` (implies `--scene`, skips texture export, vertex AO, and Meshlet/LOD builds). Non-destructively updates `vlm_file` in an existing `.meshlet_scene.json` if present. |
 | `--vlm-texel-size <F32>` | `f32` | `0.06` | Level 0 texel world size (meters; default `0.06 m = 6 cm`, so one `8×8` tile covers `48 cm × 48 cm`). Automatically relaxed if scene surface area or generated tile count exceeds the hardware safety budget (`240,000` tiles). |
 | `--vlm-levels <U32>` | `u32` | `2` | Number of spatial LOD levels (`1..=3`). Default `2`: fine Level 0 near camera + `2×` coarser Level 1 for distance & fallback. |
-| `--vlm-samples <U32>` | `u32` | `32` | Hemisphere path-tracing samples per active texel per bounce (paired with tangent-plane `3×3` edge-preserving bilateral filtering). |
+| `--vlm-samples <U32>` | `u32` | `32` | Hemisphere path-tracing samples per active texel per bounce (paired with a normal-aware tangent-plane `3×3` smoothing pass on RGB). |
 | `--vlm-bounces <U32>` | `u32` | `2` | Multi-bounce indirect diffuse iterations bootstrapped from the spatial-hash radiance cache (`0` bakes direct local lights & sun shadows only). |
 | `--vlm-sun-angle-deg <F32>` | `f32` | `0.8` | Primary directional sun angular half-cone radius in degrees (`> 0` casts 8 soft-shadow cone rays; `0` casts 1 hard-shadow ray). |
 | `--vlm-gi-scale <F32>` | `f32` | `1.0` | Multiplier applied to baked indirect diffuse bounce irradiance. |
@@ -203,27 +203,45 @@ out/
 
 ---
 
-## 6. Virtual Lightmap Conceptual Inspiration & Attribution
+## 6. Virtual Lightmap Reference Relationship & Implementation Notes
 
-### Conceptual Inspiration
+### 6.1 Inspiration (*Inspired by*)
 
-The **Surface Tangent-Plane SpatialHash Virtual Lightmap (VLM)** module in this tool and the companion Bevy rendering pipeline is **conceptually inspired by**:
+The **Surface Tangent-Plane SpatialHash Virtual Lightmap (VLM)** module in this tool and the companion Bevy rendering pipeline is **inspired by** the ideas and documentation of the following project, as described in its README:
 
 - **Reference Project**: [johanholwerda/virtualLightmaps — Irradiance cache with hashed lightmap tiles](https://github.com/johanholwerda/virtualLightmaps) by Johan Holwerda.
-- **High-Level Ideas**: Eliminating traditional secondary lightmap UVs (UV2) by indexing compact `8×8` lightmap tiles through an open-addressing world-space spatial hash table, and bootstrapping multi-bounce indirect lighting by querying the spatial hash table itself as a radiance cache.
+- **Ideas taken from the reference**: indexing compact `8×8` lightmap tiles with open-addressing hashing; using the hash structure itself as a radiance cache to bootstrap multi-bounce indirect light; choosing texel density by distance (LOD).
 
-### Independent Clean-Room Implementation
+### 6.2 Shared Elements (Disclosed)
 
-All code in this repository—including the offline Rust baker (`tools/makemeshlet/src/vlm_baker.rs`), the headless `wgpu` compute backend (`tools/makemeshlet/src/vlm_gpu.rs`, `vlm_bake.wgsl`), the `BVVLM001` compressed binary format, and the Bevy runtime sampling pipeline (`crates/bevy_pbr/src/light_probe/virtual_lightmap.rs`, `virtual_lightmap.wesl`)—was designed and written independently from scratch for Bevy's Meshlet renderer. **No source code was copied or directly ported from the reference repository** (underlying integer hashing uses standard public-domain Thomas Wang and PCG hash primitives). In addition, this implementation introduces several independent architectural extensions tailored for offline static baking and low-power GPUs:
+- **Tile-key hashing**: the integer hash primitives (Thomas Wang-style mixing and PCG), and the way the tile key and probe slot are composed, match the reference's `getTileKey`. The primitives are public algorithms; the composition follows the reference.
+- **Tile granularity**: 8×8 texels per tile, the same as the reference.
+
+### 6.3 Architectural Differences
+
+The two projects have different goals and different indexing schemes:
+
+| Aspect | Reference `johanholwerda/virtualLightmaps` | This Tool (`makemeshlet` + `bevy_pbr` VLM) |
+| --- | --- | --- |
+| **Scope & Purpose** | **Real-time, view-dependent** virtual lightmap cache for what a single camera sees (and has recently seen); cannot be reused directly by a second camera looking elsewhere | **Offline, scene-wide (view-independent)** static lightmap baked once for the entire scene and directly sampleable from any camera or viewpoint |
+| **UV Dependency** | **Reads the mesh's existing lightmap UV channel** (`aUV0`, exported by the asset pipeline) to define chart identities; primitives without UVs use 6 cube faces | **No UV2 at runtime**: surface tiles are indexed in **3D world space** by **6 primary-axis tangent planes + depth slices (`w_slice`)** through open-addressing hashing |
+| **Update Lifecycle** | Dynamically allocated, updated, and evicted per camera view at runtime | Pre-baked offline via GPU Compute / CPU path tracing into a read-only `.vlm.bin` (`BVVLM001` + LZ4) asset |
+
+> **Note on offline UV unwrapping (untested).**  
+> The reference author suggests unwrapping lightmap UVs and path tracing per texel, which is a reasonable offline approach for conventional `Mesh3d` scenes. Our runtime samples a world-space hash and needs no UV2, so we chose an addressing scheme that is independent of LOD. Introducing an unwrap such as `xAtlas` at bake time would still have to handle seams on coarse Meshlet LODs: Bevy's Meshlet simplification currently weights only normals, so UV0 already crosses seams there. We have not measured this on a large scene.
+
+### 6.4 Extensions & Implementation
+
+This tool does not copy the reference's source code. The offline baker, headless `wgpu` compute backend, `BVVLM001` format, and the Bevy runtime sampling path (`crates/bevy_pbr/src/light_probe/virtual_lightmap.rs`, `virtual_lightmap.wesl`) are written for Bevy's Meshlet pipeline. Key extensions include:
 
 - 6-axis surface tangent-plane rasterization with depth slicing (`w_slice`), outermost-shell filtering for high-poly 3D relief meshes, and cross-slice surface promotion;
-- `10×10` physical atlas tiles (8×8 core + 1px cross-tile neighbor border) packed into a hardware bilinearly filterable `Rgba16Float` 2D texture atlas;
+- `10×10` physical atlas tiles (`8×8` core + `1px` cross-tile neighbor border) packed into a hardware bilinearly filterable `Rgba16Float` 2D texture atlas;
 - Joint 4-channel encoding of static local-light + multi-bounce indirect diffuse irradiance (`RGB`) and primary directional sun soft-shadow visibility (`A`);
 - Dual triangle storage-buffer splitting and TDR-safe chunked GPU dispatch respecting DX12's 512 MB single storage-buffer limit.
 
-### Attribution & License Status
+### 6.5 License & Authorization Status
 
-> [!NOTE]
-> At the time of writing, the reference repository [`johanholwerda/virtualLightmaps`](https://github.com/johanholwerda/virtualLightmaps) does not declare an explicit open-source license on GitHub.
->
-> This VLM implementation inspired by high-level conceptual inspiration and is written independently (not a derivative work of the reference source code), out of respect for the original author's research contribution, the maintainer has reached out to Johan Holwerda via X / Twitter to acknowledge the inspiration and confirm preferred attribution/licensing terms. This notice will be updated once a response is received.
+- This tool is part of the Bevy open-source project and is released under `MIT OR Apache-2.0` (see `Cargo.toml` and the `LICENSE-MIT` / `LICENSE-APACHE` files at the repository root).
+- As of 2026-11-23, the reference repository [johanholwerda/virtualLightmaps](https://github.com/johanholwerda/virtualLightmaps) declares no open-source license.
+- In a public reply, the original author Johan Holwerda clarified the architectural differences between the two implementations. The reply does not grant permission for code reuse, licensing, or attribution, so this section describes the reference relationship as-is and is not a license grant for the reference's code.
+- If the original author requests changes, we will revise or remove the affected parts and update this section.

@@ -115,7 +115,7 @@ struct Args {
     #[arg(long, default_value_t = 2)]
     vlm_levels: u32,
 
-    /// VLM 每有效纹素的半球路径追踪采样数（默认 32，配合 3x3 切平面双边降噪）
+    /// VLM 每有效纹素的半球路径追踪采样数（默认 32，配合 3x3 切平面法线感知平滑）
     #[arg(long, default_value_t = 32)]
     vlm_samples: u32,
 

@@ -22,7 +22,7 @@
    - [3.4 Virtual Lightmap（VLM）光照贴图烘焙参数](#34-virtual-lightmapvlm光照贴图烘焙参数)
 4. [Blender 节点角标与自动分流规则](#4-blender-节点角标与自动分流规则)
 5. [输出目录结构](#5-输出目录结构)
-6. [Virtual Lightmap 技术思路来源与授权状态说明](#6-virtual-lightmap-技术思路来源与授权状态说明)
+6. [Virtual Lightmap 参考关系与实现说明](#6-virtual-lightmap-参考关系与实现说明)
 
 ---
 
@@ -155,7 +155,7 @@ cargo build --release --package makemeshlet
 | `--vlm-only` | Flag | `false` | 仅烘焙 `<stem>.vlm.bin`，自动隐含 `--scene` 并关闭贴图导出、逐顶点 AO 与 Meshlet/LOD 构建；若输出目录已有 `.meshlet_scene.json`，仅无损更新其 `vlm_file` 字段。 |
 | `--vlm-texel-size <F32>` | `f32` | `0.06` | Level 0 单纹素物理尺寸（米，默认 `0.06 m = 6 cm`，单个 `8×8` 砖块覆盖 `48 cm × 48 cm`）。当场景静态总表面积或实际体素化砖块数超出硬件安全上限（`240,000` 砖块）时，工具会自动按比例放宽实际 `texel_size`。 |
 | `--vlm-levels <U32>` | `u32` | `2` | 空间多级 LOD 层数（有效范围 `1..=3`）。默认 `2` 层：Level 0 近景精细采样 + Level 1（`2×` 纹素尺寸）远景与兜底回退。 |
-| `--vlm-samples <U32>` | `u32` | `32` | 每个有效纹素在单次间接反弹中的半球路径追踪采样数（配合离线切平面 `3×3` 边缘保持双边降噪）。 |
+| `--vlm-samples <U32>` | `u32` | `32` | 每个有效纹素在单次间接反弹中的半球路径追踪采样数（配合切平面 `3×3` 法线感知平滑，仅作用于 RGB）。 |
 | `--vlm-bounces <U32>` | `u32` | `2` | 基于空间哈希缓存自举的多跳间接漫反射迭代次数（`0` 表示仅烘焙直接局部光与太阳软阴影，不计算间接反弹）。 |
 | `--vlm-sun-angle-deg <F32>` | `f32` | `0.8` | 主平行光（Sun）软阴影视锥角半径（度）。`> 0` 时发射 8 条锥形软阴影射线，`0` 时退化为单条硬阴影射线。 |
 | `--vlm-gi-scale <F32>` | `f32` | `1.0` | 间接漫反射反弹强度倍率。 |
@@ -204,27 +204,45 @@ out/
 
 ---
 
-## 6. Virtual Lightmap 技术思路来源与授权状态说明
+## 6. Virtual Lightmap 参考关系与实现说明
 
-### 思路来源与致谢
+### 6.1 思路来源（Inspired by）
 
-本工具及配套 Bevy 渲染管线中的 **Surface Tangent-Plane SpatialHash Virtual Lightmap（VLM）** 模块，在高层架构思路上受到以下研究项目的启发：
+本工具及配套 Bevy 渲染管线中的 **Surface Tangent-Plane SpatialHash Virtual Lightmap（VLM）** 模块，受到以下项目及其 README 与文档中所述思路的启发：
 
 - **参考项目**：[johanholwerda/virtualLightmaps — Irradiance cache with hashed lightmap tiles](https://github.com/johanholwerda/virtualLightmaps)（作者：Johan Holwerda）
-- **受到启发的核心思路**：摆脱传统手工/自动展开的第二套光照 UV（UV2），直接以世界空间坐标与法向构建开放寻址空间哈希表来索引紧凑的 `8×8` 光照贴图砖块（Hashed Lightmap Tiles），并在多跳间接光照计算阶段复用该空间哈希结构本身作为 Radiance Cache 进行自举迭代。
+- **受启发的思路**：用开放寻址哈希表索引紧凑的 8×8 光照砖块；哈希结构本身充当 Radiance Cache，用于多跳间接光自举；按距离选择不同的纹素密度（LOD）。
 
-### 独立实现说明（Independent Clean-Room Implementation）
+### 6.2 相同之处（如实披露）
 
-本仓库中的所有相关代码——包括离线 Rust 烘焙器（`tools/makemeshlet/src/vlm_baker.rs`）、headless `wgpu` Compute Shader 加速后端（`tools/makemeshlet/src/vlm_gpu.rs`、`vlm_bake.wgsl`）、`BVVLM001` 二进制压缩格式以及 Bevy 运行时采样管线（`crates/bevy_pbr/src/light_probe/virtual_lightmap.rs`、`virtual_lightmap.wesl`）——均面向 Bevy Meshlet 渲染架构独立设计与从零编写，**未直接使用、复制或逐行移植原仓库的源代码**（底层哈希函数仅采用公开通用的 Thomas Wang 与 PCG 整数哈希原语）。同时，本实现针对 Bevy 离线静态烘焙与低功耗 GPU 运行时需求进行了多项独立扩展设计：
+- **砖块键的哈希构造**：整数哈希原语（Thomas Wang 风格混洗与 PCG），以及键与探测槽位的组合形式，与原项目的 `getTileKey` 相同。这些原语是公开算法，但组合方式沿用了原项目。
+- **砖块粒度**：同为 8×8 texel。
+
+### 6.3 实现差异
+
+两个项目的目标与索引方式不同：
+
+| 维度 | 原项目 `johanholwerda/virtualLightmaps` | 本项目 `makemeshlet` + `bevy_pbr` VLM |
+| --- | --- | --- |
+| **定位与作用域** | **实时、面向单个相机视角（View-Dependent）**的动态虚拟光照缓存，仅光照当前相机所见及近期看过的区域（不可直接复用于看向他处的第二台相机） | **离线、面向整个静态场景（Scene-Wide / View-Independent）**的预烘焙静态光照贴图，任意相机与多视角均可直接采样 |
+| **UV 依赖** | **读取资产已有的 Lightmap UV**（`aUV0`，由资产流程导出）作为 chart 标识；无 UV 的图元使用 6 个立方体面 | **运行时不依赖 UV2**：以世界空间的 **6 主轴法向切平面 + 深度切片 `w_slice`** 作为砖块坐标，通过开放寻址哈希索引 |
+| **更新方式** | 运行时按相机视角动态分配、更新与淘汰砖块 | 离线一次性 GPU Compute / CPU 路径追踪烘焙，打包为只读 `.vlm.bin`（`BVVLM001` + LZ4） |
+
+> **关于离线 UV 展开的说明（未经测试）**  
+> 原作者建议对 Lightmap UV 做展开后逐像素路径追踪，这对常规 `Mesh3d` 场景是可行的离线方案。本项目的运行时采样基于世界空间哈希，不需要 UV2，因此采用了与 LOD 无关的寻址方式。若在烘焙阶段引入 `xAtlas` 等展开工具，仍需处理 Meshlet 粗 LOD 上的切缝问题：当前 Bevy 的 Meshlet 简化只把法线作为属性参与计算，UV0 已经会跨缝。这一点我们尚未在大场景上测量。
+
+### 6.4 本项目的扩展与实现
+
+本工具并非原样复制原项目代码。离线烘焙器、headless `wgpu` 计算后端、`BVVLM001` 文件格式以及 Bevy 运行时采样路径（`crates/bevy_pbr/src/light_probe/virtual_lightmap.rs`、`virtual_lightmap.wesl`）均针对 Bevy Meshlet 管线编写。主要扩展包括：
 
 - 6 主轴法向切平面 + 深度切片（`w_slice`）表面光栅化，以及面向高模 3D 浮雕网格的最外层表皮择优与跨切片提升机制；
 - 带 1px 跨邻块无缝边框的 `10×10` 物理砖块与硬件双线性 `Rgba16Float` 2D 图集打包；
 - `RGB`（局部光阴影漫反射 + 多跳间接 GI）与 `A`（主平行光软阴影遮罩 Shadow Mask）四通道联合编码；
 - 适配 DX12 512 MB 单 Storage Buffer 上限的双三角形分片缓冲与分批提交调度。
 
-### 原项目许可证与沟通状态（Attribution & License Status）
+### 6.5 许可与授权状态
 
-> [!NOTE]
-> 截至本文档编写时，原参考仓库 [`johanholwerda/virtualLightmaps`](https://github.com/johanholwerda/virtualLightmaps) 尚未在其 GitHub 页面明确声明开源许可证（License）。
->
-> 本模块借鉴其高层架构思路并重新实现。出于对原作者原创研究贡献的尊重，维护者已通过公开社交渠道（X / Twitter）主动联系原作者 Johan Holwerda 说明致谢与参考关系，并同步确认署名与许可意愿。后续将根据原作者的回复及时更新本节说明。
+- 本工具是 Bevy 开源项目的一部分，随 Bevy 以 `MIT OR Apache-2.0` 发布（见 `Cargo.toml` 与仓库根目录的 `LICENSE-MIT`、`LICENSE-APACHE`）。
+- 截至 2026-11-23，参考仓库 [johanholwerda/virtualLightmaps](https://github.com/johanholwerda/virtualLightmaps) 未声明开源许可证。
+- 原作者 Johan Holwerda 在公开回复中澄清了两种实现的架构差异，但未就代码复用、许可或署名作出明确授权。因此本节只如实说明参考关系，不构成对原项目代码的授权或许可声明。
+- 若原作者提出要求，我们将修改或移除相关实现，并更新本节。
