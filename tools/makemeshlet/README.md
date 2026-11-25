@@ -243,6 +243,6 @@ out/
 ### 6.5 许可与授权状态
 
 - 本工具是 Bevy 开源项目的一部分，随 Bevy 以 `MIT OR Apache-2.0` 发布（见 `Cargo.toml` 与仓库根目录的 `LICENSE-MIT`、`LICENSE-APACHE`）。
-- 截至 2026-11-23，参考仓库 [johanholwerda/virtualLightmaps](https://github.com/johanholwerda/virtualLightmaps) 未声明开源许可证。
-- 原作者 Johan Holwerda 在公开回复中澄清了两种实现的架构差异，但未就代码复用、许可或署名作出明确授权。因此本节只如实说明参考关系，不构成对原项目代码的授权或许可声明。
-- 若原作者提出要求，我们将修改或移除相关实现，并更新本节。
+- 截至 2026-11-24，参考仓库 [johanholwerda/virtualLightmaps](https://github.com/johanholwerda/virtualLightmaps) 本身未在 GitHub 声明开源许可证，本工具未复制其源代码。
+- 原作者 Johan Holwerda（`@JohanHolwerda`）已于 2026-11-24 在 X / Twitter 公开回复中明确同意我们在使用该思路时为其署名（原话：*"yes, please credit if you are using it."*）。本节据此正式为原作者署名致谢。
+- 若原作者后续对署名方式或相关实现提出修改要求，我们将配合调整并更新本节。

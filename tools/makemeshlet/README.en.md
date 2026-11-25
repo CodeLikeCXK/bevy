@@ -242,6 +242,6 @@ This tool does not copy the reference's source code. The offline baker, headless
 ### 6.5 License & Authorization Status
 
 - This tool is part of the Bevy open-source project and is released under `MIT OR Apache-2.0` (see `Cargo.toml` and the `LICENSE-MIT` / `LICENSE-APACHE` files at the repository root).
-- As of 2026-11-23, the reference repository [johanholwerda/virtualLightmaps](https://github.com/johanholwerda/virtualLightmaps) declares no open-source license.
-- In a public reply, the original author Johan Holwerda clarified the architectural differences between the two implementations. The reply does not grant permission for code reuse, licensing, or attribution, so this section describes the reference relationship as-is and is not a license grant for the reference's code.
-- If the original author requests changes, we will revise or remove the affected parts and update this section.
+- As of 2026-11-24, the reference repository [johanholwerda/virtualLightmaps](https://github.com/johanholwerda/virtualLightmaps) declares no open-source license on GitHub; this tool does not copy its source code.
+- On 2026-11-24, the original author Johan Holwerda (`@JohanHolwerda`) granted explicit permission in a public reply on X / Twitter to credit his idea when using it (*"yes, please credit if you are using it."*). Credit is given to Johan Holwerda accordingly in this section.
+- If the original author later requests changes to the attribution or affected parts, we will revise them and update this section.
