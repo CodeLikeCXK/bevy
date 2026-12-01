@@ -40,6 +40,20 @@ Print the built-in CLI help:
 .\target\release\makemeshlet.exe --help
 ```
 
+### 1.1 Optional GUI Frontend (`makemeshlet-gui`)
+
+If you prefer a desktop UI with drag-and-drop `.glb`/`.gltf` input, parameter presets, and live console/stage progress output without typing CLI commands, enable the `gui` feature to build both binaries:
+
+```powershell
+cargo build --release --package makemeshlet --features gui --bins
+```
+
+Keep `makemeshlet.exe` and `makemeshlet-gui.exe` in the same directory (e.g., `target\release\`) and launch:
+
+```powershell
+.\target\release\makemeshlet-gui.exe
+```
+
 > **Windows MSVC Linker Tip**: If polluted `LIB` / `INCLUDE` environment variables in your shell cause `LNK1104: cannot open file 'msvcrt.lib'`, clear them in the current terminal before building:
 > ```powershell
 > Remove-Item Env:LIB, Env:LIBPATH, Env:INCLUDE -ErrorAction SilentlyContinue

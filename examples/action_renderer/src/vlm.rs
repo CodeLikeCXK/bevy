@@ -16,14 +16,16 @@ use bevy::{
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     pbr::VirtualLightmap,
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    render::render_resource::{
+        Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+    },
 };
 use lz4_flex::frame::FrameDecoder;
 use thiserror::Error;
 
 const VLM_FILE_MAGIC: &[u8; 8] = b"BVVLM001";
-const VLM_FILE_VERSION: u32 = 1;
-const VLM_HEADER_BYTES: usize = 48;
+const VLM_V1_HEADER_BYTES: usize = 48;
+const VLM_V2_HEADER_BYTES: usize = 104;
 
 #[derive(Asset, TypePath, Clone)]
 pub struct VirtualLightmapAsset {
@@ -35,8 +37,20 @@ pub struct VirtualLightmapAsset {
     pub tiles_per_row: u32,
     pub atlas_width: u32,
     pub atlas_height: u32,
+    pub shadow_texel_size_min: f32,
+    pub shadow_level_count: u32,
+    pub shadow_table_capacity: u32,
+    pub shadow_used_tile_count: u32,
+    pub shadow_search_count: u32,
+    pub shadow_tiles_per_row: u32,
+    pub shadow_tiles_per_layer: u32,
+    pub shadow_atlas_width: u32,
+    pub shadow_atlas_height: u32,
+    pub shadow_atlas_layers: u32,
+    pub sun_dir_to_light: Vec3,
     pub tile_table: Arc<[[u32; 2]]>,
     pub atlas_image: Handle<Image>,
+    pub shadow_atlas_image: Handle<Image>,
 }
 
 #[derive(Default, TypePath)]
@@ -67,7 +81,7 @@ impl AssetLoader for VirtualLightmapLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        if bytes.len() < VLM_HEADER_BYTES {
+        if bytes.len() < VLM_V1_HEADER_BYTES {
             return Err(VirtualLightmapLoaderError::CorruptedData);
         }
         if &bytes[0..8] != VLM_FILE_MAGIC {
@@ -82,9 +96,18 @@ impl AssetLoader for VirtualLightmapLoader {
         };
 
         let version = read_u32(8);
-        if version != VLM_FILE_VERSION {
+        if version != 1 && version != 2 {
             return Err(VirtualLightmapLoaderError::UnsupportedVersion(version));
         }
+        let header_bytes = if version >= 2 {
+            if bytes.len() < VLM_V2_HEADER_BYTES {
+                return Err(VirtualLightmapLoaderError::CorruptedData);
+            }
+            VLM_V2_HEADER_BYTES
+        } else {
+            VLM_V1_HEADER_BYTES
+        };
+
         let _tile_size = read_u32(12);
         let table_capacity = read_u32(16);
         let used_tile_count = read_u32(20);
@@ -103,13 +126,82 @@ impl AssetLoader for VirtualLightmapLoader {
             return Err(VirtualLightmapLoaderError::CorruptedData);
         }
 
-        let mut decoder = FrameDecoder::new(&bytes[VLM_HEADER_BYTES..]);
-        let mut tile_table_vec = vec![[0u32; 2]; table_capacity as usize];
-        decoder.read_exact(bytemuck::cast_slice_mut(&mut tile_table_vec))?;
+        let (
+            shadow_table_capacity,
+            shadow_used_tile_count,
+            shadow_search_count,
+            shadow_tiles_per_row,
+            shadow_tiles_per_layer,
+            shadow_atlas_width,
+            shadow_atlas_height,
+            shadow_atlas_layers,
+            shadow_level_count,
+            shadow_texel_size_min,
+            sun_dir_to_light,
+        ) = if version >= 2 {
+            let s_cap = read_u32(48);
+            let s_used = read_u32(52);
+            let s_search = read_u32(56);
+            let s_tpr = read_u32(60);
+            let s_tpl = read_u32(64);
+            let s_w = read_u32(68);
+            let s_h = read_u32(72);
+            let s_layers = read_u32(76);
+            let s_levels = read_u32(80);
+            let s_texel = read_f32(84);
+            let sun_dir = Vec3::new(read_f32(88), read_f32(92), read_f32(96)).normalize_or(Vec3::Y);
+            if s_used > 0
+                && (s_cap == 0
+                    || !s_cap.is_power_of_two()
+                    || s_w == 0
+                    || s_h == 0
+                    || s_layers == 0
+                    || s_tpr == 0
+                    || s_tpl == 0)
+            {
+                return Err(VirtualLightmapLoaderError::CorruptedData);
+            }
+            (
+                if s_used > 0 { s_cap } else { 0 },
+                s_used,
+                s_search,
+                s_tpr,
+                s_tpl,
+                s_w,
+                s_h,
+                s_layers,
+                s_levels,
+                s_texel,
+                sun_dir,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, Vec3::Y)
+        };
+
+        let mut decoder = FrameDecoder::new(&bytes[header_bytes..]);
+        let total_table_len = (table_capacity as usize) + (shadow_table_capacity as usize);
+        let mut tile_table_vec = vec![[0u32; 2]; total_table_len];
+        decoder.read_exact(bytemuck::cast_slice_mut(
+            &mut tile_table_vec[..table_capacity as usize],
+        ))?;
 
         let atlas_byte_len = (atlas_width as usize) * (atlas_height as usize) * 8;
         let mut atlas_bytes = vec![0u8; atlas_byte_len];
         decoder.read_exact(&mut atlas_bytes)?;
+
+        let shadow_atlas_bytes = if shadow_used_tile_count > 0 {
+            decoder.read_exact(bytemuck::cast_slice_mut(
+                &mut tile_table_vec[table_capacity as usize..],
+            ))?;
+            let sh_len = (shadow_atlas_width as usize)
+                * (shadow_atlas_height as usize)
+                * (shadow_atlas_layers as usize);
+            let mut sh_bytes = vec![0u8; sh_len];
+            decoder.read_exact(&mut sh_bytes)?;
+            sh_bytes
+        } else {
+            vec![255u8]
+        };
 
         // 显式使用 ClampToEdge + Linear 硬件双线性采样（配合 10x10 物理砖块 1px 邻居边框实现单次无缝采样）
         let mut sampler_desc = ImageSamplerDescriptor::linear();
@@ -128,8 +220,27 @@ impl AssetLoader for VirtualLightmapLoader {
             TextureFormat::Rgba16Float,
             RenderAssetUsages::RENDER_WORLD,
         );
-        atlas_img.sampler = ImageSampler::Descriptor(sampler_desc);
+        atlas_img.sampler = ImageSampler::Descriptor(sampler_desc.clone());
         let atlas_handle = load_context.add_labeled_asset("atlas".to_string(), atlas_img);
+
+        let mut shadow_img = Image::new(
+            Extent3d {
+                width: shadow_atlas_width.max(1),
+                height: shadow_atlas_height.max(1),
+                depth_or_array_layers: shadow_atlas_layers.max(1),
+            },
+            TextureDimension::D2,
+            shadow_atlas_bytes,
+            TextureFormat::R8Unorm,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        shadow_img.texture_view_descriptor = Some(TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        shadow_img.sampler = ImageSampler::Descriptor(sampler_desc);
+        let shadow_atlas_handle =
+            load_context.add_labeled_asset("shadow_atlas".to_string(), shadow_img);
 
         Ok(VirtualLightmapAsset {
             texel_size_min,
@@ -140,8 +251,20 @@ impl AssetLoader for VirtualLightmapLoader {
             tiles_per_row,
             atlas_width,
             atlas_height,
+            shadow_texel_size_min,
+            shadow_level_count,
+            shadow_table_capacity,
+            shadow_used_tile_count,
+            shadow_search_count,
+            shadow_tiles_per_row,
+            shadow_tiles_per_layer,
+            shadow_atlas_width,
+            shadow_atlas_height,
+            shadow_atlas_layers,
+            sun_dir_to_light,
             tile_table: tile_table_vec.into(),
             atlas_image: atlas_handle,
+            shadow_atlas_image: shadow_atlas_handle,
         })
     }
 
@@ -194,6 +317,9 @@ pub struct VlmStatus {
     pub used_tiles: u32,
     pub atlas_size: UVec2,
     pub texel_size_cm: f32,
+    pub shadow_used_tiles: u32,
+    pub shadow_texel_size_cm: f32,
+    pub shadow_atlas_layers: u32,
     pub intensity: f32,
 }
 
@@ -266,20 +392,36 @@ fn activate_vlm_when_ready(
         tiles_per_row: asset.tiles_per_row,
         atlas_width: asset.atlas_width,
         atlas_height: asset.atlas_height,
+        shadow_texel_size_min: asset.shadow_texel_size_min,
+        shadow_level_count: asset.shadow_level_count,
+        shadow_table_capacity: asset.shadow_table_capacity,
+        shadow_used_tile_count: asset.shadow_used_tile_count,
+        shadow_search_count: asset.shadow_search_count,
+        shadow_tiles_per_row: asset.shadow_tiles_per_row,
+        shadow_tiles_per_layer: asset.shadow_tiles_per_layer,
+        shadow_atlas_width: asset.shadow_atlas_width,
+        shadow_atlas_height: asset.shadow_atlas_height,
+        shadow_atlas_layers: asset.shadow_atlas_layers,
+        sun_dir_to_light: asset.sun_dir_to_light,
         tile_table: Arc::clone(&asset.tile_table),
         atlas_image: asset.atlas_image.clone(),
+        shadow_atlas_image: asset.shadow_atlas_image.clone(),
         revision: runtime.revision,
     };
 
     info!(
-        "Virtual Lightmap 就绪: {} 砖块 (表长={}, max_probe={}), Atlas {}x{}, Level0={:.1}cm, levels={}",
+        "Virtual Lightmap 就绪: GI {} 砖块 (表长={}, Atlas {}x{}, Level0={:.1}cm, levels={}) | Shadow {} 砖块 ({}x{}x{}L, Level0={:.1}cm)",
         asset.used_tile_count,
         asset.table_capacity,
-        asset.search_count,
         asset.atlas_width,
         asset.atlas_height,
         asset.texel_size_min * 100.0,
-        asset.level_count
+        asset.level_count,
+        asset.shadow_used_tile_count,
+        asset.shadow_atlas_width,
+        asset.shadow_atlas_height,
+        asset.shadow_atlas_layers,
+        asset.shadow_texel_size_min * 100.0,
     );
 
     status.loaded = true;
@@ -287,6 +429,9 @@ fn activate_vlm_when_ready(
     status.used_tiles = asset.used_tile_count;
     status.atlas_size = UVec2::new(asset.atlas_width, asset.atlas_height);
     status.texel_size_cm = asset.texel_size_min * 100.0;
+    status.shadow_used_tiles = asset.shadow_used_tile_count;
+    status.shadow_texel_size_cm = asset.shadow_texel_size_min * 100.0;
+    status.shadow_atlas_layers = asset.shadow_atlas_layers;
     status.intensity = config.intensity;
 
     commands.insert_resource(resource);

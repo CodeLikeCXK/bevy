@@ -23,9 +23,12 @@ use lz4_flex::frame::FrameEncoder;
 use crate::scene::{SceneLight, SceneMaterial, SceneWorldHdri};
 
 pub const VLM_FILE_MAGIC: &[u8; 8] = b"BVVLM001";
-pub const VLM_FILE_VERSION: u32 = 1;
+pub const VLM_FILE_VERSION: u32 = 2;
 pub const VLM_TILE_SIZE: u32 = 8;
 pub const VLM_PHYSICAL_TILE_SIZE: u32 = 10; // 8x8 core + 1px border on each side
+const VLM_SHADOW_MAX_TILES_PER_SIDE: u32 = 409; // 409 * 10 = 4090 <= 4096
+const VLM_SHADOW_MAX_TILES_PER_LAYER: u32 =
+    VLM_SHADOW_MAX_TILES_PER_SIDE * VLM_SHADOW_MAX_TILES_PER_SIDE; // 167,281 tiles/layer (~15.95 MB R8Unorm)
 const VLM_W_STEP_FACTOR: f32 = 2.0;
 const LOCAL_LIGHT_SHADOW_RAYS: u32 = 6;
 
@@ -33,9 +36,9 @@ const LOCAL_LIGHT_SHADOW_RAYS: u32 = 6;
 #[derive(Debug, Clone, Copy)]
 pub struct VlmBakeConfig {
     pub enabled: bool,
-    /// Level 0 单纹素物理尺寸（米），默认 0.06m (6cm)
+    /// GI Level 0 单纹素物理尺寸（米），默认 0.06m (6cm)
     pub texel_size: f32,
-    /// 多级 LOD 层数（1..=3），默认 2（例如 6cm + 12cm）
+    /// GI 多级 LOD 层数（1..=3），默认 2（例如 6cm + 12cm）
     pub levels: u32,
     /// 每个有效纹素的半球路径追踪采样数（配合 3x3 切平面降噪）
     pub samples: u32,
@@ -49,8 +52,14 @@ pub struct VlmBakeConfig {
     pub default_sun_illuminance: f32,
     /// 导出强度 <= 0.01 的局部光兜底流明 (lm)
     pub default_point_lumens: f32,
-    /// 安全砖块总数上限（防止超大地形突破 8192px 纹理上限）
+    /// GI 层安全砖块总数上限（防止超大地形突破纹理/显存预算）
     pub max_tiles: usize,
+    /// 独立高精度太阳阴影层 Level 0 纹素物理尺寸（米，默认 0.04m = 4cm；<= 0.0 表示禁用独立阴影层）
+    pub shadow_texel_size: f32,
+    /// 独立高精度太阳阴影层 LOD 层数（1..=2，默认 1）
+    pub shadow_levels: u32,
+    /// 独立高精度太阳阴影层安全砖块上限（默认 800,000，对应 <= 5 层 4090x4090 R8Unorm ≈ 80 MB）
+    pub shadow_max_tiles: usize,
     /// 局部点/聚光灯遮挡测试终点灯具避让半径（米，默认 0.35m，避免挂灯铁艺灯笼/灯罩自身挡光形成圆点走样）
     pub local_light_clearance: f32,
     /// 局部点/聚光灯软阴影球面采样半径（米，默认 0.15m，配合 6 spp 生成柔和半影）
@@ -72,6 +81,9 @@ impl Default for VlmBakeConfig {
             default_sun_illuminance: 22000.0,
             default_point_lumens: 1600.0,
             max_tiles: 240_000,
+            shadow_texel_size: 0.04,
+            shadow_levels: 1,
+            shadow_max_tiles: 800_000,
             local_light_clearance: 0.35,
             local_light_radius: 0.15,
             use_gpu: true,
@@ -90,6 +102,11 @@ pub struct VlmBakeReport {
     pub search_count: u32,
     pub atlas_width: u32,
     pub atlas_height: u32,
+    pub shadow_effective_texel_size: f32,
+    pub shadow_used_tile_count: u32,
+    pub shadow_atlas_width: u32,
+    pub shadow_atlas_height: u32,
+    pub shadow_atlas_layers: u32,
     pub file_bytes: usize,
     pub used_gpu: bool,
 }
@@ -1090,23 +1107,198 @@ impl Default for TexelSampleData {
     }
 }
 
-/// 根据纹素聚合数据计算最终射线起跳位置与法线（对弯曲曲面做外表面投影防内陷补偿）
+/// 根据聚集的 pos_sum/norm_sum/weight/max_dir_proj 计算最终射线起跳位置与法线（对弯曲曲面做外表面投影防内陷补偿）
+#[inline]
+fn compute_surface_pos_and_normal(
+    pos_sum: [f32; 3],
+    norm_sum: [f32; 3],
+    weight: f32,
+    max_dir_proj: f32,
+    dir_id: u32,
+    texel_size: f32,
+) -> (Vec3, Vec3) {
+    let dir_vec = dir_vec_from_id(dir_id);
+    let inv_w = 1.0 / weight;
+    let mut p = Vec3::from_array(pos_sum) * inv_w;
+    let n = Vec3::from_array(norm_sum).normalize_or(dir_vec);
+    if max_dir_proj.is_finite() {
+        let proj_avg = p.dot(dir_vec);
+        let push = (max_dir_proj - proj_avg).clamp(0.0, texel_size * 2.0);
+        p += dir_vec * push;
+    }
+    (p, n)
+}
+
 #[inline]
 pub(crate) fn texel_surface_pos_and_normal(
     tx: &TexelSampleData,
     dir_id: u32,
     texel_size: f32,
 ) -> (Vec3, Vec3) {
-    let dir_vec = dir_vec_from_id(dir_id);
-    let inv_w = 1.0 / tx.weight;
-    let mut p = Vec3::from_array(tx.pos_sum) * inv_w;
-    let n = Vec3::from_array(tx.norm_sum).normalize_or(dir_vec);
-    if tx.max_dir_proj.is_finite() {
-        let proj_avg = p.dot(dir_vec);
-        let push = (tx.max_dir_proj - proj_avg).clamp(0.0, texel_size * 2.0);
-        p += dir_vec * push;
+    compute_surface_pos_and_normal(
+        tx.pos_sum,
+        tx.norm_sum,
+        tx.weight,
+        tx.max_dir_proj,
+        dir_id,
+        texel_size,
+    )
+}
+
+/// 紧凑型阴影光栅化纹素（32B，不含 GI 字段，用于低内存百万级太阳阴影体素化）
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowTexelRaster {
+    pub(crate) pos_sum: [f32; 3],
+    pub(crate) norm_sum: [f32; 3],
+    pub(crate) weight: f32,
+    pub(crate) max_dir_proj: f32,
+}
+
+impl Default for ShadowTexelRaster {
+    fn default() -> Self {
+        Self {
+            pos_sum: [0.0; 3],
+            norm_sum: [0.0; 3],
+            weight: 0.0,
+            max_dir_proj: f32::NEG_INFINITY,
+        }
     }
-    (p, n)
+}
+
+pub(crate) struct ShadowTileRaster {
+    pub(crate) texels: Box<[ShadowTexelRaster; 64]>,
+}
+
+impl ShadowTileRaster {
+    fn new() -> Self {
+        Self {
+            texels: Box::new([ShadowTexelRaster::default(); 64]),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn shadow_texel_surface_pos_and_normal(
+    tx: &ShadowTexelRaster,
+    dir_id: u32,
+    texel_size: f32,
+) -> (Vec3, Vec3) {
+    compute_surface_pos_and_normal(
+        tx.pos_sum,
+        tx.norm_sum,
+        tx.weight,
+        tx.max_dir_proj,
+        dir_id,
+        texel_size,
+    )
+}
+
+trait RasterTileStorage: Sized {
+    type Texel: Copy + Default;
+    fn new_tile(coord: TileCoord) -> Self;
+    fn texels(&self) -> &[Self::Texel; 64];
+    fn texels_mut(&mut self) -> &mut [Self::Texel; 64];
+    fn texel_weight(tx: &Self::Texel) -> f32;
+    fn texel_max_proj(tx: &Self::Texel) -> f32;
+    fn set_texel_max_proj(tx: &mut Self::Texel, proj: f32);
+    fn reset_texel(tx: &mut Self::Texel, p: Vec3, n: Vec3, proj: f32);
+    fn accumulate_texel(tx: &mut Self::Texel, p: Vec3, n: Vec3, proj: f32);
+}
+
+impl RasterTileStorage for TileData {
+    type Texel = TexelSampleData;
+    #[inline]
+    fn new_tile(coord: TileCoord) -> Self {
+        TileData::new(coord)
+    }
+    #[inline]
+    fn texels(&self) -> &[Self::Texel; 64] {
+        &self.texels
+    }
+    #[inline]
+    fn texels_mut(&mut self) -> &mut [Self::Texel; 64] {
+        &mut self.texels
+    }
+    #[inline]
+    fn texel_weight(tx: &Self::Texel) -> f32 {
+        tx.weight
+    }
+    #[inline]
+    fn texel_max_proj(tx: &Self::Texel) -> f32 {
+        tx.max_dir_proj
+    }
+    #[inline]
+    fn set_texel_max_proj(tx: &mut Self::Texel, proj: f32) {
+        tx.max_dir_proj = proj;
+    }
+    #[inline]
+    fn reset_texel(tx: &mut Self::Texel, p: Vec3, n: Vec3, proj: f32) {
+        tx.pos_sum = [p.x, p.y, p.z];
+        tx.norm_sum = [n.x, n.y, n.z];
+        tx.weight = 1.0;
+        tx.max_dir_proj = proj;
+    }
+    #[inline]
+    fn accumulate_texel(tx: &mut Self::Texel, p: Vec3, n: Vec3, proj: f32) {
+        tx.pos_sum[0] += p.x;
+        tx.pos_sum[1] += p.y;
+        tx.pos_sum[2] += p.z;
+        tx.norm_sum[0] += n.x;
+        tx.norm_sum[1] += n.y;
+        tx.norm_sum[2] += n.z;
+        tx.weight += 1.0;
+        if proj > tx.max_dir_proj {
+            tx.max_dir_proj = proj;
+        }
+    }
+}
+
+impl RasterTileStorage for ShadowTileRaster {
+    type Texel = ShadowTexelRaster;
+    #[inline]
+    fn new_tile(_coord: TileCoord) -> Self {
+        ShadowTileRaster::new()
+    }
+    #[inline]
+    fn texels(&self) -> &[Self::Texel; 64] {
+        &self.texels
+    }
+    #[inline]
+    fn texels_mut(&mut self) -> &mut [Self::Texel; 64] {
+        &mut self.texels
+    }
+    #[inline]
+    fn texel_weight(tx: &Self::Texel) -> f32 {
+        tx.weight
+    }
+    #[inline]
+    fn texel_max_proj(tx: &Self::Texel) -> f32 {
+        tx.max_dir_proj
+    }
+    #[inline]
+    fn set_texel_max_proj(tx: &mut Self::Texel, proj: f32) {
+        tx.max_dir_proj = proj;
+    }
+    #[inline]
+    fn reset_texel(tx: &mut Self::Texel, p: Vec3, n: Vec3, proj: f32) {
+        tx.pos_sum = [p.x, p.y, p.z];
+        tx.norm_sum = [n.x, n.y, n.z];
+        tx.weight = 1.0;
+        tx.max_dir_proj = proj;
+    }
+    #[inline]
+    fn accumulate_texel(tx: &mut Self::Texel, p: Vec3, n: Vec3, proj: f32) {
+        tx.pos_sum[0] += p.x;
+        tx.pos_sum[1] += p.y;
+        tx.pos_sum[2] += p.z;
+        tx.norm_sum[0] += n.x;
+        tx.norm_sum[1] += n.y;
+        tx.norm_sum[2] += n.z;
+        tx.weight += 1.0;
+        if proj > tx.max_dir_proj {
+            tx.max_dir_proj = proj;
+        }
+    }
 }
 
 pub(crate) struct TileData {
@@ -1124,9 +1316,11 @@ impl TileData {
 }
 
 #[inline]
-fn rasterize_point_into_tile(
+#[allow(clippy::too_many_arguments)]
+fn rasterize_point_into_tile<T: RasterTileStorage>(
     tiles: &mut HashMap<TileCoord, usize>,
-    tile_list: &mut Vec<TileData>,
+    coords: &mut Vec<TileCoord>,
+    tile_list: &mut Vec<T>,
     p: Vec3,
     n: Vec3,
     dir_id: u32,
@@ -1160,58 +1354,60 @@ fn rasterize_point_into_tile(
     };
     let tile_idx = *tiles.entry(coord).or_insert_with(|| {
         let idx = tile_list.len();
-        tile_list.push(TileData::new(coord));
+        coords.push(coord);
+        tile_list.push(T::new_tile(coord));
         idx
     });
-    let texel = &mut tile_list[tile_idx].texels[local_v * 8 + local_u];
+    let texel = &mut tile_list[tile_idx].texels_mut()[local_v * 8 + local_u];
     let proj = p.dot(dir_vec);
     let shell_band = texel_size * 0.25;
-    if texel.weight > 0.0 {
-        if proj > texel.max_dir_proj + shell_band {
+    if T::texel_weight(texel) > 0.0 {
+        let max_proj = T::texel_max_proj(texel);
+        if proj > max_proj + shell_band {
             // 更外层的 3D 砖面覆盖底层底板/深砖缝：直接重置为最外层表皮
-            texel.pos_sum = [p.x, p.y, p.z];
-            texel.norm_sum = [n.x, n.y, n.z];
-            texel.weight = 1.0;
-            texel.max_dir_proj = proj;
+            T::reset_texel(texel, p, n, proj);
             return;
-        } else if proj < texel.max_dir_proj - shell_band {
+        } else if proj < max_proj - shell_band {
             // 内层底板或深砖缝采样点：忽略，防止把射线起点拉入 3D 砖皮内部
             return;
         }
     }
-    texel.pos_sum[0] += p.x;
-    texel.pos_sum[1] += p.y;
-    texel.pos_sum[2] += p.z;
-    texel.norm_sum[0] += n.x;
-    texel.norm_sum[1] += n.y;
-    texel.norm_sum[2] += n.z;
-    texel.weight += 1.0;
-    if proj > texel.max_dir_proj {
-        texel.max_dir_proj = proj;
-    }
+    T::accumulate_texel(texel, p, n, proj);
 }
 
-/// 将静态场景三角形按切平面步长光栅化到各层空间哈希砖块中（斜面上同时登记次主方向以保证平滑混合无空洞）
-fn build_surface_tiles(
+fn build_surface_tiles_generic<T: RasterTileStorage>(
     tris: &[VlmTri],
     base_texel_size: f32,
     levels: u32,
-) -> (HashMap<TileCoord, usize>, Vec<TileData>) {
+    sun_backface_dir: Option<Vec3>,
+) -> (HashMap<TileCoord, usize>, Vec<TileCoord>, Vec<T>) {
     let mut tiles: HashMap<TileCoord, usize> = HashMap::new();
-    let mut tile_list: Vec<TileData> = Vec::new();
+    let mut coords: Vec<TileCoord> = Vec::new();
+    let mut tile_list: Vec<T> = Vec::new();
 
     for level in 0..levels {
         let texel_size = base_texel_size * (1u32 << level) as f32;
         let sample_step = texel_size * 0.6;
 
         for tri in tris {
-            let p0 = Vec3::from_array(tri.p0);
-            let e1 = Vec3::from_array(tri.e1);
-            let e2 = Vec3::from_array(tri.e2);
             let n0 = Vec3::from_array(tri.n0);
             let n1 = Vec3::from_array(tri.n1);
             let n2 = Vec3::from_array(tri.n2);
             let geom_n = Vec3::from_array(tri.geom_normal);
+            if let Some(sun_dir) = sun_backface_dir {
+                let max_ndotl = n0
+                    .dot(sun_dir)
+                    .max(n1.dot(sun_dir))
+                    .max(n2.dot(sun_dir))
+                    .max(geom_n.dot(sun_dir));
+                if max_ndotl < -0.15 {
+                    continue;
+                }
+            }
+
+            let p0 = Vec3::from_array(tri.p0);
+            let e1 = Vec3::from_array(tri.e1);
+            let e2 = Vec3::from_array(tri.e2);
 
             let edge1_len = e1.length();
             let edge2_len = e2.length();
@@ -1220,9 +1416,15 @@ fn build_surface_tiles(
             let steps = ((max_edge / sample_step).ceil() as u32).clamp(1, 2048);
 
             let mut emit_sample = |p: Vec3, n: Vec3| {
+                if let Some(sun_dir) = sun_backface_dir
+                    && n.dot(sun_dir) < -0.05
+                {
+                    return;
+                }
                 let dir0 = dir_id_from_normal(n);
                 rasterize_point_into_tile(
                     &mut tiles,
+                    &mut coords,
                     &mut tile_list,
                     p,
                     n,
@@ -1240,6 +1442,7 @@ fn build_surface_tiles(
                 if s_comp / p_comp >= 0.42 {
                     rasterize_point_into_tile(
                         &mut tiles,
+                        &mut coords,
                         &mut tile_list,
                         p,
                         n,
@@ -1251,7 +1454,6 @@ fn build_surface_tiles(
             };
 
             if steps == 1 {
-                // 小三角形直接采样质心（仅按真实几何正面法线登记，避免 double_sided 将实心砖块背面翻转为内部假表面）
                 let center = p0 + (e1 + e2) * (1.0 / 3.0);
                 let cn = (n0 + n1 + n2).normalize_or(geom_n);
                 emit_sample(center, cn);
@@ -1276,15 +1478,10 @@ fn build_surface_tiles(
         }
     }
 
-    // 跨深度切片最外层表皮提升与填补：当 3D 浮雕砖墙/石板地跨越 w_slice 与 w_slice + 1 边界时：
-    // 1. 若内侧切片 (w_slice) 某纹素为空（例如凸起砖面全落在了 w_slice + 1，内侧切片仅剩稀疏灰缝），
-    //    直接借用外侧切片 (w_slice + 1) 同位置纹素的外表皮几何，防止内侧切片被少量被挡灰缝纹素膨胀污染成整块黑砖；
-    // 2. 若内侧切片某纹素有值，将其射线起跳深度提升至紧邻外侧切片 3×3 邻域的最外层表面。
-    let mut texel_adoptions: Vec<(usize, usize, TexelSampleData)> = Vec::new();
+    // 跨深度切片最外层表皮提升与填补：消除 3D 浮雕/砖缝跨 w_slice 边界时的内部渗漏
+    let mut texel_adoptions: Vec<(usize, usize, T::Texel)> = Vec::new();
     let mut proj_promotions: Vec<(usize, usize, f32)> = Vec::new();
-    for (ti, tile) in tile_list.iter().enumerate() {
-        let c = tile.coord;
-        // project_to_tangent_and_w 直接取 p.x/p.y/p.z，因此正轴(+X/+Y/+Z, 偶数 dir_id)外侧为 +1，负轴(-X/-Y/-Z, 奇数 dir_id)外侧为 -1
+    for (ti, (&c, tile)) in coords.iter().zip(tile_list.iter()).enumerate() {
         let outward_step: i32 = if (c.dir_id & 1) == 0 { 1 } else { -1 };
         let outer_coord = TileCoord {
             w_slice: c.w_slice + outward_step,
@@ -1296,46 +1493,79 @@ fn build_surface_tiles(
         let texel_size = base_texel_size * (1u32 << (c.level as u32)) as f32;
         let max_relief_span = texel_size * VLM_W_STEP_FACTOR * 1.1;
         let outer_tile = &tile_list[outer_ti];
+        let inner_texels = tile.texels();
+        let outer_texels = outer_tile.texels();
 
         for ty in 0..8i32 {
             for tx in 0..8i32 {
                 let k = (ty * 8 + tx) as usize;
-                let inner_tx = &tile.texels[k];
-                let direct_outer_tx = &outer_tile.texels[k];
-                if inner_tx.weight <= 0.0 || !inner_tx.max_dir_proj.is_finite() {
-                    if direct_outer_tx.weight > 0.0 && direct_outer_tx.max_dir_proj.is_finite() {
+                let inner_tx = &inner_texels[k];
+                let direct_outer_tx = &outer_texels[k];
+                let inner_w = T::texel_weight(inner_tx);
+                let inner_proj = T::texel_max_proj(inner_tx);
+                if inner_w <= 0.0 || !inner_proj.is_finite() {
+                    if T::texel_weight(direct_outer_tx) > 0.0
+                        && T::texel_max_proj(direct_outer_tx).is_finite()
+                    {
                         texel_adoptions.push((ti, k, *direct_outer_tx));
                     }
                     continue;
                 }
-                let mut best_outer = inner_tx.max_dir_proj;
+                let mut best_outer = inner_proj;
                 for dy in -1i32..=1 {
                     for dx in -1i32..=1 {
                         let ox = (tx + dx).clamp(0, 7) as usize;
                         let oy = (ty + dy).clamp(0, 7) as usize;
-                        let otx = &outer_tile.texels[oy * 8 + ox];
-                        if otx.weight > 0.0
-                            && otx.max_dir_proj > best_outer
-                            && (otx.max_dir_proj - inner_tx.max_dir_proj) <= max_relief_span
+                        let otx = &outer_texels[oy * 8 + ox];
+                        let o_proj = T::texel_max_proj(otx);
+                        if T::texel_weight(otx) > 0.0
+                            && o_proj > best_outer
+                            && (o_proj - inner_proj) <= max_relief_span
                         {
-                            best_outer = otx.max_dir_proj;
+                            best_outer = o_proj;
                         }
                     }
                 }
-                if best_outer > inner_tx.max_dir_proj {
+                if best_outer > inner_proj {
                     proj_promotions.push((ti, k, best_outer));
                 }
             }
         }
     }
     for (ti, k, adopted_tx) in texel_adoptions {
-        tile_list[ti].texels[k] = adopted_tx;
+        tile_list[ti].texels_mut()[k] = adopted_tx;
     }
     for (ti, k, promoted_proj) in proj_promotions {
-        tile_list[ti].texels[k].max_dir_proj = promoted_proj;
+        T::set_texel_max_proj(&mut tile_list[ti].texels_mut()[k], promoted_proj);
     }
 
+    (tiles, coords, tile_list)
+}
+
+/// 将静态场景三角形按切平面步长光栅化到各层空间哈希砖块中（GI 完整场景）
+fn build_surface_tiles(
+    tris: &[VlmTri],
+    base_texel_size: f32,
+    levels: u32,
+) -> (HashMap<TileCoord, usize>, Vec<TileData>) {
+    let (tiles, _coords, tile_list) =
+        build_surface_tiles_generic::<TileData>(tris, base_texel_size, levels, None);
     (tiles, tile_list)
+}
+
+/// 将向光面三角形光栅化到高精度太阳阴影空间哈希砖块中（自动剔除太阳背光面）
+fn build_shadow_surface_tiles(
+    tris: &[VlmTri],
+    base_texel_size: f32,
+    levels: u32,
+    sun_dir_to_light: Vec3,
+) -> (HashMap<TileCoord, usize>, Vec<TileCoord>, Vec<ShadowTileRaster>) {
+    build_surface_tiles_generic::<ShadowTileRaster>(
+        tris,
+        base_texel_size,
+        levels,
+        Some(sun_dir_to_light),
+    )
 }
 
 // ============================================================================
@@ -1680,91 +1910,17 @@ pub(crate) fn f32_to_f16_bits(val: f32) -> u16 {
     sign | ((exp as u16) << 10) | ((mantissa >> 13) as u16)
 }
 
-// ============================================================================
-// 主入口：执行离线烘焙并导出 `.vlm.bin`
-// ============================================================================
-
-pub fn bake_and_save_vlm(
-    collector: VlmSceneCollector,
-    scene_lights: &[SceneLight],
-    world_hdri: Option<&SceneWorldHdri>,
-    out_dir: &Path,
-    out_vlm_path: &Path,
-    config: VlmBakeConfig,
-) -> Result<VlmBakeReport, Box<dyn std::error::Error>> {
-    let t_total = Instant::now();
-    let tri_count = collector.triangle_count();
-    let surface_area = collector.total_surface_area();
-
-    if tri_count == 0 {
-        return Err("没有可烘焙 VLM 的静态三角面".into());
-    }
-
-    let levels = config.levels.clamp(1, 3);
-    let mut effective_texel_size = config.texel_size.max(0.01);
-
-    // 预估 Level 0 + Level 1 砖块数量：若面积过大自动放大 texel_size，避免突破纹理尺寸或烘焙过慢
-    let est_tile_area = (effective_texel_size * 8.0) as f64;
-    let est_tiles = (surface_area / (est_tile_area * est_tile_area) * 2.2) as usize;
-    if est_tiles > config.max_tiles {
-        let scale = (est_tiles as f64 / config.max_tiles as f64).sqrt() as f32;
-        let adjusted = (effective_texel_size * scale * 100.0).ceil() / 100.0;
-        println!(
-            "  [VLM] 静态总表面积 {:.1} m² 预计砖块数 ({}) 超出上限 {}，自动调整 texel_size: {:.3}m -> {:.3}m",
-            surface_area, est_tiles, config.max_tiles, effective_texel_size, adjusted
-        );
-        effective_texel_size = adjusted;
-    }
-
-    let t_bvh = Instant::now();
-    let bvh = collector.build();
-    let (sun, local_lights) = prepare_lights(scene_lights, &config);
-    let sky = SkySampler::from_world_hdri(world_hdri, out_dir);
-
-    let t_rast = Instant::now();
-    let (mut tiles_map, mut tile_list) =
-        build_surface_tiles(&bvh.tris, effective_texel_size, levels);
-    if tile_list.len() > config.max_tiles && config.max_tiles > 0 {
-        let ratio = (tile_list.len() as f64 / config.max_tiles as f64).sqrt() as f32;
-        let adjusted = ((effective_texel_size * ratio * 1.08) * 100.0).ceil() / 100.0;
-        println!(
-            "  [VLM] 实际生成 3D 表面砖块数 ({}) 超出硬件安全上限 {}，自动放大 texel_size: {:.3}m -> {:.3}m 并重新体素化...",
-            tile_list.len(),
-            config.max_tiles,
-            effective_texel_size,
-            adjusted
-        );
-        effective_texel_size = adjusted;
-        (tiles_map, tile_list) = build_surface_tiles(&bvh.tris, effective_texel_size, levels);
-    }
-    let used_tile_count = tile_list.len();
-    let active_texels: usize = tile_list
-        .iter()
-        .map(|t| t.texels.iter().filter(|x| x.weight > 0.0).count())
-        .sum();
-    println!(
-        "  [VLM] BVH ({} 三角面, {:.2}s) | 表面体素化: {} 砖块, {} 有效纹素 ({:.2}s) | 灯光: 1 太阳({:.0} lux) + {} 局部光",
-        tri_count,
-        t_bvh.elapsed().as_secs_f64(),
-        used_tile_count,
-        active_texels,
-        t_rast.elapsed().as_secs_f64(),
-        sun.illuminance,
-        local_lights.len()
-    );
-
-    if used_tile_count == 0 {
-        return Err("VLM 表面光栅化未生成任何有效砖块".into());
-    }
-
-    // 提前构建开放寻址哈希表 [key, compact_tile_idx]，供 GPU Bounce 阶段与最终落盘共同复用
-    let table_capacity = ((used_tile_count * 2).max(1024)).next_power_of_two() as u32;
+#[inline]
+fn build_tile_hash_table<'a>(
+    tile_count: usize,
+    coords: impl Iterator<Item = &'a TileCoord>,
+) -> Result<(Vec<[u32; 2]>, u32, u32, u32), Box<dyn std::error::Error>> {
+    let table_capacity = ((tile_count * 2).max(1024)).next_power_of_two() as u32;
     let table_mask = table_capacity - 1;
     let mut tile_table: Vec<[u32; 2]> = vec![[0, 0]; table_capacity as usize];
     let mut max_probe_len = 1u32;
 
-    for (compact_idx, tile) in tile_list.iter().enumerate() {
-        let c = tile.coord;
+    for (compact_idx, c) in coords.enumerate() {
         let (key, start_slot) = vlm_get_tile_key(
             c.tile_u,
             c.tile_v,
@@ -1789,16 +1945,415 @@ pub fn bake_and_save_vlm(
         }
     }
     let search_count = max_probe_len.clamp(4, 256);
+    Ok((tile_table, table_capacity, table_mask, search_count))
+}
+
+#[inline]
+fn trace_sun_visibility(
+    bvh: &VlmBvh,
+    p: Vec3,
+    n: Vec3,
+    texel_size: f32,
+    sun: &BakedSunLight,
+    sun_shadow_rays: u32,
+    cos_sun_cone: f32,
+) -> f32 {
+    let ndotl_sun = n.dot(sun.dir_to_light);
+    if ndotl_sun <= 0.0 {
+        return 0.0;
+    }
+    let bias = (texel_size * 0.2).clamp(0.004, 0.03);
+    let t_min = (texel_size * 0.35).max(0.008);
+    let backface_guard = texel_size * 4.0;
+    let origin = p + n * bias;
+
+    let (u_off, v_off) = hash_pos_seed(p, 0x1357_9BDF);
+    let mut unoccluded = 0u32;
+    for s in 0..sun_shadow_rays {
+        let u1 = ((s as f32 + 0.5) / sun_shadow_rays as f32 + u_off).fract();
+        let u2 = (radical_inverse_base2(s) + v_off).fract();
+        let ray_dir = if sun_shadow_rays == 1 {
+            sun.dir_to_light
+        } else {
+            sample_cone_dir(sun.dir_to_light, cos_sun_cone, u1, u2)
+        };
+        if !bvh.is_occluded(origin, ray_dir, t_min, 1e5, backface_guard, false) {
+            unoccluded += 1;
+        }
+    }
+    unoccluded as f32 / sun_shadow_rays as f32
+}
+
+fn bake_sun_shadow_cpu(
+    bvh: &VlmBvh,
+    sun: &BakedSunLight,
+    shadow_coords: &[TileCoord],
+    shadow_rasters: &[ShadowTileRaster],
+    shadow_texel_size: f32,
+    sun_shadow_rays: u32,
+    cos_sun_cone: f32,
+    shadow_vis: &mut [[u8; 64]],
+    shadow_filled: &mut [u64],
+) {
+    let t0 = Instant::now();
+    let pool = AsyncComputeTaskPool::get();
+    let indices: Vec<usize> = (0..shadow_coords.len()).collect();
+    let chunks: Vec<Vec<([u8; 64], u64)>> = indices.par_chunk_map(pool, 64, |_, chunk| {
+        let mut out = Vec::with_capacity(chunk.len());
+        for &ti in chunk {
+            let coord = shadow_coords[ti];
+            let texel_size = shadow_texel_size * (1u32 << coord.level as u32) as f32;
+            let dir_id = coord.dir_id as u32;
+            let raster = &shadow_rasters[ti];
+            let mut vals = [0u8; 64];
+            let mut mask = 0u64;
+            for k in 0..64 {
+                let tx = &raster.texels[k];
+                if tx.weight <= 0.0 {
+                    continue;
+                }
+                let (p, n) = shadow_texel_surface_pos_and_normal(tx, dir_id, texel_size);
+                let vis = trace_sun_visibility(
+                    bvh,
+                    p,
+                    n,
+                    texel_size,
+                    sun,
+                    sun_shadow_rays,
+                    cos_sun_cone,
+                );
+                vals[k] = (vis.clamp(0.0, 1.0) * 255.0).round() as u8;
+                mask |= 1u64 << k;
+            }
+            out.push((vals, mask));
+        }
+        out
+    });
+
+    let mut flat_idx = 0usize;
+    for chunk in chunks {
+        for (vals, mask) in chunk {
+            shadow_vis[flat_idx] = vals;
+            shadow_filled[flat_idx] = mask;
+            flat_idx += 1;
+        }
+    }
+    println!(
+        "  [VLM-CPU] 高精度太阳阴影层烘焙完成 ({} 砖块, {} rays/px, {:.2}s)",
+        shadow_coords.len(),
+        sun_shadow_rays,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+#[inline]
+fn fetch_shadow_in_neighborhood(
+    tiles: &HashMap<TileCoord, usize>,
+    shadow_vis: &[[u8; 64]],
+    shadow_filled: &[u64],
+    base_coord: TileCoord,
+    gx: i32,
+    gy: i32,
+) -> Option<u8> {
+    let du = gx.div_euclid(8);
+    let dv = gy.div_euclid(8);
+    let lx = gx.rem_euclid(8) as usize;
+    let ly = gy.rem_euclid(8) as usize;
+    let coord = TileCoord {
+        tile_u: base_coord.tile_u + du,
+        tile_v: base_coord.tile_v + dv,
+        w_slice: base_coord.w_slice,
+        dir_id: base_coord.dir_id,
+        level: base_coord.level,
+    };
+    let idx = *tiles.get(&coord)?;
+    let k = ly * 8 + lx;
+    if (shadow_filled[idx] & (1u64 << k)) != 0 {
+        Some(shadow_vis[idx][k])
+    } else {
+        None
+    }
+}
+
+fn dilate_shadow_tiles(
+    tiles: &HashMap<TileCoord, usize>,
+    coords: &[TileCoord],
+    shadow_vis: &mut [[u8; 64]],
+    shadow_filled: &mut [u64],
+) {
+    let n_tiles = coords.len();
+    if n_tiles == 0 {
+        return;
+    }
+    let pool = AsyncComputeTaskPool::get();
+    let indices: Vec<usize> = (0..n_tiles).collect();
+
+    for _pass in 0..3 {
+        let dilated_chunks: Vec<Vec<Vec<(usize, u8)>>> =
+            indices.par_chunk_map(pool, 64, |_, chunk| {
+                let mut results = Vec::with_capacity(chunk.len());
+                for &ti in chunk {
+                    if shadow_filled[ti] == u64::MAX {
+                        results.push(Vec::new());
+                        continue;
+                    }
+                    let coord = coords[ti];
+                    let mut updates = Vec::new();
+                    for ty in 0..8usize {
+                        for tx in 0..8usize {
+                            let k = ty * 8 + tx;
+                            if (shadow_filled[ti] & (1u64 << k)) != 0 {
+                                continue;
+                            }
+                            let mut acc = 0.0f32;
+                            let mut cnt = 0.0f32;
+                            for dy in -1i32..=1 {
+                                for dx in -1i32..=1 {
+                                    if dx == 0 && dy == 0 {
+                                        continue;
+                                    }
+                                    if let Some(nb_val) = fetch_shadow_in_neighborhood(
+                                        tiles,
+                                        shadow_vis,
+                                        shadow_filled,
+                                        coord,
+                                        tx as i32 + dx,
+                                        ty as i32 + dy,
+                                    ) {
+                                        let w = if dx == 0 || dy == 0 { 1.0 } else { 0.7 };
+                                        acc += nb_val as f32 * w;
+                                        cnt += w;
+                                    }
+                                }
+                            }
+                            if cnt > 0.0 {
+                                updates.push((k, (acc / cnt).round().clamp(0.0, 255.0) as u8));
+                            }
+                        }
+                    }
+                    results.push(updates);
+                }
+                results
+            });
+
+        let mut flat_idx = 0usize;
+        for chunk in dilated_chunks {
+            for updates in chunk {
+                for (k, val) in updates {
+                    shadow_vis[flat_idx][k] = val;
+                    shadow_filled[flat_idx] |= 1u64 << k;
+                }
+                flat_idx += 1;
+            }
+        }
+        debug_assert_eq!(flat_idx, n_tiles);
+    }
+
+    // 同砖块最近有效纹素兜底填充
+    for ti in 0..n_tiles {
+        let mask = shadow_filled[ti];
+        if mask == u64::MAX || mask == 0 {
+            continue;
+        }
+        let snapshot = shadow_vis[ti];
+        for ty in 0..8i32 {
+            for tx in 0..8i32 {
+                let idx = (ty * 8 + tx) as usize;
+                if (mask & (1u64 << idx)) != 0 {
+                    continue;
+                }
+                let mut best_dist_sq = i32::MAX;
+                let mut best_val = 0u8;
+                for sy in 0..8i32 {
+                    for sx in 0..8i32 {
+                        let s_idx = (sy * 8 + sx) as usize;
+                        if (mask & (1u64 << s_idx)) != 0 {
+                            let d2 = (tx - sx) * (tx - sx) + (ty - sy) * (ty - sy);
+                            if d2 < best_dist_sq {
+                                best_dist_sq = d2;
+                                best_val = snapshot[s_idx];
+                            }
+                        }
+                    }
+                }
+                shadow_vis[ti][idx] = best_val;
+                shadow_filled[ti] |= 1u64 << idx;
+            }
+        }
+    }
+}
+
+fn pack_shadow_atlas_2d_array(
+    tiles: &HashMap<TileCoord, usize>,
+    coords: &[TileCoord],
+    shadow_vis: &[[u8; 64]],
+    shadow_filled: &[u64],
+) -> (u32, u32, u32, u32, u32, Vec<u8>) {
+    let n = coords.len() as u32;
+    if n == 0 {
+        return (1, 1, 1, 1, 1, vec![255u8]);
+    }
+    let (tiles_per_row, tiles_per_col) = if n <= VLM_SHADOW_MAX_TILES_PER_LAYER {
+        let tpr = (n as f32).sqrt().ceil().max(1.0) as u32;
+        let tpc = n.div_ceil(tpr).max(1);
+        (tpr, tpc)
+    } else {
+        (VLM_SHADOW_MAX_TILES_PER_SIDE, VLM_SHADOW_MAX_TILES_PER_SIDE)
+    };
+    let tiles_per_layer = tiles_per_row * tiles_per_col;
+    let atlas_layers = n.div_ceil(tiles_per_layer).max(1);
+    let atlas_width = tiles_per_row * VLM_PHYSICAL_TILE_SIZE;
+    let atlas_height = tiles_per_col * VLM_PHYSICAL_TILE_SIZE;
+    let layer_stride = (atlas_width as usize) * (atlas_height as usize);
+    let mut bytes = vec![0u8; layer_stride * (atlas_layers as usize)];
+
+    for (compact_idx, &coord) in coords.iter().enumerate() {
+        let c_u32 = compact_idx as u32;
+        let layer = (c_u32 / tiles_per_layer) as usize;
+        let in_layer = c_u32 % tiles_per_layer;
+        let tile_col = in_layer % tiles_per_row;
+        let tile_row = in_layer / tiles_per_row;
+        let base_px_x = tile_col * VLM_PHYSICAL_TILE_SIZE;
+        let base_px_y = tile_row * VLM_PHYSICAL_TILE_SIZE;
+        let layer_off = layer * layer_stride;
+
+        for py in 0..10i32 {
+            for px in 0..10i32 {
+                let gx = px - 1;
+                let gy = py - 1;
+                let val = fetch_shadow_in_neighborhood(
+                    tiles,
+                    shadow_vis,
+                    shadow_filled,
+                    coord,
+                    gx,
+                    gy,
+                )
+                .unwrap_or_else(|| {
+                    let cx = gx.clamp(0, 7) as usize;
+                    let cy = gy.clamp(0, 7) as usize;
+                    shadow_vis[compact_idx][cy * 8 + cx]
+                });
+                let dst_x = (base_px_x as usize) + (px as usize);
+                let dst_y = (base_px_y as usize) + (py as usize);
+                bytes[layer_off + dst_y * (atlas_width as usize) + dst_x] = val;
+            }
+        }
+    }
+
+    (
+        tiles_per_row,
+        tiles_per_layer,
+        atlas_width,
+        atlas_height,
+        atlas_layers,
+        bytes,
+    )
+}
+
+// ============================================================================
+// 主入口：执行离线烘焙并导出 `.vlm.bin` (v2)
+// ============================================================================
+
+pub fn bake_and_save_vlm(
+    collector: VlmSceneCollector,
+    scene_lights: &[SceneLight],
+    world_hdri: Option<&SceneWorldHdri>,
+    out_dir: &Path,
+    out_vlm_path: &Path,
+    config: VlmBakeConfig,
+) -> Result<VlmBakeReport, Box<dyn std::error::Error>> {
+    let t_total = Instant::now();
+    let tri_count = collector.triangle_count();
+    let surface_area = collector.total_surface_area();
+
+    if tri_count == 0 {
+        return Err("没有可烘焙 VLM 的静态三角面".into());
+    }
+
+    let levels = config.levels.clamp(1, 3);
+    let mut effective_texel_size = config.texel_size.max(0.01);
+
+    // 预估 GI 砖块数量：若面积过大自动放大 texel_size，避免突破纹理尺寸或烘焙过慢
+    let est_tile_area = (effective_texel_size * 8.0) as f64;
+    let est_tiles = (surface_area / (est_tile_area * est_tile_area) * 2.2) as usize;
+    if config.max_tiles > 0 && est_tiles > config.max_tiles {
+        let scale = (est_tiles as f64 / config.max_tiles as f64).sqrt() as f32;
+        let adjusted = (effective_texel_size * scale * 100.0).ceil() / 100.0;
+        println!(
+            "  [VLM-GI] 静态总表面积 {:.1} m² 预计砖块数 ({}) 超出上限 {}，自动调整 texel_size: {:.3}m -> {:.3}m",
+            surface_area, est_tiles, config.max_tiles, effective_texel_size, adjusted
+        );
+        effective_texel_size = adjusted;
+    }
+
+    let t_bvh = Instant::now();
+    let bvh = collector.build();
+    let (sun, local_lights) = prepare_lights(scene_lights, &config);
+    let sky = SkySampler::from_world_hdri(world_hdri, out_dir);
+
+    let t_rast = Instant::now();
+    let (mut tiles_map, mut tile_list) =
+        build_surface_tiles(&bvh.tris, effective_texel_size, levels);
+    if tile_list.len() > config.max_tiles && config.max_tiles > 0 {
+        let ratio = (tile_list.len() as f64 / config.max_tiles as f64).sqrt() as f32;
+        let adjusted = ((effective_texel_size * ratio * 1.08) * 100.0).ceil() / 100.0;
+        println!(
+            "  [VLM-GI] 实际生成 3D 表面砖块数 ({}) 超出安全上限 {}，自动放大 texel_size: {:.3}m -> {:.3}m 并重新体素化...",
+            tile_list.len(),
+            config.max_tiles,
+            effective_texel_size,
+            adjusted
+        );
+        effective_texel_size = adjusted;
+        (tiles_map, tile_list) = build_surface_tiles(&bvh.tris, effective_texel_size, levels);
+    }
+    let used_tile_count = tile_list.len();
+    let active_texels: usize = tile_list
+        .iter()
+        .map(|t| t.texels.iter().filter(|x| x.weight > 0.0).count())
+        .sum();
+    println!(
+        "  [VLM] BVH ({} 三角面, {:.2}s) | GI 表面体素化: {} 砖块, {} 有效纹素 ({:.2}s) | 灯光: 1 太阳({:.0} lux) + {} 局部光",
+        tri_count,
+        t_bvh.elapsed().as_secs_f64(),
+        used_tile_count,
+        active_texels,
+        t_rast.elapsed().as_secs_f64(),
+        sun.illuminance,
+        local_lights.len()
+    );
+
+    if used_tile_count == 0 {
+        return Err("VLM 表面光栅化未生成任何有效砖块".into());
+    }
+
+    let (tile_table, table_capacity, table_mask, search_count) =
+        build_tile_hash_table(used_tile_count, tile_list.iter().map(|t| &t.coord))?;
 
     let sun_half_angle_rad = config.sun_angle_deg.clamp(0.0, 10.0).to_radians();
     let cos_sun_cone = sun_half_angle_rad.cos();
-    let sun_shadow_rays = if sun_half_angle_rad > 1e-4 { 8u32 } else { 1u32 };
+    let sun_shadow_rays = if sun_half_angle_rad > 1e-4 { 16u32 } else { 1u32 };
 
-    // 优先使用 headless wgpu GPU Compute 执行 Pass 1 + Pass 2；不可用时无缝回退至多线程 CPU
+    // 复用同一 GPU 上下文：BVH + 三角形仅上传一次
+    let gpu_ctx = if config.use_gpu {
+        match crate::vlm_gpu::VlmGpuContext::new(&bvh) {
+            Ok(ctx) => Some(ctx),
+            Err(reason) => {
+                eprintln!(
+                    "  [VLM] GPU 加速不可用（{}），自动回退至多线程 CPU 烘焙...",
+                    reason
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut used_gpu = false;
-    if config.use_gpu {
-        match crate::vlm_gpu::bake_direct_and_bounces_gpu(
-            &bvh,
+    if let Some(ref ctx) = gpu_ctx {
+        match ctx.bake_direct_and_bounces(
             &sun,
             &local_lights,
             &sky,
@@ -1812,12 +2367,12 @@ pub fn bake_and_save_vlm(
             cos_sun_cone,
             &config,
         ) {
-            Ok(_adapter_name) => {
+            Ok(()) => {
                 used_gpu = true;
             }
             Err(reason) => {
                 eprintln!(
-                    "  [VLM] GPU 加速不可用（{}），自动回退至多线程 CPU 烘焙...",
+                    "  [VLM-GPU] GI 阶段出错（{}），自动回退至多线程 CPU 烘焙...",
                     reason
                 );
             }
@@ -1855,34 +2410,16 @@ pub fn bake_and_save_vlm(
                         let (p, n) = texel_surface_pos_and_normal(tx, dir_id, texel_size);
                         let origin = p + n * bias;
 
-                        // 1a. 主平行光软阴影可见度 + 直接太阳辐照度 (仅用于反弹)
                         let ndotl_sun = n.dot(sun.dir_to_light);
-                        let sun_vis = if ndotl_sun > 0.0 {
-                            let (u_off, v_off) = hash_pos_seed(p, 0x1357_9BDF);
-                            let mut unoccluded = 0u32;
-                            for s in 0..sun_shadow_rays {
-                                let u1 = ((s as f32 + 0.5) / sun_shadow_rays as f32 + u_off).fract();
-                                let u2 = (radical_inverse_base2(s) + v_off).fract();
-                                let ray_dir = if sun_shadow_rays == 1 {
-                                    sun.dir_to_light
-                                } else {
-                                    sample_cone_dir(sun.dir_to_light, cos_sun_cone, u1, u2)
-                                };
-                                if !bvh.is_occluded(
-                                    origin,
-                                    ray_dir,
-                                    t_min,
-                                    1e5,
-                                    backface_guard,
-                                    false,
-                                ) {
-                                    unoccluded += 1;
-                                }
-                            }
-                            unoccluded as f32 / sun_shadow_rays as f32
-                        } else {
-                            0.0
-                        };
+                        let sun_vis = trace_sun_visibility(
+                            &bvh,
+                            p,
+                            n,
+                            texel_size,
+                            &sun,
+                            sun_shadow_rays,
+                            cos_sun_cone,
+                        );
                         let sun_direct_over_pi =
                             sun.color * (sun.illuminance * ndotl_sun.max(0.0) * sun_vis / PI);
 
@@ -2047,16 +2584,13 @@ pub fn bake_and_save_vlm(
                                         levels,
                                     )
                                     .unwrap_or(Vec3::ZERO);
-                                    // 离开命中表面的出射辐射度 L_out = cached_irradiance * albedo + emissive
                                     let leaving = cached_irr * hit.albedo + hit.emissive;
                                     sum += leaving;
                                 } else {
-                                    // 逃逸到天空盒
                                     sum += sky.sample(rd);
                                 }
                             }
 
-                            // 余弦加权重要性采样中 PDF = cos/PI 恰好与积分因子 cos/PI 抵消
                             let irr_over_pi = (sum * inv_samples * gi_scale)
                                 .clamp(Vec3::ZERO, Vec3::splat(60000.0));
                             tile_out[k] = Some(irr_over_pi.to_array());
@@ -2094,10 +2628,8 @@ pub fn bake_and_save_vlm(
     bilateral_filter_and_dilate(&tiles_map, &mut tile_list);
 
     // ------------------------------------------------------------------------
-    // Pass 4: 打包 10×10 物理砖块到 Rgba16Float 2D Atlas（复用已构建的 tile_table）
+    // Pass 4: 打包 GI 10×10 物理砖块到 Rgba16Float 2D Atlas，随即释放 GI 体素缓冲
     // ------------------------------------------------------------------------
-
-    // 打包 10×10 物理砖块到 Rgba16Float 2D Atlas（含跨邻块 1px 无缝边界）
     let tiles_per_row = (used_tile_count as f32).sqrt().ceil().max(1.0) as u32;
     let tiles_per_col = (used_tile_count as u32).div_ceil(tiles_per_row).max(1);
     let atlas_width = tiles_per_row * VLM_PHYSICAL_TILE_SIZE;
@@ -2113,7 +2645,6 @@ pub fn bake_and_save_vlm(
 
         for py in 0..10i32 {
             for px in 0..10i32 {
-                // px, py in 0..10 -> gx, gy in -1..=8
                 let gx = px - 1;
                 let gy = py - 1;
 
@@ -2123,7 +2654,6 @@ pub fn bake_and_save_vlm(
                 {
                     nb.final_rgba
                 } else {
-                    // 无相邻砖块时安全 Clamp 到自身边缘纹素
                     let cx = gx.clamp(0, 7) as usize;
                     let cy = gy.clamp(0, 7) as usize;
                     tile.texels[cy * 8 + cx].final_rgba
@@ -2143,10 +2673,158 @@ pub fn bake_and_save_vlm(
         }
     }
 
+    // 显式释放 GI 光栅化大数组，为后续百万级高精度阴影体素腾出内存
+    drop(tiles_map);
+    drop(tile_list);
+
     // ------------------------------------------------------------------------
-    // Pass 5: 写入 LZ4 压缩 `.vlm.bin`
+    // Pass 4.5: 独立高精度太阳阴影层（R8Unorm Texture2DArray + 背光面剔除 + 流式 GPU）
     // ------------------------------------------------------------------------
-    let mut out_buf = Vec::with_capacity(64 + atlas_bytes.len() / 2);
+    let mut shadow_effective_texel_size = 0.0f32;
+    let shadow_levels = config.shadow_levels.clamp(1, 2);
+    let mut shadow_table_capacity = 0u32;
+    let mut shadow_used_tile_count = 0u32;
+    let mut shadow_search_count = 0u32;
+    let mut shadow_tiles_per_row = 0u32;
+    let mut shadow_tiles_per_layer = 0u32;
+    let mut shadow_atlas_width = 0u32;
+    let mut shadow_atlas_height = 0u32;
+    let mut shadow_atlas_layers = 0u32;
+    let mut shadow_tile_table: Vec<[u32; 2]> = Vec::new();
+    let mut shadow_atlas_bytes: Vec<u8> = Vec::new();
+
+    if config.shadow_texel_size > 0.0 && config.shadow_max_tiles > 0 {
+        let mut eff_shadow_texel = config.shadow_texel_size.max(0.005);
+        let level_factor = if shadow_levels > 1 { 1.4 } else { 1.0 };
+        let est_tile_edge = (eff_shadow_texel * 8.0) as f64;
+        // 仅体素化向光面（通常占总表面积 ~55%）
+        let est_shadow_tiles =
+            (surface_area * 0.58 / (est_tile_edge * est_tile_edge) * level_factor) as usize;
+        if est_shadow_tiles > config.shadow_max_tiles {
+            let scale = (est_shadow_tiles as f64 / config.shadow_max_tiles as f64).sqrt() as f32;
+            let adjusted = ((eff_shadow_texel * scale * 1000.0).ceil() / 1000.0).max(0.01);
+            println!(
+                "  [VLM-Shadow] 预计向光面阴影砖块 ({}) 超出上限 {}，自动调整 shadow_texel_size: {:.3}m -> {:.3}m",
+                est_shadow_tiles, config.shadow_max_tiles, eff_shadow_texel, adjusted
+            );
+            eff_shadow_texel = adjusted;
+        }
+
+        let t_srast = Instant::now();
+        let (mut s_map, mut s_coords, mut s_rasters) = build_shadow_surface_tiles(
+            &bvh.tris,
+            eff_shadow_texel,
+            shadow_levels,
+            sun.dir_to_light,
+        );
+        if s_coords.len() > config.shadow_max_tiles {
+            let ratio = (s_coords.len() as f64 / config.shadow_max_tiles as f64).sqrt() as f32;
+            let adjusted = ((eff_shadow_texel * ratio * 1.06 * 1000.0).ceil() / 1000.0).max(0.01);
+            println!(
+                "  [VLM-Shadow] 实际阴影砖块 ({}) 超出上限 {}，调整 shadow_texel_size: {:.3}m -> {:.3}m 并重新体素化...",
+                s_coords.len(),
+                config.shadow_max_tiles,
+                eff_shadow_texel,
+                adjusted
+            );
+            drop(s_map);
+            drop(s_coords);
+            drop(s_rasters);
+            eff_shadow_texel = adjusted;
+            (s_map, s_coords, s_rasters) = build_shadow_surface_tiles(
+                &bvh.tris,
+                eff_shadow_texel,
+                shadow_levels,
+                sun.dir_to_light,
+            );
+        }
+
+        let s_count = s_coords.len();
+        if s_count > 0 {
+            let s_active: usize = s_rasters
+                .iter()
+                .map(|r| r.texels.iter().filter(|x| x.weight > 0.0).count())
+                .sum();
+            println!(
+                "  [VLM-Shadow] 向光面体素化完成: {} 砖块, {} 有效纹素, res={:.1}cm ({:.2}s)",
+                s_count,
+                s_active,
+                eff_shadow_texel * 100.0,
+                t_srast.elapsed().as_secs_f64()
+            );
+
+            let (st_table, st_cap, _st_mask, st_search) =
+                build_tile_hash_table(s_count, s_coords.iter())?;
+            shadow_tile_table = st_table;
+            shadow_table_capacity = st_cap;
+            shadow_search_count = st_search;
+            shadow_used_tile_count = s_count as u32;
+            shadow_effective_texel_size = eff_shadow_texel;
+
+            let mut shadow_vis = vec![[0u8; 64]; s_count];
+            let mut shadow_filled = vec![0u64; s_count];
+
+            let mut shadow_gpu_ok = false;
+            if let Some(ref ctx) = gpu_ctx {
+                match ctx.bake_sun_shadow_streaming(
+                    &sun,
+                    &s_coords,
+                    &s_rasters,
+                    eff_shadow_texel,
+                    sun_shadow_rays,
+                    cos_sun_cone,
+                    &mut shadow_vis,
+                    &mut shadow_filled,
+                ) {
+                    Ok(_) => {
+                        shadow_gpu_ok = true;
+                        used_gpu = true;
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "  [VLM-GPU] Shadow 流式烘焙不可用（{}），回退 CPU...",
+                            reason
+                        );
+                    }
+                }
+            }
+            if !shadow_gpu_ok {
+                bake_sun_shadow_cpu(
+                    &bvh,
+                    &sun,
+                    &s_coords,
+                    &s_rasters,
+                    eff_shadow_texel,
+                    sun_shadow_rays,
+                    cos_sun_cone,
+                    &mut shadow_vis,
+                    &mut shadow_filled,
+                );
+            }
+
+            // 尽早释放 Shadow 光栅化几何缓冲，再执行形态学膨胀与 2D Array 打包
+            drop(s_rasters);
+
+            dilate_shadow_tiles(&s_map, &s_coords, &mut shadow_vis, &mut shadow_filled);
+            let (tpr, tpl, sw, sh, sl, sbytes) =
+                pack_shadow_atlas_2d_array(&s_map, &s_coords, &shadow_vis, &shadow_filled);
+            shadow_tiles_per_row = tpr;
+            shadow_tiles_per_layer = tpl;
+            shadow_atlas_width = sw;
+            shadow_atlas_height = sh;
+            shadow_atlas_layers = sl;
+            shadow_atlas_bytes = sbytes;
+        }
+    }
+
+    drop(gpu_ctx);
+    drop(bvh);
+
+    // ------------------------------------------------------------------------
+    // Pass 5: 写入 LZ4 压缩 `.vlm.bin` (v2 104B Header)
+    // ------------------------------------------------------------------------
+    let mut out_buf =
+        Vec::with_capacity(128 + (atlas_bytes.len() + shadow_atlas_bytes.len()) / 2);
     out_buf.extend_from_slice(VLM_FILE_MAGIC);
     out_buf.extend_from_slice(&VLM_FILE_VERSION.to_le_bytes());
     out_buf.extend_from_slice(&VLM_TILE_SIZE.to_le_bytes());
@@ -2159,10 +2837,30 @@ pub fn bake_and_save_vlm(
     out_buf.extend_from_slice(&levels.to_le_bytes());
     out_buf.extend_from_slice(&effective_texel_size.to_le_bytes());
 
+    // v2 扩展头 (bytes 48..104)
+    out_buf.extend_from_slice(&shadow_table_capacity.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_used_tile_count.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_search_count.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_tiles_per_row.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_tiles_per_layer.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_atlas_width.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_atlas_height.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_atlas_layers.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_levels.to_le_bytes());
+    out_buf.extend_from_slice(&shadow_effective_texel_size.to_le_bytes());
+    out_buf.extend_from_slice(&sun.dir_to_light.x.to_le_bytes());
+    out_buf.extend_from_slice(&sun.dir_to_light.y.to_le_bytes());
+    out_buf.extend_from_slice(&sun.dir_to_light.z.to_le_bytes());
+    out_buf.extend_from_slice(&0u32.to_le_bytes()); // reserved flags
+
     {
         let mut encoder = FrameEncoder::new(&mut out_buf);
         encoder.write_all(bytemuck::cast_slice(&tile_table))?;
         encoder.write_all(&atlas_bytes)?;
+        if shadow_used_tile_count > 0 {
+            encoder.write_all(bytemuck::cast_slice(&shadow_tile_table))?;
+            encoder.write_all(&shadow_atlas_bytes)?;
+        }
         encoder.finish()?;
     }
 
@@ -2170,7 +2868,7 @@ pub fn bake_and_save_vlm(
     let file_bytes = out_buf.len();
 
     println!(
-        "  [VLM] 降噪打包与落盘完成 [{}] ({:.2}s, 总耗时 {:.2}s) -> {} ({:.2} MB, Atlas {}x{}, {} 砖块, max_probe={})",
+        "  [VLM] 降噪打包与落盘完成 [{}] ({:.2}s, 总耗时 {:.2}s) -> {} ({:.2} MB) | GI {}x{} ({} tiles, {:.1}cm) | Shadow {}x{}x{}L ({} tiles, {:.1}cm)",
         if used_gpu { "GPU" } else { "CPU" },
         t_filter.elapsed().as_secs_f64(),
         t_total.elapsed().as_secs_f64(),
@@ -2179,7 +2877,12 @@ pub fn bake_and_save_vlm(
         atlas_width,
         atlas_height,
         used_tile_count,
-        search_count,
+        effective_texel_size * 100.0,
+        shadow_atlas_width,
+        shadow_atlas_height,
+        shadow_atlas_layers,
+        shadow_used_tile_count,
+        shadow_effective_texel_size * 100.0,
     );
 
     Ok(VlmBakeReport {
@@ -2190,6 +2893,11 @@ pub fn bake_and_save_vlm(
         search_count,
         atlas_width,
         atlas_height,
+        shadow_effective_texel_size,
+        shadow_used_tile_count,
+        shadow_atlas_width,
+        shadow_atlas_height,
+        shadow_atlas_layers,
         file_bytes,
         used_gpu,
     })
@@ -2259,9 +2967,16 @@ mod tests {
         (collector, lights)
     }
 
+    fn parse_vlm_header(raw: &[u8]) -> (u32, usize) {
+        assert_eq!(&raw[0..8], VLM_FILE_MAGIC);
+        let ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let hdr_len = if ver >= 2 { 104 } else { 48 };
+        (ver, hdr_len)
+    }
+
     fn read_vlm_sample(path: &Path, p: Vec3, n: Vec3) -> [f32; 4] {
         let raw = std::fs::read(path).expect("read .vlm.bin");
-        assert_eq!(&raw[0..8], VLM_FILE_MAGIC);
+        let (_ver, hdr_len) = parse_vlm_header(&raw);
         let table_cap = u32::from_le_bytes(raw[16..20].try_into().unwrap());
         let search_count = u32::from_le_bytes(raw[24..28].try_into().unwrap());
         let tiles_per_row = u32::from_le_bytes(raw[28..32].try_into().unwrap());
@@ -2270,7 +2985,7 @@ mod tests {
         let texel_size = f32::from_le_bytes(raw[44..48].try_into().unwrap());
 
         use std::io::Read;
-        let mut dec = lz4_flex::frame::FrameDecoder::new(&raw[48..]);
+        let mut dec = lz4_flex::frame::FrameDecoder::new(&raw[hdr_len..]);
         let mut table = vec![[0u32; 2]; table_cap as usize];
         dec.read_exact(bytemuck::cast_slice_mut(&mut table)).unwrap();
         let mut atlas = vec![0u8; (atlas_w * atlas_h * 8) as usize];
@@ -2329,6 +3044,76 @@ mod tests {
             f16_to_f32(u16::from_le_bytes([atlas[off + 4], atlas[off + 5]])),
             f16_to_f32(u16::from_le_bytes([atlas[off + 6], atlas[off + 7]])),
         ]
+    }
+
+    fn read_vlm_shadow_sample(path: &Path, p: Vec3, n: Vec3) -> Option<f32> {
+        let raw = std::fs::read(path).expect("read .vlm.bin");
+        let (ver, hdr_len) = parse_vlm_header(&raw);
+        assert!(ver >= 2);
+        let gi_table_cap = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+        let gi_w = u32::from_le_bytes(raw[32..36].try_into().unwrap());
+        let gi_h = u32::from_le_bytes(raw[36..40].try_into().unwrap());
+
+        let sh_table_cap = u32::from_le_bytes(raw[48..52].try_into().unwrap());
+        let sh_used = u32::from_le_bytes(raw[52..56].try_into().unwrap());
+        let sh_search = u32::from_le_bytes(raw[56..60].try_into().unwrap());
+        let sh_tpr = u32::from_le_bytes(raw[60..64].try_into().unwrap());
+        let sh_tpl = u32::from_le_bytes(raw[64..68].try_into().unwrap());
+        let sh_w = u32::from_le_bytes(raw[68..72].try_into().unwrap());
+        let sh_h = u32::from_le_bytes(raw[72..76].try_into().unwrap());
+        let sh_layers = u32::from_le_bytes(raw[76..80].try_into().unwrap());
+        let sh_texel = f32::from_le_bytes(raw[84..88].try_into().unwrap());
+        if sh_used == 0 || sh_table_cap == 0 {
+            return None;
+        }
+
+        use std::io::Read;
+        let mut dec = lz4_flex::frame::FrameDecoder::new(&raw[hdr_len..]);
+        let mut gi_table = vec![[0u32; 2]; gi_table_cap as usize];
+        dec.read_exact(bytemuck::cast_slice_mut(&mut gi_table))
+            .unwrap();
+        let mut gi_atlas = vec![0u8; (gi_w * gi_h * 8) as usize];
+        dec.read_exact(&mut gi_atlas).unwrap();
+
+        let mut sh_table = vec![[0u32; 2]; sh_table_cap as usize];
+        dec.read_exact(bytemuck::cast_slice_mut(&mut sh_table))
+            .unwrap();
+        let mut sh_atlas = vec![0u8; (sh_w * sh_h * sh_layers) as usize];
+        dec.read_exact(&mut sh_atlas).unwrap();
+
+        let dir_id = dir_id_from_normal(n);
+        let shifted = p + dir_vec_from_id(dir_id) * (sh_texel * 0.15);
+        let (uv_w, w_w) = project_to_tangent_and_w(shifted, dir_id);
+        let w_slice = (w_w / (sh_texel * VLM_W_STEP_FACTOR)).floor() as i32;
+        let tile_world = sh_texel * 8.0;
+        let tu = (uv_w.x / tile_world).floor() as i32;
+        let tv = (uv_w.y / tile_world).floor() as i32;
+        let mask = sh_table_cap - 1;
+        let (key, mut idx) = vlm_get_tile_key(tu, tv, w_slice, dir_id, 0, mask);
+        let mut tid = None;
+        for _ in 0..sh_search {
+            if sh_table[idx as usize][0] == key {
+                tid = Some(sh_table[idx as usize][1]);
+                break;
+            }
+            if sh_table[idx as usize][0] == 0 {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        let tid = tid?;
+        let layer = tid / sh_tpl;
+        let in_layer = tid % sh_tpl;
+        let lx = ((uv_w.x - tu as f32 * tile_world) / sh_texel)
+            .floor()
+            .clamp(0.0, 7.0) as u32;
+        let ly = ((uv_w.y - tv as f32 * tile_world) / sh_texel)
+            .floor()
+            .clamp(0.0, 7.0) as u32;
+        let px = (in_layer % sh_tpr) * 10 + 1 + lx;
+        let py = (in_layer / sh_tpr) * 10 + 1 + ly;
+        let off = (layer * sh_w * sh_h + py * sh_w + px) as usize;
+        Some(sh_atlas[off] as f32 / 255.0)
     }
 
     #[test]
@@ -2398,6 +3183,8 @@ mod tests {
             samples: 32,
             bounces: 2,
             sun_angle_deg: 0.5,
+            shadow_texel_size: 0.125,
+            shadow_levels: 1,
             use_gpu: false,
             ..Default::default()
         };
@@ -2426,9 +3213,11 @@ mod tests {
         .expect("GPU (or fallback) bake should succeed");
 
         assert_eq!(rep_cpu.used_tile_count, rep_gpu.used_tile_count);
+        assert_eq!(rep_cpu.shadow_used_tile_count, rep_gpu.shadow_used_tile_count);
+        assert!(rep_gpu.shadow_used_tile_count > 0);
         println!(
-            "test_vlm_gpu_matches_cpu: used_gpu={}, tiles={}",
-            rep_gpu.used_gpu, rep_gpu.used_tile_count
+            "test_vlm_gpu_matches_cpu: used_gpu={}, gi_tiles={}, shadow_tiles={}",
+            rep_gpu.used_gpu, rep_gpu.used_tile_count, rep_gpu.shadow_used_tile_count
         );
 
         let probes = [
@@ -2445,7 +3234,7 @@ mod tests {
                 let tol = c[ch].abs() * 0.03 + 0.05;
                 assert!(
                     diff <= tol,
-                    "GPU 与 CPU 烘焙结果差异过大 @ {:?} ch={}: cpu={:?}, gpu={:?} (diff={}, tol={})",
+                    "GPU 与 CPU GI 结果差异过大 @ {:?} ch={}: cpu={:?}, gpu={:?} (diff={}, tol={})",
                     p,
                     ch,
                     c,
@@ -2454,10 +3243,115 @@ mod tests {
                     tol
                 );
             }
+            let sc = read_vlm_shadow_sample(&tmp_cpu, p, Vec3::Y)
+                .expect("CPU dedicated shadow tile should exist");
+            let sg = read_vlm_shadow_sample(&tmp_gpu, p, Vec3::Y)
+                .expect("GPU dedicated shadow tile should exist");
+            assert!(
+                (sc - sg).abs() <= 0.05,
+                "GPU 与 CPU 独立阴影层差异过大 @ {:?}: cpu={}, gpu={}",
+                p,
+                sc,
+                sg
+            );
         }
 
         let _ = std::fs::remove_file(&tmp_cpu);
         let _ = std::fs::remove_file(&tmp_gpu);
+    }
+
+    #[test]
+    fn test_vlm_v2_decoupled_shadow_layer_and_backface_culling() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        let (mut collector, lights) = build_canopy_test_scene();
+        // 增加一个严格背向正午太阳 (-Y) 的下表面平面，验证独立阴影层自动剔除背光面
+        let down_pos = [
+            [-1.0, 1.9, -1.0],
+            [1.0, 1.9, -1.0],
+            [1.0, 1.9, 1.0],
+            [-1.0, 1.9, 1.0],
+        ];
+        let down_normals = [[0.0, -1.0, 0.0]; 4];
+        let down_indices = [0, 1, 2, 0, 2, 3];
+        collector.push_indexed_mesh(
+            &down_pos,
+            &down_normals,
+            &down_indices,
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.5, 0.5, 0.5],
+                emissive: [0.0, 0.0, 0.0],
+                double_sided: false,
+            },
+        );
+
+        let tmp = std::env::temp_dir().join("test_makemeshlet_vlm_v2_shadow.vlm.bin");
+        let rep = bake_and_save_vlm(
+            collector,
+            &lights,
+            None,
+            std::env::temp_dir().as_path(),
+            &tmp,
+            VlmBakeConfig {
+                enabled: true,
+                texel_size: 0.25,
+                levels: 1,
+                samples: 8,
+                bounces: 1,
+                sun_angle_deg: 0.5,
+                shadow_texel_size: 0.08,
+                shadow_levels: 1,
+                use_gpu: false,
+                ..Default::default()
+            },
+        )
+        .expect("v2 shadow bake should succeed");
+
+        assert!(rep.shadow_used_tile_count > 0);
+        assert!(rep.shadow_effective_texel_size < rep.effective_texel_size);
+        assert_eq!(rep.shadow_atlas_layers, 1);
+
+        let sh_shaded =
+            read_vlm_shadow_sample(&tmp, Vec3::new(0.0, 0.0, 0.0), Vec3::Y).unwrap();
+        let sh_sunlit =
+            read_vlm_shadow_sample(&tmp, Vec3::new(1.6, 0.0, 0.0), Vec3::Y).unwrap();
+        assert!(sh_shaded < 0.05, "shaded={sh_shaded}");
+        assert!(sh_sunlit > 0.95, "sunlit={sh_sunlit}");
+
+        // 背光下表面 (Vec3::NEG_Y) 应被阴影体素剔除，不占用任何阴影砖块
+        let back_tile = read_vlm_shadow_sample(&tmp, Vec3::new(0.0, 1.9, 0.0), Vec3::NEG_Y);
+        assert!(
+            back_tile.is_none(),
+            "背光面不应生成独立阴影砖块，实际: {:?}",
+            back_tile
+        );
+
+        // 验证多 Layer Texture2DArray 打包切分逻辑
+        let fake_coords: Vec<TileCoord> = (0..(VLM_SHADOW_MAX_TILES_PER_LAYER as i32 + 5))
+            .map(|i| TileCoord {
+                tile_u: i * 4,
+                tile_v: 0,
+                w_slice: 0,
+                dir_id: 2,
+                level: 0,
+            })
+            .collect();
+        let mut fake_map = HashMap::with_capacity(fake_coords.len());
+        for (idx, c) in fake_coords.iter().enumerate() {
+            fake_map.insert(*c, idx);
+        }
+        let fake_vis = vec![[128u8; 64]; fake_coords.len()];
+        let fake_filled = vec![u64::MAX; fake_coords.len()];
+        let (tpr, tpl, sw, sh, layers, bytes) =
+            pack_shadow_atlas_2d_array(&fake_map, &fake_coords, &fake_vis, &fake_filled);
+        assert_eq!(tpr, VLM_SHADOW_MAX_TILES_PER_SIDE);
+        assert_eq!(tpl, VLM_SHADOW_MAX_TILES_PER_LAYER);
+        assert_eq!(sw, 4090);
+        assert_eq!(sh, 4090);
+        assert_eq!(layers, 2);
+        assert_eq!(bytes.len(), (sw * sh * layers) as usize);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

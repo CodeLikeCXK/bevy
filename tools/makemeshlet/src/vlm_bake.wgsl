@@ -85,6 +85,13 @@ struct GpuActiveTexel {
     indirect_and_pad: vec4<f32>,
 };
 
+struct GpuShadowTexel {
+    pos: vec3<f32>,
+    vis_out: f32,
+    normal: vec3<f32>,
+    level: u32,
+};
+
 struct RayHit {
     hit: bool,
     t: f32,
@@ -110,6 +117,9 @@ struct RayHit {
 
 // Both Pass 1 & Pass 2 (overflow slice beyond TRIS_PER_BUFFER)
 @group(0) @binding(9) var<storage, read> tris_1: array<GpuTri>;
+
+// Shadow-only streaming pass
+@group(0) @binding(10) var<storage, read_write> shadow_texels: array<GpuShadowTexel>;
 
 fn load_tri(tri_idx: u32) -> GpuTri {
     if (tri_idx < TRIS_PER_BUFFER) {
@@ -713,4 +723,53 @@ fn bake_bounce_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         active_texels[idx].indirect_and_pad = vec4<f32>(accum, 0.0);
     }
+}
+
+// ============================================================================
+// Dedicated Shadow-Only Streaming Pass (no GI tile_cache_a/b needed)
+// ============================================================================
+
+@compute @workgroup_size(64, 1, 1)
+fn bake_shadow_only_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let local_i = gid.x;
+    if (local_i >= params.active_count) {
+        return;
+    }
+    let idx = params.active_offset + local_i;
+    let texel = shadow_texels[idx];
+
+    let p = texel.pos;
+    let n = texel.normal;
+    let level = texel.level;
+
+    let texel_size = params.base_texel_size * f32(1u << level);
+    let bias = clamp(texel_size * 0.2, 0.004, 0.03);
+    let t_min = max(texel_size * 0.35, 0.008);
+    let backface_guard = texel_size * 4.0;
+    let origin = p + n * bias;
+
+    let sun_dir = params.sun_dir_and_cos_cone.xyz;
+    let cos_sun_cone = params.sun_dir_and_cos_cone.w;
+    let ndotl_sun = dot(n, sun_dir);
+
+    var sun_vis = 0.0;
+    if (ndotl_sun > 0.0) {
+        let seed = hash_pos_seed(p, 0x13579BDFu);
+        var unoccluded = 0u;
+        let n_rays = max(params.sun_shadow_rays, 1u);
+        for (var s = 0u; s < n_rays; s = s + 1u) {
+            var ray_dir = sun_dir;
+            if (n_rays > 1u) {
+                let u1 = fract((f32(s) + 0.5) / f32(n_rays) + seed.x);
+                let u2 = fract(radical_inverse_base2(s) + seed.y);
+                ray_dir = sample_cone_dir(sun_dir, cos_sun_cone, u1, u2);
+            }
+            if (!is_occluded(origin, ray_dir, t_min, 1e5, backface_guard, false)) {
+                unoccluded = unoccluded + 1u;
+            }
+        }
+        sun_vis = f32(unoccluded) / f32(n_rays);
+    }
+
+    shadow_texels[idx].vis_out = sun_vis;
 }

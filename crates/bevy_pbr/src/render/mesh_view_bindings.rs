@@ -527,13 +527,14 @@ fn layout_entries(
         ));
     }
 
-    // Virtual Lightmap (surface spatial-hash tile table + hardware 2D atlas)
+    // Virtual Lightmap (surface spatial-hash tile table + hardware 2D GI atlas + R8Unorm 2DArray sun shadow atlas)
     if layout_key.contains(MeshPipelineViewLayoutKey::VIRTUAL_LIGHTMAP) {
         binding_array_entries = binding_array_entries.extend_with_indices((
             (8, virtual_lightmap_entries[0]),
             (9, virtual_lightmap_entries[1]),
             (10, virtual_lightmap_entries[2]),
             (11, virtual_lightmap_entries[3]),
+            (12, virtual_lightmap_entries[4]),
         ));
     }
 
@@ -548,7 +549,7 @@ struct MeshPipelineViewLayoutParams {
     environment_map_entries: [BindGroupLayoutEntryBuilder; 3],
     irradiance_volume_entries: [BindGroupLayoutEntryBuilder; 2],
     clustered_decal_entries: Option<[BindGroupLayoutEntryBuilder; 3]>,
-    virtual_lightmap_entries: [BindGroupLayoutEntryBuilder; 4],
+    virtual_lightmap_entries: [BindGroupLayoutEntryBuilder; 5],
     is_oit_supported: bool,
 }
 
@@ -1044,8 +1045,13 @@ pub fn prepare_mesh_view_bind_groups(
             }
 
             if let Some(gpu_vlm) = gpu_vlm.as_deref()
-                && let Some((params_binding, tile_binding, atlas_view, atlas_sampler)) =
-                    gpu_vlm.bindings(&images)
+                && let Some((
+                    params_binding,
+                    tile_binding,
+                    atlas_view,
+                    atlas_sampler,
+                    shadow_atlas_view,
+                )) = gpu_vlm.bindings(&images)
             {
                 layout_key |= MeshPipelineViewLayoutKey::VIRTUAL_LIGHTMAP;
                 entries_binding_array = entries_binding_array.extend_with_indices((
@@ -1053,6 +1059,7 @@ pub fn prepare_mesh_view_bind_groups(
                     (9, tile_binding),
                     (10, atlas_view),
                     (11, atlas_sampler),
+                    (12, shadow_atlas_view),
                 ));
             }
 

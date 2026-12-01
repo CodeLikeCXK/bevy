@@ -6,6 +6,19 @@ description = "Standalone CLI tool to preprocess GLTF meshes into Bevy MeshletMe
 publish = false
 license = "MIT OR Apache-2.0"
 
+[[bin]]
+name = "makemeshlet"
+path = "src/main.rs"
+
+[[bin]]
+name = "makemeshlet-gui"
+path = "src/bin/makemeshlet_gui.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:eframe", "dep:rfd"]
+
 [dependencies]
 bevy_mesh = { path = "../../crates/bevy_mesh" }
 bevy_pbr = { path = "../../crates/bevy_pbr", features = ["meshlet", "meshlet_processor"] }
@@ -22,3 +35,5 @@ meshopt = "0.6.2"
 lz4_flex = { version = "0.13", default-features = false, features = ["frame"] }
 bytemuck = { version = "1", features = ["derive"] }
 wgpu = { version = "30", default-features = false, features = ["wgsl", "dx12", "metal", "vulkan"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
+rfd = { version = "0.15", optional = true }

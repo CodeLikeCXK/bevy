@@ -40,6 +40,20 @@ cargo build --release --package makemeshlet
 .\target\release\makemeshlet.exe --help
 ```
 
+### 1.1 可选图形界面前端（`makemeshlet-gui`）
+
+如果希望免去手动输入命令行参数、支持拖入 `.glb`/`.gltf` 并实时查看烘焙日志与阶段进度，可启用 `gui` feature 同时编译 CLI 与 GUI 前端：
+
+```powershell
+cargo build --release --package makemeshlet --features gui --bins
+```
+
+编译完成后，保持 `makemeshlet.exe` 与 `makemeshlet-gui.exe` 在同一目录（如 `target\release\`），直接双击或运行启动图形界面：
+
+```powershell
+.\target\release\makemeshlet-gui.exe
+```
+
 > **Windows 链接环境提示**：若本地终端中存在被其他工具链污染的 `LIB` / `INCLUDE` 环境变量导致 `LNK1104: cannot open file 'msvcrt.lib'`，可先在当前终端清理后再编译：
 > ```powershell
 > Remove-Item Env:LIB, Env:LIBPATH, Env:INCLUDE -ErrorAction SilentlyContinue

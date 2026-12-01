@@ -15,12 +15,13 @@ use bevy_ecs::{
     system::{Res, ResMut},
 };
 use bevy_image::Image;
-use bevy_math::Vec2;
+use bevy_math::{Vec2, Vec3, Vec4};
 use bevy_render::{
     render_asset::{prepare_assets, RenderAssets},
     render_resource::{
         binding_types::{
             sampler, storage_buffer_read_only, storage_buffer_read_only_sized, texture_2d,
+            texture_2d_array,
         },
         BindGroupLayoutEntryBuilder, BindingResource, Buffer, BufferDescriptor, BufferUsages,
         Sampler, SamplerBindingType, ShaderType, StorageBuffer, TextureSampleType, TextureView,
@@ -45,37 +46,75 @@ pub struct VirtualLightmap {
     pub direction_blend: f32,
     /// World distance (meters) from camera beyond which sampling switches from Level 0 to Level 1.
     pub level0_max_distance: f32,
-    /// Physical size (meters) of a Level 0 texel.
+    /// Physical size (meters) of a GI Level 0 texel.
     pub texel_size_min: f32,
-    /// Number of baked spatial levels (`1..=3`).
+    /// Number of baked GI spatial levels (`1..=3`).
     pub level_count: u32,
-    /// Hash table slot count (always a power of two).
+    /// GI hash table slot count (always a power of two).
     pub table_capacity: u32,
-    /// Number of occupied tiles stored in the compact atlas.
+    /// Number of occupied GI tiles stored in the compact atlas.
     pub used_tile_count: u32,
-    /// Maximum linear probing steps required for this hash table.
+    /// Maximum linear probing steps required for the GI hash table.
     pub search_count: u32,
-    /// Number of `10x10` tiles packed along each row of `atlas_image`.
+    /// Number of `10x10` GI tiles packed along each row of `atlas_image`.
     pub tiles_per_row: u32,
-    /// Atlas width in pixels (`tiles_per_row * 10`).
+    /// GI atlas width in pixels (`tiles_per_row * 10`).
     pub atlas_width: u32,
-    /// Atlas height in pixels (`tiles_per_col * 10`).
+    /// GI atlas height in pixels (`tiles_per_col * 10`).
     pub atlas_height: u32,
-    /// Open-addressing hash table entries `[checksum_key, compact_tile_index]`.
+    /// Physical size (meters) of a dedicated Sun Shadow Level 0 texel (`0.0` when disabled / v1).
+    pub shadow_texel_size_min: f32,
+    /// Number of dedicated Sun Shadow spatial levels (`1..=2`).
+    pub shadow_level_count: u32,
+    /// Dedicated Sun Shadow hash table slot count (`0` when disabled, otherwise power of two).
+    pub shadow_table_capacity: u32,
+    /// Number of occupied Sun Shadow tiles stored in `shadow_atlas_image`.
+    pub shadow_used_tile_count: u32,
+    /// Maximum linear probing steps required for the Sun Shadow hash table.
+    pub shadow_search_count: u32,
+    /// Number of `10x10` Sun Shadow tiles along each row of one `Texture2DArray` layer.
+    pub shadow_tiles_per_row: u32,
+    /// Total Sun Shadow tiles stored per `Texture2DArray` layer.
+    pub shadow_tiles_per_layer: u32,
+    /// Sun Shadow `Texture2DArray` layer width in pixels.
+    pub shadow_atlas_width: u32,
+    /// Sun Shadow `Texture2DArray` layer height in pixels.
+    pub shadow_atlas_height: u32,
+    /// Number of layers in `shadow_atlas_image`.
+    pub shadow_atlas_layers: u32,
+    /// Normalized world-space direction pointing toward the baked directional sun.
+    pub sun_dir_to_light: Vec3,
+    /// Concatenated open-addressing hash tables `[gi_table..., shadow_table...]`,
+    /// where each entry is `[checksum_key, compact_tile_index]`.
     pub tile_table: Arc<[[u32; 2]]>,
-    /// Hardware-filterable `Rgba16Float` 2D tile atlas.
+    /// Hardware-filterable `Rgba16Float` 2D GI tile atlas.
     pub atlas_image: Handle<Image>,
+    /// Hardware-filterable `R8Unorm` `Texture2DArray` Sun Shadow tile atlas.
+    pub shadow_atlas_image: Handle<Image>,
     /// Monotonic revision bumped whenever `tile_table` changes.
     pub revision: u64,
 }
 
 impl VirtualLightmap {
     pub fn is_valid(&self) -> bool {
+        let shadow_ok = if self.shadow_used_tile_count == 0 {
+            self.shadow_table_capacity == 0
+        } else {
+            self.shadow_table_capacity > 0
+                && self.shadow_table_capacity.is_power_of_two()
+                && self.shadow_tiles_per_row > 0
+                && self.shadow_tiles_per_layer > 0
+                && self.shadow_atlas_width > 0
+                && self.shadow_atlas_height > 0
+                && self.shadow_atlas_layers > 0
+        };
         self.enabled
             && self.used_tile_count > 0
             && self.table_capacity > 0
             && self.table_capacity.is_power_of_two()
-            && self.tile_table.len() == self.table_capacity as usize
+            && shadow_ok
+            && self.tile_table.len()
+                == (self.table_capacity as usize) + (self.shadow_table_capacity as usize)
             && self.tiles_per_row > 0
             && self.atlas_width > 0
             && self.atlas_height > 0
@@ -95,7 +134,15 @@ pub struct GpuVirtualLightmapParams {
     pub level_count: u32,
     pub inv_atlas_size: Vec2,
     pub direction_blend: f32,
-    pub _padding: f32,
+    pub shadow_texel_size_min: f32,
+    pub shadow_table_offset: u32,
+    pub shadow_table_mask: u32,
+    pub shadow_search_count: u32,
+    pub shadow_tiles_per_row: u32,
+    pub shadow_tiles_per_layer: u32,
+    pub shadow_level_count: u32,
+    pub shadow_inv_atlas_size: Vec2,
+    pub sun_dir_and_has_shadow: Vec4,
 }
 
 #[derive(Resource, Default)]
@@ -104,6 +151,7 @@ pub(crate) struct ExtractedVirtualLightmap {
     pub params: GpuVirtualLightmapParams,
     pub tile_table: Option<Arc<[[u32; 2]]>>,
     pub atlas_image_id: Option<AssetId<Image>>,
+    pub shadow_atlas_image_id: Option<AssetId<Image>>,
     pub revision: u64,
 }
 
@@ -114,11 +162,12 @@ pub struct GpuVirtualLightmap {
     tile_buffer: Option<Buffer>,
     uploaded_revision: u64,
     atlas_image_id: Option<AssetId<Image>>,
+    shadow_atlas_image_id: Option<AssetId<Image>>,
     ready: bool,
 }
 
 impl GpuVirtualLightmap {
-    /// Returns `true` when the VLM uniform, hash table SSBO, and atlas GPU texture are all ready
+    /// Returns `true` when the VLM uniform, hash table SSBO, and atlas GPU textures are all ready
     /// to be bound in `@group(1)` for the current frame.
     #[inline]
     pub fn is_ready(&self) -> bool {
@@ -133,6 +182,7 @@ impl GpuVirtualLightmap {
         BindingResource<'a>,
         &'a TextureView,
         &'a Sampler,
+        &'a TextureView,
     )> {
         if !self.ready {
             return None;
@@ -141,21 +191,25 @@ impl GpuVirtualLightmap {
         let tile_buffer = self.tile_buffer.as_ref()?;
         let atlas_id = self.atlas_image_id?;
         let gpu_image = images.get(atlas_id)?;
+        let shadow_atlas_id = self.shadow_atlas_image_id?;
+        let shadow_gpu_image = images.get(shadow_atlas_id)?;
         Some((
             params_binding,
             tile_buffer.as_entire_binding(),
             &gpu_image.texture_view,
             &gpu_image.sampler,
+            &shadow_gpu_image.texture_view,
         ))
     }
 }
 
-pub(crate) fn get_bind_group_layout_entries() -> [BindGroupLayoutEntryBuilder; 4] {
+pub(crate) fn get_bind_group_layout_entries() -> [BindGroupLayoutEntryBuilder; 5] {
     [
         storage_buffer_read_only::<GpuVirtualLightmapParams>(false),
         storage_buffer_read_only_sized(false, None),
         texture_2d(TextureSampleType::Float { filterable: true }),
         sampler(SamplerBindingType::Filtering),
+        texture_2d_array(TextureSampleType::Float { filterable: true }),
     ]
 }
 
@@ -189,14 +243,19 @@ fn extract_virtual_lightmap(
         extracted.valid = false;
         extracted.tile_table = None;
         extracted.atlas_image_id = None;
+        extracted.shadow_atlas_image_id = None;
         return;
     };
 
     if !vlm.is_valid() {
         extracted.valid = false;
         extracted.atlas_image_id = None;
+        extracted.shadow_atlas_image_id = None;
         return;
     }
+
+    let has_shadow = vlm.shadow_used_tile_count > 0 && vlm.shadow_table_capacity > 0;
+    let sun_dir = vlm.sun_dir_to_light.normalize_or(Vec3::Y);
 
     extracted.valid = true;
     extracted.params = GpuVirtualLightmapParams {
@@ -210,9 +269,46 @@ fn extract_virtual_lightmap(
         level_count: vlm.level_count.clamp(1, 4),
         inv_atlas_size: Vec2::new(1.0 / vlm.atlas_width as f32, 1.0 / vlm.atlas_height as f32),
         direction_blend: vlm.direction_blend.clamp(0.0, 0.99),
-        _padding: 0.0,
+        shadow_texel_size_min: if has_shadow {
+            vlm.shadow_texel_size_min.max(1e-4)
+        } else {
+            vlm.texel_size_min.max(1e-4)
+        },
+        shadow_table_offset: vlm.table_capacity,
+        shadow_table_mask: if has_shadow {
+            vlm.shadow_table_capacity - 1
+        } else {
+            0
+        },
+        shadow_search_count: if has_shadow {
+            vlm.shadow_search_count.clamp(1, 256)
+        } else {
+            0
+        },
+        shadow_tiles_per_row: vlm.shadow_tiles_per_row.max(1),
+        shadow_tiles_per_layer: vlm.shadow_tiles_per_layer.max(1),
+        shadow_level_count: if has_shadow {
+            vlm.shadow_level_count.clamp(1, 4)
+        } else {
+            0
+        },
+        shadow_inv_atlas_size: if has_shadow {
+            Vec2::new(
+                1.0 / vlm.shadow_atlas_width as f32,
+                1.0 / vlm.shadow_atlas_height as f32,
+            )
+        } else {
+            Vec2::ONE
+        },
+        sun_dir_and_has_shadow: Vec4::new(
+            sun_dir.x,
+            sun_dir.y,
+            sun_dir.z,
+            if has_shadow { 1.0 } else { 0.0 },
+        ),
     };
     extracted.atlas_image_id = Some(vlm.atlas_image.id());
+    extracted.shadow_atlas_image_id = Some(vlm.shadow_atlas_image.id());
     if extracted.revision != vlm.revision || extracted.tile_table.is_none() {
         extracted.tile_table = Some(Arc::clone(&vlm.tile_table));
         extracted.revision = vlm.revision;
@@ -229,18 +325,23 @@ fn prepare_virtual_lightmap(
     if !extracted.valid {
         gpu_vlm.ready = false;
         gpu_vlm.atlas_image_id = None;
+        gpu_vlm.shadow_atlas_image_id = None;
         return;
     }
 
-    let Some(atlas_id) = extracted.atlas_image_id else {
+    let (Some(atlas_id), Some(shadow_atlas_id)) =
+        (extracted.atlas_image_id, extracted.shadow_atlas_image_id)
+    else {
         gpu_vlm.ready = false;
         gpu_vlm.atlas_image_id = None;
+        gpu_vlm.shadow_atlas_image_id = None;
         return;
     };
 
-    if images.get(atlas_id).is_none() {
+    if images.get(atlas_id).is_none() || images.get(shadow_atlas_id).is_none() {
         gpu_vlm.ready = false;
         gpu_vlm.atlas_image_id = Some(atlas_id);
+        gpu_vlm.shadow_atlas_image_id = Some(shadow_atlas_id);
         return;
     }
 
@@ -265,5 +366,6 @@ fn prepare_virtual_lightmap(
     }
 
     gpu_vlm.atlas_image_id = Some(atlas_id);
+    gpu_vlm.shadow_atlas_image_id = Some(shadow_atlas_id);
     gpu_vlm.ready = gpu_vlm.params_buffer.binding().is_some() && gpu_vlm.tile_buffer.is_some();
 }

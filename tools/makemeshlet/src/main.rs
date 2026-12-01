@@ -142,6 +142,22 @@ struct Args {
     /// 强制使用多线程 CPU 烘焙 VLM（默认优先启用 headless wgpu GPU 加速，不可用时自动回退 CPU）
     #[arg(long, default_value_t = false)]
     vlm_cpu: bool,
+
+    /// VLM GI 层安全砖块上限（默认 240000；独立高精度太阳阴影层由 --vlm-shadow-max-tiles 控制）
+    #[arg(long, default_value_t = 240_000)]
+    vlm_max_tiles: usize,
+
+    /// VLM 独立太阳阴影层 (R8Unorm 2D Array) Level 0 物理纹素尺寸（米，默认 0.04 = 4cm；<=0 禁用独立阴影层）
+    #[arg(long, default_value_t = 0.04)]
+    vlm_shadow_texel_size: f32,
+
+    /// VLM 独立太阳阴影层空间 LOD 层数（1..=2，默认 1）
+    #[arg(long, default_value_t = 1)]
+    vlm_shadow_levels: u32,
+
+    /// VLM 独立太阳阴影层安全砖块上限（默认 800000；每层 4090x4090 R8Unorm 可容纳 167281 砖块，约 16MB/层）
+    #[arg(long, default_value_t = 800_000)]
+    vlm_shadow_max_tiles: usize,
 }
 
 use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
@@ -170,6 +186,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bounces: args.vlm_bounces,
         sun_angle_deg: args.vlm_sun_angle_deg,
         gi_scale: args.vlm_gi_scale,
+        max_tiles: args.vlm_max_tiles,
+        shadow_texel_size: args.vlm_shadow_texel_size,
+        shadow_levels: args.vlm_shadow_levels,
+        shadow_max_tiles: args.vlm_shadow_max_tiles,
         local_light_clearance: args.vlm_light_clearance,
         local_light_radius: args.vlm_light_radius,
         use_gpu: !args.vlm_cpu,
@@ -198,7 +218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if scene_mode {
         if vlm_config.enabled {
             println!(
-                "静态 Virtual Lightmap: ON (backend={}, texel={:.3}m, levels={}, samples={}, bounces={}, sun_angle={:.2}°)",
+                "静态 Virtual Lightmap: ON (backend={}, GI={:.3}m/L{}/max={}, Shadow={:.3}m/L{}/max={}, samples={}, bounces={}, sun_angle={:.2}°)",
                 if vlm_config.use_gpu {
                     "GPU 优先 (自动回退 CPU)"
                 } else {
@@ -206,6 +226,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 vlm_config.texel_size,
                 vlm_config.levels,
+                vlm_config.max_tiles,
+                vlm_config.shadow_texel_size,
+                vlm_config.shadow_levels,
+                vlm_config.shadow_max_tiles,
                 vlm_config.samples,
                 vlm_config.bounces,
                 vlm_config.sun_angle_deg

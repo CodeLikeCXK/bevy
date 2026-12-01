@@ -141,4 +141,5 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @group(1) @binding(9) var<storage, read> vlm_tile_buffer: array<vec2<u32>>;
 @group(1) @binding(10) var vlm_atlas_texture: texture_2d<f32>;
 @group(1) @binding(11) var vlm_atlas_sampler: sampler;
+@group(1) @binding(12) var vlm_shadow_atlas_texture: texture_2d_array<f32>;
 }

@@ -354,15 +354,28 @@ fn update_hud_text(
     };
 
     let vlm_state = if vlm_status.loaded {
-        format!(
-            "{} ({} tiles, {}x{}, {:.0}cm, {:.2}x)",
-            if vlm_status.enabled { "ON" } else { "OFF" },
-            format_compact_count(vlm_status.used_tiles as usize),
-            vlm_status.atlas_size.x,
-            vlm_status.atlas_size.y,
-            vlm_status.texel_size_cm,
-            vlm_status.intensity,
-        )
+        if vlm_status.shadow_used_tiles > 0 {
+            format!(
+                "{} (GI {} {:.0}cm | Shd {} {:.1}cm {}L, {:.2}x)",
+                if vlm_status.enabled { "ON" } else { "OFF" },
+                format_compact_count(vlm_status.used_tiles as usize),
+                vlm_status.texel_size_cm,
+                format_compact_count(vlm_status.shadow_used_tiles as usize),
+                vlm_status.shadow_texel_size_cm,
+                vlm_status.shadow_atlas_layers,
+                vlm_status.intensity,
+            )
+        } else {
+            format!(
+                "{} ({} tiles, {}x{}, {:.0}cm, {:.2}x)",
+                if vlm_status.enabled { "ON" } else { "OFF" },
+                format_compact_count(vlm_status.used_tiles as usize),
+                vlm_status.atlas_size.x,
+                vlm_status.atlas_size.y,
+                vlm_status.texel_size_cm,
+                vlm_status.intensity,
+            )
+        }
     } else if scene_config.vlm_active {
         "Loading...".to_string()
     } else {
