@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Standalone hybrid Meshlet + Irradiance Volume renderer base for a character action game"
 
 [dependencies]
-bevy = { path = "../../", features = ["meshlet", "free_camera"] }
+bevy = { path = "../../", features = ["meshlet", "free_camera","exr"] }
 clap = { version = "4.0", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"

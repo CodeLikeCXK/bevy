@@ -347,8 +347,8 @@ struct SceneContext<'a> {
     /// 独立/动态 Meshlet 资产去重缓存：Key = (mesh_index, prim_index)
     dynamic_assets_cache: HashMap<(usize, usize), (String, [f32; 3], [f32; 3])>,
     dynamic_instances: Vec<SceneMeshletInstance>,
-    /// 标准 Mesh3d LOD 资产去重缓存：Key = (mesh_index, prim_index, ratios_signature)
-    mesh3d_assets_cache: HashMap<(usize, usize, String), (String, [f32; 3], [f32; 3])>,
+    /// 标准 Mesh3d LOD 资产去重缓存：Key = (mesh_index, prim_index, ratios_signature)，Value = (rel_path, aabb_min, aabb_max, local_center)
+    mesh3d_assets_cache: HashMap<(usize, usize, String), (String, [f32; 3], [f32; 3], [f32; 3])>,
     mesh3d_instances: Vec<SceneMesh3dInstance>,
     lights: Vec<SceneLight>,
     gameplay_markers: Vec<SceneGameplayMarker>,
@@ -1137,16 +1137,35 @@ fn visit_node(
                 }
 
                 let cache_key = (mesh.index(), prim_idx, ratios_sig.clone());
-                let (rel_mesh_path, aabb_min, aabb_max) =
+                let (rel_mesh_path, aabb_min, aabb_max, local_center) =
                     if let Some(cached) = ctx.mesh3d_assets_cache.get(&cache_key) {
                         cached.clone()
                     } else {
-                        let (aabb_min, aabb_max) = compute_local_aabb(&positions);
+                        let (raw_min, raw_max) = compute_local_aabb(&positions);
+                        let center = (Vec3::from_array(raw_min) + Vec3::from_array(raw_max)) * 0.5;
+                        let mut centered_positions = positions;
+                        if center.length_squared() > 1e-6 {
+                            for p in &mut centered_positions {
+                                p[0] -= center.x;
+                                p[1] -= center.y;
+                                p[2] -= center.z;
+                            }
+                        }
+                        let aabb_min = [
+                            raw_min[0] - center.x,
+                            raw_min[1] - center.y,
+                            raw_min[2] - center.z,
+                        ];
+                        let aabb_max = [
+                            raw_max[0] - center.x,
+                            raw_max[1] - center.y,
+                            raw_max[2] - center.z,
+                        ];
                         let local_normals =
-                            ensure_local_normals(&positions, normals.as_deref(), &indices);
+                            ensure_local_normals(&centered_positions, normals.as_deref(), &indices);
 
                         let lod_asset = build_mesh3d_lod_asset(
-                            positions,
+                            centered_positions,
                             local_normals,
                             uvs,
                             &indices,
@@ -1169,12 +1188,16 @@ fn visit_node(
                         let abs_path = ctx.options.out_dir.join(&rel_path);
                         save_mesh3d_lod_asset(&lod_asset, &abs_path)?;
 
-                        let entry = (rel_path, aabb_min, aabb_max);
+                        let entry = (rel_path, aabb_min, aabb_max, center.to_array());
                         ctx.mesh3d_assets_cache.insert(cache_key, entry.clone());
                         entry
                     };
 
-                let (scale, rotation, translation) = world.to_scale_rotation_translation();
+                let (scale, rotation, mut translation) = world.to_scale_rotation_translation();
+                let center_vec = Vec3::from_array(local_center);
+                if center_vec.length_squared() > 1e-6 {
+                    translation += rotation * (scale * center_vec);
+                }
                 ctx.mesh3d_instances.push(SceneMesh3dInstance {
                     name: node_name.to_string(),
                     chunk: effective_chunk,
@@ -1666,7 +1689,15 @@ fn extract_and_bundle_world_hdri(
     {
         let env_dir = options.out_dir.join("environment");
         if std::fs::create_dir_all(&env_dir).is_ok() {
-            let safe_name = sanitize_filename(file_name);
+            let safe_stem = src
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "hdri".to_string());
+            let safe_name = match src.extension().and_then(|e| e.to_str()) {
+                Some(ext) if !ext.is_empty() => format!("{safe_stem}.{}", sanitize_filename(ext)),
+                _ => sanitize_filename(file_name),
+            };
             let dst = env_dir.join(&safe_name);
             if std::fs::copy(&src, &dst).is_ok() {
                 cfg.image = format!("environment/{safe_name}");

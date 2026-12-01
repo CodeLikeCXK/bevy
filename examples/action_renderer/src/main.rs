@@ -34,7 +34,10 @@ use character_stub::CharacterActionStubPlugin;
 use hud::HudPlugin;
 use irradiance::{IrradianceConfig, IrradianceScenePlugin};
 use lod_loader::Mesh3dLodPlugin;
-use scene_loader::{find_manifest_path, MeshletSceneConfig, MeshletSceneManifest, MeshletScenePlugin, SceneWorldHdri};
+use scene_loader::{
+    find_manifest_path, MeshletSceneConfig, MeshletSceneManifest, MeshletScenePlugin,
+    SceneInitialView, SceneWorldHdri,
+};
 use skybox::{SkyboxConfig, SkyboxScenePlugin};
 use streaming::{StreamingConfig, StreamingPlugin};
 use vlm::{find_vlm_file_in_dir, VlmConfig, VlmScenePlugin};
@@ -85,6 +88,14 @@ struct Cli {
     /// 区块加载时每帧最多生成的 Meshlet 实体数，避免 GPU staging/PersistentBuffer 同帧暴涨触发 TDR（0 表示不限制）
     #[arg(long, default_value_t = 2)]
     max_spawns_per_frame: usize,
+
+    /// 区块加载时每帧最多发起加载/展开的 Mesh3d_LOD 项数，避免大面积植被同帧暴涨卡顿（0 表示不限制）
+    #[arg(long, default_value_t = 32)]
+    max_mesh3d_spawns_per_frame: usize,
+
+    /// 手动覆盖初始相机世界坐标（格式 `x,y,z`，如 `--camera-pos 72,155,-60`）
+    #[arg(long)]
+    camera_pos: Option<String>,
 
     /// 区块开始异步加载的相机距离（米，匹配 --grid-size 10 空间切分）
     #[arg(long, default_value_t = 32.0)]
@@ -226,6 +237,21 @@ pub struct RenderResolutionConfig {
 #[derive(Resource)]
 struct ScaledRenderTarget {
     image: Handle<Image>,
+}
+
+#[derive(Resource, Clone, Copy, Debug)]
+struct CameraOverridePos(Option<Vec3>);
+
+fn parse_vec3_csv(raw: &str) -> Option<Vec3> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .filter_map(|p| p.trim().parse::<f32>().ok())
+        .collect();
+    if parts.len() == 3 && parts.iter().all(|v| v.is_finite()) {
+        Some(Vec3::new(parts[0], parts[1], parts[2]))
+    } else {
+        None
+    }
 }
 
 fn resolve_bevy_assets_dir() -> String {
@@ -445,11 +471,15 @@ fn main() {
     })
     .insert_resource(vlm_config)
     .insert_resource(skybox_config)
+    .insert_resource(CameraOverridePos(
+        cli.camera_pos.as_deref().and_then(parse_vec3_csv),
+    ))
     .insert_resource(StreamingConfig {
         enabled: !cli.no_streaming,
         load_distance: cli.load_distance,
         unload_distance: cli.unload_distance.max(cli.load_distance + 8.0),
         max_spawns_per_frame: cli.max_spawns_per_frame,
+        max_mesh3d_spawns_per_frame: cli.max_mesh3d_spawns_per_frame,
         ..default()
     })
         .add_plugins((
@@ -506,8 +536,35 @@ fn main() {
     }
 
     app.add_systems(Startup, setup_camera)
+        .add_systems(PostStartup, apply_initial_camera_pose)
         .add_systems(Update, sync_scaled_render_target_on_resize)
         .run();
+}
+
+fn apply_initial_camera_pose(
+    override_pos: Res<CameraOverridePos>,
+    scene_view: Option<Res<SceneInitialView>>,
+    mut cam_q: Query<&mut Transform, With<Camera3d>>,
+) {
+    let Ok(mut cam_tf) = cam_q.single_mut() else {
+        return;
+    };
+    if let Some(pos) = override_pos.0 {
+        let look_at = scene_view
+            .as_ref()
+            .map(|v| v.look_at)
+            .filter(|t| t.distance_squared(pos) > 1.0)
+            .unwrap_or(pos + Vec3::new(0.0, -0.5, -5.0));
+        *cam_tf = Transform::from_translation(pos).looking_at(look_at, Vec3::Y);
+        info!("已按 --camera-pos 覆盖初始相机坐标: pos={:?}, look_at={:?}", pos, look_at);
+    } else if let Some(view) = scene_view {
+        let target = if view.look_at.distance_squared(view.position) > 1.0 {
+            view.look_at
+        } else {
+            view.position + Vec3::NEG_Z * 5.0
+        };
+        *cam_tf = Transform::from_translation(view.position).looking_at(target, Vec3::Y);
+    }
 }
 
 fn compute_scaled_size(output_size: UVec2, scale: f32) -> UVec2 {

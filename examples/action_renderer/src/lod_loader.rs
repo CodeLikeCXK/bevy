@@ -29,6 +29,8 @@ pub struct Mesh3dLodAsset {
     pub lod_meshes: Vec<Handle<Mesh>>,
     /// 各级 LOD 的三角形数量（在加载期缓存，避免 RenderWorld 提取后无法访问 Mesh CPU 缓冲区）
     pub lod_tri_counts: Vec<usize>,
+    /// 局部网格在加载期自动居中扣减的包围盒中心偏移（用于在实例化 Transform 中补偿回原世界位置）
+    pub pivot_offset: Vec3,
 }
 
 #[derive(Default, TypePath)]
@@ -84,6 +86,28 @@ impl AssetLoader for Mesh3dLodLoader {
         decoder.read_exact(bytemuck::cast_slice_mut(&mut normals))?;
         decoder.read_exact(bytemuck::cast_slice_mut(&mut uvs))?;
 
+        // 将顶点坐标居中至局部 AABB 中心，避免 Blender 偏置原点触发 Bevy VisibilityRange Dither 距离撕裂
+        let pivot_offset = if positions.is_empty() {
+            Vec3::ZERO
+        } else {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for p in &positions {
+                let v = Vec3::from_array(*p);
+                min = min.min(v);
+                max = max.max(v);
+            }
+            let center = (min + max) * 0.5;
+            if center.length_squared() > 1e-6 {
+                for p in &mut positions {
+                    p[0] -= center.x;
+                    p[1] -= center.y;
+                    p[2] -= center.z;
+                }
+            }
+            center
+        };
+
         let mut lod_meshes = Vec::with_capacity(lod_count);
         let mut lod_tri_counts = Vec::with_capacity(lod_count);
         for lod_idx in 0..lod_count {
@@ -114,6 +138,7 @@ impl AssetLoader for Mesh3dLodLoader {
         Ok(Mesh3dLodAsset {
             lod_meshes,
             lod_tri_counts,
+            pivot_offset,
         })
     }
 

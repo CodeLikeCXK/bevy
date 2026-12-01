@@ -201,6 +201,13 @@ pub struct GameplayMarker {
     pub spawn_group: String,
 }
 
+/// 由 `setup_meshlet_scene` 计算的场景初始相机推荐位置与朝向（来自 `GAME_SPAWN` 或远距场景包围盒自动对焦）
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct SceneInitialView {
+    pub position: Vec3,
+    pub look_at: Vec3,
+}
+
 #[derive(Resource, Clone)]
 pub struct MeshletSceneConfig {
     /// 磁盘上的场景目录（包含 meshes/ 与可选的 .meshlet_scene.json）
@@ -494,6 +501,12 @@ fn setup_meshlet_scene(
 
         let fallback_mat = standard_materials.add(StandardMaterial::default());
         let mut chunk_map: HashMap<String, ChunkAccumulator> = HashMap::new();
+        let mut meshlet_scene_min = Vec3::splat(f32::INFINITY);
+        let mut meshlet_scene_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut has_meshlet_bounds = false;
+        let mut mesh3d_scene_min = Vec3::splat(f32::INFINITY);
+        let mut mesh3d_scene_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut has_mesh3d_bounds = false;
 
         // 2. 将 Meshlet 实例按 chunk 聚合并累计世界空间包围盒
         for inst in &manifest.meshlet_instances {
@@ -511,6 +524,9 @@ fn setup_meshlet_scene(
                 Vec3::from_array(inst.aabb_min),
                 Vec3::from_array(inst.aabb_max),
             );
+            meshlet_scene_min = meshlet_scene_min.min(wmin);
+            meshlet_scene_max = meshlet_scene_max.max(wmax);
+            has_meshlet_bounds = true;
 
             let static_casts_realtime_shadow = !config.vlm_active || config.static_realtime_shadows;
             let cast_shadows = config.shadows_enabled
@@ -543,6 +559,9 @@ fn setup_meshlet_scene(
                 Vec3::from_array(inst.aabb_min),
                 Vec3::from_array(inst.aabb_max),
             );
+            mesh3d_scene_min = mesh3d_scene_min.min(wmin);
+            mesh3d_scene_max = mesh3d_scene_max.max(wmax);
+            has_mesh3d_bounds = true;
 
             let is_transparent = inst.tag == "MESH3D_TRANS";
             let mat_is_non_opaque = manifest
@@ -581,15 +600,17 @@ fn setup_meshlet_scene(
                     meshlets: acc.meshlets,
                     mesh3ds: acc.mesh3ds,
                     meshlet_handles: HashMap::new(),
+                    mesh3d_handles: HashMap::new(),
                     spawned_entities: Vec::new(),
                     loaded: false,
                     pending_meshlet_cursor: 0,
+                    pending_mesh3d_load_cursor: 0,
                     out_of_range_timer: 0.0,
                 },
             ));
         }
 
-        // 5. 生成清单中的 Gameplay 标记点
+        // 5. 生成清单中的 Gameplay 标记点，并推导高空/偏置场景的初始相机推荐机位
         for marker in &manifest.gameplay_markers {
             commands.spawn((
                 Name::new(marker.name.clone()),
@@ -603,6 +624,55 @@ fn setup_meshlet_scene(
                     spawn_group: marker.spawn_group.clone(),
                 },
             ));
+        }
+
+        if let Some(spawn_marker) = manifest
+            .gameplay_markers
+            .iter()
+            .find(|m| m.tag == "GAME_SPAWN")
+            .or_else(|| manifest.gameplay_markers.first())
+        {
+            let pos = Vec3::from_array(spawn_marker.translation) + Vec3::new(0.0, 1.7, 0.0);
+            let mut rot = Quat::from_array(spawn_marker.rotation);
+            rot = if rot.length_squared() > 1e-6 {
+                rot.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let look_at = pos + (rot * Vec3::NEG_Z) * 5.0;
+            info!(
+                "根据 GAME_SPAWN '{}' 设置初始相机: pos={:?}, look_at={:?}",
+                spawn_marker.name, pos, look_at
+            );
+            commands.insert_resource(SceneInitialView {
+                position: pos,
+                look_at,
+            });
+        } else if let Some((scene_min, scene_max)) = if has_meshlet_bounds {
+            Some((meshlet_scene_min, meshlet_scene_max))
+        } else if has_mesh3d_bounds {
+            Some((mesh3d_scene_min, mesh3d_scene_max))
+        } else {
+            None
+        } {
+            let default_cam = Vec3::new(4.5, 2.2, 5.5);
+            let dist_to_scene = default_cam.clamp(scene_min, scene_max).distance(default_cam);
+            if dist_to_scene > 15.0 {
+                let center = (scene_min + scene_max) * 0.5;
+                let pos = Vec3::new(
+                    center.x,
+                    (center.y + (scene_max.y - scene_min.y) * 0.15).min(scene_max.y + 8.0),
+                    center.z + 12.0,
+                );
+                info!(
+                    "检测到场景包围盒 ({:?} ~ {:?}) 偏离默认相机 {:.1}m，自动将初始相机对焦至 {:?}",
+                    scene_min, scene_max, dist_to_scene, pos
+                );
+                commands.insert_resource(SceneInitialView {
+                    position: pos,
+                    look_at: center,
+                });
+            }
         }
 
         // 6. 生成清单中的灯光：
@@ -888,9 +958,11 @@ fn setup_meshlet_scene(
                 meshlets: items,
                 mesh3ds: Vec::new(),
                 meshlet_handles: HashMap::new(),
+                mesh3d_handles: HashMap::new(),
                 spawned_entities: Vec::new(),
                 loaded: false,
                 pending_meshlet_cursor: 0,
+                pending_mesh3d_load_cursor: 0,
                 out_of_range_timer: 0.0,
             },
         ));

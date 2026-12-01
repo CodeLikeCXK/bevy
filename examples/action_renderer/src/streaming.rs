@@ -29,6 +29,8 @@ pub struct StreamingConfig {
     pub unload_delay_secs: f32,
     /// 区块加载时每帧最多生成的 Meshlet 实体数量（0 表示不限制；分帧生成可避免 GPU PersistentBuffer 暴涨触发 TDR）
     pub max_spawns_per_frame: usize,
+    /// 区块加载时每帧最多发起加载/展开的 Mesh3d_LOD 项数量（0 表示不限制，默认 32 以平滑大面积植被加载）
+    pub max_mesh3d_spawns_per_frame: usize,
 }
 
 impl Default for StreamingConfig {
@@ -39,6 +41,7 @@ impl Default for StreamingConfig {
             unload_distance: 110.0,
             unload_delay_secs: 5.0,
             max_spawns_per_frame: 2,
+            max_mesh3d_spawns_per_frame: 32,
         }
     }
 }
@@ -79,10 +82,13 @@ pub struct SceneChunk {
     pub meshlets: Vec<ChunkMeshletItem>,
     pub mesh3ds: Vec<ChunkMesh3dItem>,
     pub meshlet_handles: HashMap<String, Handle<MeshletMesh>>,
+    pub mesh3d_handles: HashMap<String, Handle<Mesh3dLodAsset>>,
     pub spawned_entities: Vec<Entity>,
     pub loaded: bool,
     /// 分帧生成 Meshlet 实体的当前游标
     pub pending_meshlet_cursor: usize,
+    /// 分帧发起 Mesh3d_LOD 资产异步加载的当前游标
+    pub pending_mesh3d_load_cursor: usize,
     pub out_of_range_timer: f32,
 }
 
@@ -121,6 +127,12 @@ fn update_chunk_streaming(
     } else {
         config.max_spawns_per_frame
     };
+    let mut mesh3d_loads_remaining =
+        if config.max_spawns_per_frame == 0 || config.max_mesh3d_spawns_per_frame == 0 {
+            usize::MAX
+        } else {
+            config.max_mesh3d_spawns_per_frame
+        };
 
     for mut chunk in &mut chunks {
         let dist = if config.enabled {
@@ -133,15 +145,11 @@ fn update_chunk_streaming(
             chunk.out_of_range_timer = 0.0;
             chunk.loaded = true;
             chunk.pending_meshlet_cursor = 0;
+            chunk.pending_mesh3d_load_cursor = 0;
+            chunk.mesh3d_handles.clear();
 
-            // 去重发起当前区块的 .mesh3d_lod 异步加载（待资产就绪后由下一个系统展开 LOD 实体）
-            let mut mesh3d_cache: HashMap<String, Handle<Mesh3dLodAsset>> = HashMap::new();
             for item in &mut chunk.mesh3ds {
-                let handle = mesh3d_cache
-                    .entry(item.asset_path.clone())
-                    .or_insert_with(|| asset_server.load(&item.asset_path))
-                    .clone();
-                item.lod_asset = Some(handle);
+                item.lod_asset = None;
                 item.lods_spawned = false;
             }
 
@@ -167,12 +175,14 @@ fn update_chunk_streaming(
                     commands.entity(entity).despawn();
                 }
                 chunk.meshlet_handles.clear();
+                chunk.mesh3d_handles.clear();
                 for item in &mut chunk.mesh3ds {
                     item.lod_asset = None;
                     item.lods_spawned = false;
                 }
                 chunk.loaded = false;
                 chunk.pending_meshlet_cursor = 0;
+                chunk.pending_mesh3d_load_cursor = 0;
                 chunk.out_of_range_timer = 0.0;
 
                 info!("已卸载远距区块 '{}' 并释放资源句柄", chunk.chunk_name);
@@ -220,22 +230,58 @@ fn update_chunk_streaming(
                 );
             }
         }
+
+        // 分帧发起已激活区块的 .mesh3d_lod 异步加载，防止密集植被场景单帧排队数万 IO
+        if chunk.loaded
+            && chunk.pending_mesh3d_load_cursor < chunk.mesh3ds.len()
+            && mesh3d_loads_remaining > 0
+        {
+            let start = chunk.pending_mesh3d_load_cursor;
+            let batch_count = (chunk.mesh3ds.len() - start).min(mesh3d_loads_remaining);
+            let end = start + batch_count;
+
+            let chunk_ref = &mut *chunk;
+            for idx in start..end {
+                let item = &mut chunk_ref.mesh3ds[idx];
+                let handle = chunk_ref
+                    .mesh3d_handles
+                    .entry(item.asset_path.clone())
+                    .or_insert_with(|| asset_server.load(&item.asset_path))
+                    .clone();
+                item.lod_asset = Some(handle);
+                item.lods_spawned = false;
+            }
+
+            chunk_ref.pending_mesh3d_load_cursor = end;
+            mesh3d_loads_remaining -= batch_count;
+        }
     }
 }
 
 /// 阶段 2：当 `.mesh3d_lod` 异步加载完成后，自动生成各级 LOD 实体并挂载 `VisibilityRange`
 fn spawn_ready_mesh3d_lods(
     mut commands: Commands,
+    config: Res<StreamingConfig>,
     lod_assets: Res<Assets<Mesh3dLodAsset>>,
     mut chunks: Query<&mut SceneChunk>,
 ) {
+    let mut spawns_remaining =
+        if config.max_spawns_per_frame == 0 || config.max_mesh3d_spawns_per_frame == 0 {
+            usize::MAX
+        } else {
+            config.max_mesh3d_spawns_per_frame
+        };
+
     for mut chunk in &mut chunks {
-        if !chunk.loaded {
+        if !chunk.loaded || spawns_remaining == 0 {
             continue;
         }
 
         let mut newly_spawned = Vec::new();
         for item in &mut chunk.mesh3ds {
+            if spawns_remaining == 0 {
+                break;
+            }
             if item.lods_spawned {
                 continue;
             }
@@ -245,6 +291,11 @@ fn spawn_ready_mesh3d_lods(
             let Some(asset) = lod_assets.get(handle) else {
                 continue;
             };
+
+            let mut tf = item.transform;
+            if asset.pivot_offset.length_squared() > 1e-6 {
+                tf.translation += tf.rotation * (tf.scale * asset.pivot_offset);
+            }
 
             let lod_count = asset.lod_meshes.len();
             for (lod_idx, mesh_handle) in asset.lod_meshes.iter().enumerate() {
@@ -261,7 +312,7 @@ fn spawn_ready_mesh3d_lods(
                     Mesh3d(mesh_handle.clone()),
                     Mesh3dLodTris(tri_count),
                     MeshMaterial3d(item.material.clone()),
-                    item.transform,
+                    tf,
                     vis_range,
                 ));
                 if !item.cast_shadows {
@@ -270,6 +321,7 @@ fn spawn_ready_mesh3d_lods(
                 newly_spawned.push(entity_cmds.id());
             }
             item.lods_spawned = true;
+            spawns_remaining -= 1;
         }
 
         chunk.spawned_entities.extend(newly_spawned);
@@ -300,7 +352,7 @@ fn build_visibility_range(
         return VisibilityRange {
             start_margin: start..start,
             end_margin: end..end,
-            use_aabb: true,
+            use_aabb: false,
         };
     }
 
@@ -321,6 +373,6 @@ fn build_visibility_range(
     VisibilityRange {
         start_margin,
         end_margin: end_start..end_end,
-        use_aabb: true,
+        use_aabb: false,
     }
 }
