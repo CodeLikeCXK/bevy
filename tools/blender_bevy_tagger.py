@@ -24,9 +24,13 @@ bl_info = {
 
 import array
 import json
+import logging
 import math
 import os
 import random
+import sys
+import threading
+import time
 from collections import defaultdict, deque
 import bmesh
 import bpy
@@ -163,14 +167,46 @@ class BevyPipelineSettings(bpy.types.PropertyGroup):
     )
     export_path: StringProperty(
         name="导出 GLB 路径",
-        description="导出 .glb 文件的目标路径（支持 // 相对路径）",
+        description="导出 .glb / .gltf 文件的目标路径（支持 // 相对路径）",
         subtype="FILE_PATH",
         default="//scene_tagged.glb",
     )
+    export_format: EnumProperty(
+        name="导出格式",
+        description="默认 GLB 兼容 makemeshlet；若贴图极多且希望零重编码，可切为 GLTF_SEPARATE（同样兼容 makemeshlet）",
+        items=[
+            ("GLB", "GLB (单文件，默认)", "打包为单个 .glb 文件"),
+            ("GLTF_SEPARATE", "glTF Separate (极速分离)", "导出 .gltf + .bin + 原始贴图，跳过贴图重编码"),
+        ],
+        default="GLB",
+    )
+    export_image_format: EnumProperty(
+        name="贴图编码格式",
+        description="默认 AUTO 对原始已打包贴图零重编码直出最快；仅含大尺寸无压缩 PNG 时可改用 JPEG",
+        items=[
+            ("AUTO", "AUTO (原图直出/推荐)", "原始已打包 JPEG/PNG 零重编码直出（多数场景最快）；仅含大尺寸无压缩 PNG 时可切 JPEG"),
+            ("JPEG", "JPEG (有损重编码)", "不透明贴图强制按 JPEG 重编码，带 Alpha 贴图仍用 PNG"),
+            ("WEBP", "WebP", "使用 WebP 压缩导出贴图"),
+            ("NONE", "NONE (跳过贴图)", "仅导出几何/材质参数，不打包贴图（适合仅重导结构）"),
+        ],
+        default="AUTO",
+    )
+    export_image_quality: IntProperty(
+        name="贴图压缩质量",
+        description="JPEG / WebP 导出质量（60~100，默认 92 兼顾高画质与导出速度）",
+        default=92,
+        min=60,
+        max=100,
+    )
+    export_static_fast: BoolProperty(
+        name="静态极速导出 (关动画/骨骼/切线)",
+        description="跳过静态场景不需要的动画、骨骼、形变目标、切线与顶点色扫描，显著加速导出",
+        default=True,
+    )
     export_apply_modifiers: BoolProperty(
         name="应用修改器",
-        description="导出 GLB 时应用物体上的修改器",
-        default=True,
+        description="仅在场景存在未应用修改器时勾选；开启会打散 Mesh 实例化并显著拖慢大场景导出",
+        default=False,
     )
     export_visible_only: BoolProperty(
         name="仅导出可见/可渲染物体",
@@ -269,28 +305,57 @@ class BEVY_OT_apply_tag(bpy.types.Operator):
             self.report({"WARNING"}, "未选中任何物体或激活集合为空")
             return {"CANCELLED"}
 
-        for obj in targets:
-            # 写入核心角标 ID
-            obj["bevy_tag"] = self.tag_id
+        total = len(targets)
+        t_start = time.perf_counter()
+        last_log = t_start
+        wm = context.window_manager
+        wm.progress_begin(0, max(total, 1))
+        try:
+            for idx, obj in enumerate(targets):
+                # 写入核心角标 ID（仅在值变化时写入，避免万级物体触发多余 RNA 脏标记）
+                if obj.get("bevy_tag") != self.tag_id:
+                    obj["bevy_tag"] = self.tag_id
 
-            # 写入分块与参数（优先采用注册表默认值，若用户面板有修改则按场景需求覆盖）
-            if "bevy_chunk" in defaults:
-                obj["bevy_chunk"] = settings.chunk_name.strip() or defaults["bevy_chunk"]
-            if "bevy_lod_ratios" in defaults:
-                obj["bevy_lod_ratios"] = settings.lod_ratios.strip() or defaults["bevy_lod_ratios"]
-            if "bevy_lod_dists" in defaults:
-                obj["bevy_lod_dists"] = settings.lod_dists.strip() or defaults["bevy_lod_dists"]
-            if "bevy_spawn_group" in defaults:
-                obj["bevy_spawn_group"] = settings.spawn_group.strip() or defaults["bevy_spawn_group"]
-            if self.tag_id not in {"GAME_SPAWN", "GAME_COLLIDER"}:
-                if settings.cast_shadows:
-                    if "bevy_cast_shadow" in obj:
-                        del obj["bevy_cast_shadow"]
-                else:
-                    obj["bevy_cast_shadow"] = False
+                # 写入分块与参数（优先采用注册表默认值，若用户面板有修改则按场景需求覆盖）
+                if "bevy_chunk" in defaults:
+                    val = settings.chunk_name.strip() or defaults["bevy_chunk"]
+                    if obj.get("bevy_chunk") != val:
+                        obj["bevy_chunk"] = val
+                if "bevy_lod_ratios" in defaults:
+                    val = settings.lod_ratios.strip() or defaults["bevy_lod_ratios"]
+                    if obj.get("bevy_lod_ratios") != val:
+                        obj["bevy_lod_ratios"] = val
+                if "bevy_lod_dists" in defaults:
+                    val = settings.lod_dists.strip() or defaults["bevy_lod_dists"]
+                    if obj.get("bevy_lod_dists") != val:
+                        obj["bevy_lod_dists"] = val
+                if "bevy_spawn_group" in defaults:
+                    val = settings.spawn_group.strip() or defaults["bevy_spawn_group"]
+                    if obj.get("bevy_spawn_group") != val:
+                        obj["bevy_spawn_group"] = val
+                if self.tag_id not in {"GAME_SPAWN", "GAME_COLLIDER"}:
+                    if settings.cast_shadows:
+                        if "bevy_cast_shadow" in obj:
+                            del obj["bevy_cast_shadow"]
+                    elif obj.get("bevy_cast_shadow") is not False:
+                        obj["bevy_cast_shadow"] = False
 
-            # 设置 Solid 视图颜色，便于无材质着色器编译环境下可视化检查分类结果
-            obj.color = color_rgba
+                # 设置 Solid 视图颜色，便于无材质着色器编译环境下可视化检查分类结果
+                cur_col = obj.color
+                if any(abs(cur_col[i] - color_rgba[i]) > 1e-4 for i in range(4)):
+                    obj.color = color_rgba
+
+                if total >= 200 and (idx & 63) == 63:
+                    wm.progress_update(idx + 1)
+                    now = time.perf_counter()
+                    if now - last_log >= 0.5:
+                        last_log = now
+                        print(
+                            f"[BevyPipeline] 批量打标 [{label}]: {idx + 1}/{total} ({(idx + 1) * 100.0 / total:.1f}%)",
+                            flush=True,
+                        )
+        finally:
+            wm.progress_end()
 
         _ensure_solid_object_color_view(context)
         self.report({"INFO"}, f"已为 {len(targets)} 个物体打标为 [{label}]")
@@ -483,10 +548,11 @@ def _is_object_exportable(obj, visible_only: bool) -> bool:
 
 
 def _estimate_obj_tris(obj) -> int:
-    """快速估算物体三角面数（含 SUBSURF 倍率，无需触发重型 Depsgraph 求值）。"""
+    """O(1) 估算物体三角面数（含 SUBSURF 倍率，无需触发 Python 逐面遍历）。"""
     if obj.type != "MESH" or not obj.data:
         return 0
-    base_tris = sum(max(0, len(p.vertices) - 2) for p in obj.data.polygons)
+    mesh = obj.data
+    base_tris = max(0, len(mesh.loops) - 2 * len(mesh.polygons))
     mult = 1
     for mod in obj.modifiers:
         if mod.type == "SUBSURF" and (mod.show_render or mod.show_viewport):
@@ -514,13 +580,13 @@ def _material_has_gltf_risk(mat) -> bool:
 
 
 def _mesh_has_degenerate_polys(mesh) -> bool:
-    """用底层数组快速检测网格是否存在零面积退化多边形。"""
+    """用底层 C 数组快速检测网格是否存在零面积退化多边形。"""
     poly_count = len(mesh.polygons)
     if poly_count == 0:
         return False
     areas = array.array("f", [0.0]) * poly_count
     mesh.polygons.foreach_get("area", areas)
-    return any(a <= 1e-8 for a in areas)
+    return min(areas) <= 1e-8
 
 
 def _obj_has_bad_scale(obj) -> bool:
@@ -731,63 +797,90 @@ class BEVY_OT_clean_topology(bpy.types.Operator):
 
         processed_meshes = set()
         cleaned_meshes = 0
+        skipped_clean_meshes = 0
         removed_deg_faces = 0
         removed_loose_verts = 0
         added_uvs = 0
 
-        for obj in targets:
-            if obj.type != "MESH" or not obj.data:
-                continue
-            mesh = obj.data
-            m_ptr = mesh.as_pointer()
-            if m_ptr in processed_meshes:
-                continue
-            processed_meshes.add(m_ptr)
+        total_targets = len(targets)
+        last_log = time.perf_counter()
+        wm = context.window_manager
+        wm.progress_begin(0, max(total_targets, 1))
+        try:
+            for t_idx, obj in enumerate(targets):
+                if obj.type != "MESH" or not obj.data:
+                    continue
+                mesh = obj.data
+                m_ptr = mesh.as_pointer()
+                if m_ptr in processed_meshes:
+                    continue
+                processed_meshes.add(m_ptr)
 
-            bm = bmesh.new()
-            try:
-                bm.from_mesh(mesh)
-                # 1. 删除零面积退化面
-                deg_faces = [f for f in bm.faces if f.calc_area() <= 1e-8]
-                if deg_faces:
-                    removed_deg_faces += len(deg_faces)
-                    bmesh.ops.delete(bm, geom=deg_faces, context="FACES")
+                if total_targets >= 50:
+                    now = time.perf_counter()
+                    if now - last_log >= 0.5:
+                        last_log = now
+                        wm.progress_update(t_idx + 1)
+                        print(
+                            f"[BevyPipeline] 拓扑净化进度: {t_idx + 1}/{total_targets} (已处理 {cleaned_meshes}, 跳过 {skipped_clean_meshes})",
+                            flush=True,
+                        )
 
-                # 2. 焊接极近重合顶点
-                if settings.merge_dist > 0.0 and len(bm.verts) > 0:
-                    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=settings.merge_dist)
+                # 快速跳过路径：未开启焊点、UV 已存在且 C 层检测无零面积退化面时，无需构造 bmesh
+                if (
+                    settings.merge_dist <= 0.0
+                    and (not settings.auto_create_uv or len(mesh.uv_layers) > 0)
+                    and not _mesh_has_degenerate_polys(mesh)
+                ):
+                    skipped_clean_meshes += 1
+                    continue
 
-                # 3. 清理游离孤立顶点
-                loose_verts = [v for v in bm.verts if not v.link_faces]
-                if loose_verts:
-                    removed_loose_verts += len(loose_verts)
-                    bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(mesh)
+                    # 1. 删除零面积退化面
+                    deg_faces = [f for f in bm.faces if f.calc_area() <= 1e-8]
+                    if deg_faces:
+                        removed_deg_faces += len(deg_faces)
+                        bmesh.ops.delete(bm, geom=deg_faces, context="FACES")
 
-                # 4. 缺失 UV 时用纯 bmesh 三平面投影补全基础 UVMap（无需切 Edit 模式）
-                if settings.auto_create_uv and len(bm.loops.layers.uv) == 0 and len(bm.faces) > 0:
-                    uv_layer = bm.loops.layers.uv.verify()
-                    for face in bm.faces:
-                        n = face.normal
-                        ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
-                        for loop in face.loops:
-                            co = loop.vert.co
-                            if az >= ax and az >= ay:
-                                loop[uv_layer].uv = (co.x, co.y)
-                            elif ay >= ax and ay >= az:
-                                loop[uv_layer].uv = (co.x, co.z)
-                            else:
-                                loop[uv_layer].uv = (co.y, co.z)
-                    added_uvs += 1
+                    # 2. 焊接极近重合顶点
+                    if settings.merge_dist > 0.0 and len(bm.verts) > 0:
+                        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=settings.merge_dist)
 
-                bm.to_mesh(mesh)
-                mesh.update()
-                cleaned_meshes += 1
-            finally:
-                bm.free()
+                    # 3. 清理游离孤立顶点
+                    loose_verts = [v for v in bm.verts if not v.link_faces]
+                    if loose_verts:
+                        removed_loose_verts += len(loose_verts)
+                        bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
+
+                    # 4. 缺失 UV 时用纯 bmesh 三平面投影补全基础 UVMap（无需切 Edit 模式）
+                    if settings.auto_create_uv and len(bm.loops.layers.uv) == 0 and len(bm.faces) > 0:
+                        uv_layer = bm.loops.layers.uv.verify()
+                        for face in bm.faces:
+                            n = face.normal
+                            ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
+                            for loop in face.loops:
+                                co = loop.vert.co
+                                if az >= ax and az >= ay:
+                                    loop[uv_layer].uv = (co.x, co.y)
+                                elif ay >= ax and ay >= az:
+                                    loop[uv_layer].uv = (co.x, co.z)
+                                else:
+                                    loop[uv_layer].uv = (co.y, co.z)
+                        added_uvs += 1
+
+                    bm.to_mesh(mesh)
+                    mesh.update()
+                    cleaned_meshes += 1
+                finally:
+                    bm.free()
+        finally:
+            wm.progress_end()
 
         self.report(
             {"INFO"},
-            f"拓扑净化完成：{cleaned_meshes} 个 Mesh，清理退化面 {removed_deg_faces} 个，孤立点 {removed_loose_verts} 个，补全 UV {added_uvs} 个",
+            f"拓扑净化完成：处理 {cleaned_meshes} 个 / 跳过健康网格 {skipped_clean_meshes} 个，清理退化面 {removed_deg_faces} 个，孤立点 {removed_loose_verts} 个，补全 UV {added_uvs} 个",
         )
         return {"FINISHED"}
 
@@ -818,129 +911,146 @@ class BEVY_OT_decimate_discrete_leaves(bpy.types.Operator):
         total_dropped_islands = 0
         total_large_preserved = 0
 
-        for obj in targets:
-            if obj.type != "MESH" or not obj.data:
-                continue
-            mesh = obj.data
-            m_ptr = mesh.as_pointer()
-            if m_ptr in processed_meshes:
-                continue
-            processed_meshes.add(m_ptr)
-
-            bm = bmesh.new()
-            try:
-                bm.from_mesh(mesh)
-                bm.verts.ensure_lookup_table()
-                bm.verts.index_update()
-                bm.faces.index_update()
-
-                n_verts = len(bm.verts)
-                before_polys = len(bm.faces)
-                total_before_polys += before_polys
-                if n_verts == 0 or before_polys == 0:
-                    total_after_polys += before_polys
+        total_targets = len(targets)
+        last_log = time.perf_counter()
+        wm = context.window_manager
+        wm.progress_begin(0, max(total_targets, 1))
+        try:
+            for t_idx, obj in enumerate(targets):
+                if obj.type != "MESH" or not obj.data:
                     continue
+                mesh = obj.data
+                m_ptr = mesh.as_pointer()
+                if m_ptr in processed_meshes:
+                    continue
+                processed_meshes.add(m_ptr)
 
-                # 利用物体局部包围盒对角线计算空间体素尺度，用于分层抽稀防止树冠出现空洞塌陷
-                bb = obj.bound_box
-                xs = [p[0] for p in bb]
-                ys = [p[1] for p in bb]
-                zs = [p[2] for p in bb]
-                dx = max(xs) - min(xs)
-                dy = max(ys) - min(ys)
-                dz = max(zs) - min(zs)
-                diag = (dx * dx + dy * dy + dz * dz) ** 0.5
-                cell_size = max(diag / 24.0, 0.05)
+                if total_targets >= 5:
+                    now = time.perf_counter()
+                    if now - last_log >= 0.5:
+                        last_log = now
+                        wm.progress_update(t_idx + 1)
+                        print(
+                            f"[BevyPipeline] 叶片抽稀进度: {t_idx + 1}/{total_targets} (已处理 {mesh_count} 个 Mesh: {obj.name})",
+                            flush=True,
+                        )
 
-                all_verts = list(bm.verts)
-                visited = bytearray(n_verts)
-                voxel_buckets = defaultdict(list)
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(mesh)
+                    bm.verts.ensure_lookup_table()
+                    bm.verts.index_update()
+                    bm.faces.index_update()
 
-                # 1. 遍历连通岛（每片独立小叶片作为一个连通岛；超过阈值的大树干自动跳过）
-                for start_idx in range(n_verts):
-                    if visited[start_idx]:
-                        continue
-                    visited[start_idx] = 1
-                    queue = deque([start_idx])
-                    island_verts = [start_idx]
-                    island_faces = set()
-                    exceeded = False
-
-                    while queue:
-                        cur = queue.popleft()
-                        v = all_verts[cur]
-                        if not exceeded:
-                            for f in v.link_faces:
-                                island_faces.add(f.index)
-                                if len(island_faces) > max_faces:
-                                    exceeded = True
-                                    island_faces.clear()
-                                    island_verts.clear()
-                                    break
-                        for e in v.link_edges:
-                            nb = e.other_vert(v).index
-                            if not visited[nb]:
-                                visited[nb] = 1
-                                queue.append(nb)
-                                if not exceeded:
-                                    island_verts.append(nb)
-
-                    if exceeded:
-                        total_large_preserved += 1
-                        continue
-                    if not island_faces:
+                    n_verts = len(bm.verts)
+                    before_polys = len(bm.faces)
+                    total_before_polys += before_polys
+                    if n_verts == 0 or before_polys == 0:
+                        total_after_polys += before_polys
                         continue
 
-                    inv_n = 1.0 / len(island_verts)
-                    cx = sum(all_verts[vi].co.x for vi in island_verts) * inv_n
-                    cy = sum(all_verts[vi].co.y for vi in island_verts) * inv_n
-                    cz = sum(all_verts[vi].co.z for vi in island_verts) * inv_n
-                    cell_key = (
-                        int(cx // cell_size),
-                        int(cy // cell_size),
-                        int(cz // cell_size),
-                    )
-                    voxel_buckets[cell_key].append((island_verts, cx, cy, cz))
+                    # 利用物体局部包围盒对角线计算空间体素尺度，用于分层抽稀防止树冠出现空洞塌陷
+                    bb = obj.bound_box
+                    xs = [p[0] for p in bb]
+                    ys = [p[1] for p in bb]
+                    zs = [p[2] for p in bb]
+                    dx = max(xs) - min(xs)
+                    dy = max(ys) - min(ys)
+                    dz = max(zs) - min(zs)
+                    diag = (dx * dx + dy * dy + dz * dz) ** 0.5
+                    cell_size = max(diag / 24.0, 0.05)
 
-                # 2. 按空间体素内随机打乱 + 累加配额采样，既精准命中目标减面率又保持全局分布均匀
-                kept_islands = []
-                drop_vert_objs = []
-                accum = 0.5
+                    all_verts = list(bm.verts)
+                    visited = bytearray(n_verts)
+                    voxel_buckets = defaultdict(list)
 
-                for cell_key in sorted(voxel_buckets.keys()):
-                    bucket = voxel_buckets[cell_key]
-                    rng.shuffle(bucket)
-                    for item in bucket:
-                        accum += keep_ratio
-                        if accum >= 1.0:
-                            accum -= 1.0
-                            kept_islands.append(item)
-                        else:
-                            for vi in item[0]:
-                                drop_vert_objs.append(all_verts[vi])
-                            total_dropped_islands += 1
+                    # 1. 遍历连通岛（每片独立小叶片作为一个连通岛；超过阈值的大树干自动跳过）
+                    for start_idx in range(n_verts):
+                        if visited[start_idx]:
+                            continue
+                        visited[start_idx] = 1
+                        queue = deque([start_idx])
+                        island_verts = [start_idx]
+                        island_faces = set()
+                        exceeded = False
 
-                total_kept_islands += len(kept_islands)
+                        while queue:
+                            cur = queue.popleft()
+                            v = all_verts[cur]
+                            if not exceeded:
+                                for f in v.link_faces:
+                                    island_faces.add(f.index)
+                                    if len(island_faces) > max_faces:
+                                        exceeded = True
+                                        island_faces.clear()
+                                        island_verts.clear()
+                                        break
+                            for e in v.link_edges:
+                                nb = e.other_vert(v).index
+                                if not visited[nb]:
+                                    visited[nb] = 1
+                                    queue.append(nb)
+                                    if not exceeded:
+                                        island_verts.append(nb)
 
-                # 3. 直接在局部坐标围绕叶片各自质心放大保留叶片，保住树冠覆盖面积与轮廓
-                if abs(leaf_scale - 1.0) > 1e-4:
-                    for vert_indices, cx, cy, cz in kept_islands:
-                        for vi in vert_indices:
-                            co = all_verts[vi].co
-                            co.x = cx + (co.x - cx) * leaf_scale
-                            co.y = cy + (co.y - cy) * leaf_scale
-                            co.z = cz + (co.z - cz) * leaf_scale
+                        if exceeded:
+                            total_large_preserved += 1
+                            continue
+                        if not island_faces:
+                            continue
 
-                # 4. 一次性批量删除剔除叶片的顶点（自动级联清理关联边与面）
-                if drop_vert_objs:
-                    bmesh.ops.delete(bm, geom=drop_vert_objs, context="VERTS")
+                        inv_n = 1.0 / len(island_verts)
+                        cx = sum(all_verts[vi].co.x for vi in island_verts) * inv_n
+                        cy = sum(all_verts[vi].co.y for vi in island_verts) * inv_n
+                        cz = sum(all_verts[vi].co.z for vi in island_verts) * inv_n
+                        cell_key = (
+                            int(cx // cell_size),
+                            int(cy // cell_size),
+                            int(cz // cell_size),
+                        )
+                        voxel_buckets[cell_key].append((island_verts, cx, cy, cz))
 
-                total_after_polys += len(bm.faces)
-                bm.to_mesh(mesh)
-                mesh.update()
-                mesh_count += 1
-            finally:
-                bm.free()
+                    # 2. 按空间体素内随机打乱 + 累加配额采样，既精准命中目标减面率又保持全局分布均匀
+                    kept_islands = []
+                    drop_vert_objs = []
+                    accum = 0.5
+
+                    for cell_key in sorted(voxel_buckets.keys()):
+                        bucket = voxel_buckets[cell_key]
+                        rng.shuffle(bucket)
+                        for item in bucket:
+                            accum += keep_ratio
+                            if accum >= 1.0:
+                                accum -= 1.0
+                                kept_islands.append(item)
+                            else:
+                                for vi in item[0]:
+                                    drop_vert_objs.append(all_verts[vi])
+                                total_dropped_islands += 1
+
+                    total_kept_islands += len(kept_islands)
+
+                    # 3. 直接在局部坐标围绕叶片各自质心放大保留叶片，保住树冠覆盖面积与轮廓
+                    if abs(leaf_scale - 1.0) > 1e-4:
+                        for vert_indices, cx, cy, cz in kept_islands:
+                            for vi in vert_indices:
+                                co = all_verts[vi].co
+                                co.x = cx + (co.x - cx) * leaf_scale
+                                co.y = cy + (co.y - cy) * leaf_scale
+                                co.z = cz + (co.z - cz) * leaf_scale
+
+                    # 4. 一次性批量删除剔除叶片的顶点（自动级联清理关联边与面）
+                    if drop_vert_objs:
+                        bmesh.ops.delete(bm, geom=drop_vert_objs, context="VERTS")
+
+                    total_after_polys += len(bm.faces)
+                    bm.to_mesh(mesh)
+                    mesh.update()
+                    mesh_count += 1
+                finally:
+                    bm.free()
+        finally:
+            wm.progress_end()
 
         if mesh_count == 0:
             self.report({"WARNING"}, "选中对象中没有可处理的网格")
@@ -1303,34 +1413,340 @@ def _extract_world_hdri_config(scene, glb_filepath):
     }
 
 
+def _extract_hook_item_name(args, kwargs) -> str:
+    """从 io_scene_gltf2 UserExtension 回调参数中安全提取可读名称。"""
+    for candidate in list(args) + list(kwargs.values()):
+        if candidate is None:
+            continue
+        for attr in ("name", "filepath"):
+            val = getattr(candidate, attr, None)
+            if isinstance(val, str) and val:
+                return val
+        for sub_attr in ("blender_object", "blender_mesh", "blender_material", "blender_image"):
+            sub = getattr(candidate, sub_attr, None)
+            val = getattr(sub, "name", None) if sub is not None else None
+            if isinstance(val, str) and val:
+                return val
+    return ""
+
+
+def _sample_main_thread_location(main_tid: int) -> str:
+    """从后台线程安全采样主线程当前调用栈位置（不访问 bpy 数据，仅用于心跳定位慢点）。"""
+    if not main_tid:
+        return ""
+    try:
+        frame = sys._current_frames().get(main_tid)
+        if frame is None:
+            return ""
+        chosen = frame
+        cur = frame
+        for _ in range(12):
+            if cur is None:
+                break
+            filename = cur.f_code.co_filename.replace("\\", "/")
+            co_name = cur.f_code.co_name
+            if not (filename.endswith("/bpy/ops.py") and co_name in {"__call__", "_op_call"}):
+                chosen = cur
+                break
+            cur = cur.f_back
+        norm_path = chosen.f_code.co_filename.replace("\\", "/")
+        lineno = chosen.f_lineno
+        co_name = chosen.f_code.co_name
+        for marker in ("/addons_core/", "/addons/"):
+            idx = norm_path.rfind(marker)
+            if idx != -1:
+                rel = norm_path[idx + len(marker):]
+                addon_dir = rel.split("/", 1)[0]
+                basename = os.path.basename(norm_path)
+                return f"{addon_dir}/{basename}:{lineno}({co_name})"
+        return f"{os.path.basename(norm_path)}:{lineno}({co_name})"
+    except Exception:
+        return ""
+
+
+class _ExportProgressTracker:
+    """线程安全的导出进度跟踪器 + 后台心跳线程（仅在导出期间激活，不接触 bpy 数据）。"""
+
+    STAGE_LABELS = {
+        "node": ("收集节点", "节点"),
+        "mesh": ("导出网格", "网格"),
+        "material": ("导出材质", "材质"),
+        "image": ("编码贴图", "贴图"),
+    }
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._main_tid = None
+        self.active = False
+        self.start_time = 0.0
+        self.last_log_time = 0.0
+        self.stage = "空闲"
+        self.hook_triggered = False
+        self.last_item = ""
+        self.totals = {"node": 0, "mesh": 0, "material": 0, "image": 0}
+        self.done = {"node": 0, "mesh": 0, "material": 0, "image": 0}
+
+    def begin(
+        self,
+        total_nodes: int,
+        total_meshes: int,
+        total_mats: int,
+        total_images: int,
+        filepath: str,
+        params_summary: str = "",
+    ):
+        self.finish()
+        now = time.perf_counter()
+        main_tid = threading.get_ident()
+        with self._lock:
+            self.active = True
+            self._main_tid = main_tid
+            self.start_time = now
+            self.last_log_time = now
+            self.stage = "准备导出 (glTF2 初始化)"
+            self.hook_triggered = False
+            self.last_item = ""
+            self.totals = {
+                "node": max(0, total_nodes),
+                "mesh": max(0, total_meshes),
+                "material": max(0, total_mats),
+                "image": max(0, total_images),
+            }
+            self.done = {"node": 0, "mesh": 0, "material": 0, "image": 0}
+            self._stop_event.clear()
+
+        print("=" * 64, flush=True)
+        print(f"[BevyPipeline] 开始导出 -> {filepath}", flush=True)
+        print(
+            f"[BevyPipeline] 预估规模: 节点 {total_nodes}, 唯一网格 {total_meshes}, 唯一材质 {total_mats}, 引用贴图 {total_images}",
+            flush=True,
+        )
+        if params_summary:
+            print(f"[BevyPipeline] 导出参数: {params_summary}", flush=True)
+        print("[BevyPipeline] 若导出较大场景，Blender 界面可能短暂显示“未响应”，请在此控制台查看实时进度...", flush=True)
+        self._thread = threading.Thread(target=self._heartbeat_loop, name="BevyGltfExportHeartbeat", daemon=True)
+        self._thread.start()
+
+    def _format_counters_locked(self) -> str:
+        parts = []
+        for k, (_, label) in self.STAGE_LABELS.items():
+            t = self.totals[k]
+            d = self.done[k]
+            if t > 0 or d > 0:
+                if t > 0:
+                    parts.append(f"{label} {d}/{t}")
+                else:
+                    parts.append(f"{label} {d}")
+        return " | ".join(parts) if parts else "准备中"
+
+    def _heartbeat_loop(self):
+        while not self._stop_event.wait(0.5):
+            msg = None
+            with self._lock:
+                if not self.active:
+                    break
+                now = time.perf_counter()
+                if now - self.last_log_time >= 2.0:
+                    elapsed = now - self.start_time
+                    counters = self._format_counters_locked()
+                    tail = f" | 当前: {self.last_item}" if self.last_item else ""
+                    stack_loc = _sample_main_thread_location(self._main_tid)
+                    stack_part = f" | 栈: {stack_loc}" if stack_loc else ""
+                    hook_note = (
+                        " (尚未进入节点收集阶段，可能正在执行第三方 pre_export_hook 或以脚本直接运行)"
+                        if (not self.hook_triggered and not stack_loc)
+                        else ""
+                    )
+                    msg = f"[BevyPipeline] [心跳 {elapsed:.1f}s] 阶段: {self.stage} | {counters}{tail}{stack_part}{hook_note}"
+                    self.last_log_time = now
+            if msg:
+                print(msg, flush=True)
+
+    def update(self, kind: str, item_name: str = ""):
+        msg = None
+        with self._lock:
+            if not self.active:
+                return
+            self.hook_triggered = True
+            self.done[kind] = self.done.get(kind, 0) + 1
+            d = self.done[kind]
+            t = self.totals.get(kind, 0)
+            stage_name, label = self.STAGE_LABELS.get(kind, (kind, kind))
+            self.stage = stage_name
+            if item_name:
+                self.last_item = item_name
+            now = time.perf_counter()
+            should_print = (
+                kind == "image"
+                or d == 1
+                or (t > 0 and d == t)
+                or (now - self.last_log_time >= 0.25)
+            )
+            if should_print:
+                elapsed = now - self.start_time
+                pct = f" ({min(100.0, d * 100.0 / t):.1f}%)" if t > 0 else ""
+                count_str = f"{d}/{t}" if t > 0 else f"{d}"
+                item_str = f": {item_name}" if item_name else ""
+                msg = f"[BevyPipeline] [{elapsed:6.1f}s] {stage_name} {count_str}{pct}{item_str}"
+                self.last_log_time = now
+        if msg:
+            print(msg, flush=True)
+
+    def set_stage(self, stage_name: str, force_print: bool = True):
+        msg = None
+        with self._lock:
+            if not self.active:
+                return
+            self.hook_triggered = True
+            self.stage = stage_name
+            now = time.perf_counter()
+            if force_print or (now - self.last_log_time >= 0.5):
+                elapsed = now - self.start_time
+                msg = f"[BevyPipeline] [{elapsed:6.1f}s] {stage_name}"
+                self.last_log_time = now
+        if msg:
+            print(msg, flush=True)
+
+    def log_external(self, text: str):
+        msg = None
+        with self._lock:
+            if not self.active:
+                return
+            now = time.perf_counter()
+            elapsed = now - self.start_time
+            self.last_log_time = now
+            msg = f"[BevyPipeline] [{elapsed:6.1f}s] [glTF2] {text}"
+        if msg:
+            print(msg, flush=True)
+
+    def finish(self):
+        thread = None
+        with self._lock:
+            self.active = False
+            self._stop_event.set()
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+
+_EXPORT_PROGRESS = _ExportProgressTracker()
+
+
+class glTF2ExportUserExtension:
+    """Blender 官方 io_scene_gltf2 导出钩子：仅在点击本插件导出按钮期间向 CMD 上报细粒度进度。"""
+
+    def __init__(self):
+        self.properties = None
+
+    def gather_node_hook(self, *args, **kwargs):
+        if _EXPORT_PROGRESS.active:
+            _EXPORT_PROGRESS.update("node", _extract_hook_item_name(args, kwargs))
+
+    def gather_mesh_hook(self, *args, **kwargs):
+        if _EXPORT_PROGRESS.active:
+            _EXPORT_PROGRESS.update("mesh", _extract_hook_item_name(args, kwargs))
+
+    def gather_material_hook(self, *args, **kwargs):
+        if _EXPORT_PROGRESS.active:
+            _EXPORT_PROGRESS.update("material", _extract_hook_item_name(args, kwargs))
+
+    def gather_image_hook(self, *args, **kwargs):
+        if _EXPORT_PROGRESS.active:
+            _EXPORT_PROGRESS.update("image", _extract_hook_item_name(args, kwargs))
+
+    def gather_scene_hook(self, *args, **kwargs):
+        if _EXPORT_PROGRESS.active:
+            _EXPORT_PROGRESS.set_stage("场景节点与属性装配完成，准备编码资源/写入文件...", force_print=True)
+
+    def gather_gltf_hook(self, *args, **kwargs):
+        if _EXPORT_PROGRESS.active:
+            _EXPORT_PROGRESS.set_stage("所有几何/材质/贴图收集完毕，正在打包写入最终文件...", force_print=True)
+
+
+class _GltfLogForwardHandler(logging.Handler):
+    """兜底日志转发：即使以 Run Script 方式运行脚本，也能同步捕获 io_scene_gltf2 内部阶段日志。"""
+
+    def emit(self, record):
+        if not _EXPORT_PROGRESS.active:
+            return
+        try:
+            text = self.format(record).strip()
+            if text:
+                _EXPORT_PROGRESS.log_external(text)
+        except Exception:
+            pass
+
+
 class BEVY_OT_export_glb(bpy.types.Operator):
     """一键导出含 Custom Properties (extras) 和灯光的 GLB 文件"""
     bl_idname = "bevy.export_glb"
     bl_label = "导出 GLB (含角标与灯光)"
 
     def execute(self, context):
+        t_start = time.perf_counter()
         settings = context.scene.bevy_pipeline_settings
         filepath = bpy.path.abspath(settings.export_path)
         if not filepath:
-            self.report({"ERROR"}, "请先指定有效的导出 GLB 路径")
+            self.report({"ERROR"}, "请先指定有效的导出路径")
             return {"CANCELLED"}
+
+        export_fmt = settings.export_format
+        lower_path = filepath.lower()
+        if export_fmt == "GLTF_SEPARATE" and lower_path.endswith(".glb"):
+            filepath = os.path.splitext(filepath)[0] + ".gltf"
+        elif export_fmt == "GLB" and lower_path.endswith(".gltf"):
+            filepath = os.path.splitext(filepath)[0] + ".glb"
 
         out_dir = os.path.dirname(filepath)
         if out_dir and not os.path.exists(out_dir):
             os.makedirs(out_dir, exist_ok=True)
 
-        # 导出前快速检查零强度灯并提醒
-        zero_lights = sum(
-            1
-            for obj in context.scene.objects
-            if _is_object_exportable(obj, settings.export_visible_only)
-            and obj.type == "LIGHT"
-            and obj.data
-            and obj.data.energy <= 0.01
-            and "hdri_sky" not in obj.name.lower()
-        )
+        # 导出前快速检查零强度灯、未应用修改器提醒，并统计预计导出规模（供 CMD 进度百分比使用）
+        zero_lights = 0
+        unapplied_mod_objs = 0
+        export_node_count = 0
+        unique_mesh_ptrs = set()
+        unique_mat_ptrs = set()
+        unique_img_ptrs = set()
+        for obj in context.scene.objects:
+            if not _is_object_exportable(obj, settings.export_visible_only):
+                continue
+            export_node_count += 1
+            if (
+                obj.type == "LIGHT"
+                and obj.data
+                and obj.data.energy <= 0.01
+                and "hdri_sky" not in obj.name.lower()
+            ):
+                zero_lights += 1
+            elif obj.type == "MESH" and obj.data:
+                if not settings.export_apply_modifiers and any(
+                    m.show_render or m.show_viewport for m in obj.modifiers
+                ):
+                    unapplied_mod_objs += 1
+                unique_mesh_ptrs.add(obj.data.as_pointer())
+                for slot in obj.material_slots:
+                    mat = slot.material
+                    if not mat:
+                        continue
+                    m_ptr = mat.as_pointer()
+                    if m_ptr in unique_mat_ptrs:
+                        continue
+                    unique_mat_ptrs.add(m_ptr)
+                    if mat.use_nodes and mat.node_tree:
+                        for node in mat.node_tree.nodes:
+                            if node.type == "TEX_IMAGE":
+                                img = getattr(node, "image", None)
+                                if img is not None:
+                                    unique_img_ptrs.add(img.as_pointer())
 
+        t_hdri0 = time.perf_counter()
         hdri_cfg = _extract_world_hdri_config(context.scene, filepath)
+        t_hdri = time.perf_counter() - t_hdri0
+
         had_prev_prop = "bevy_world_hdri" in context.scene
         prev_prop_val = context.scene.get("bevy_world_hdri")
         if hdri_cfg is not None:
@@ -1340,29 +1756,106 @@ class BEVY_OT_export_glb(bpy.types.Operator):
 
         export_kwargs = {
             "filepath": filepath,
-            "export_format": "GLB",
+            "export_format": export_fmt,
             "export_extras": True,      # 关键：将 bevy_* 自定义属性写入 glTF extras
             "export_lights": True,      # 导出 KHR_lights_punctual 灯光
             "export_yup": True,
             "export_apply": settings.export_apply_modifiers,
         }
-        # 动态兼容不同 Blender 版本的可见/可渲染过滤开关
+        # 动态兼容不同 Blender 版本的可见性、贴图格式及静态极速导出开关
         try:
             rna_props = bpy.ops.export_scene.gltf.get_rna_type().properties
             if "use_visible" in rna_props:
                 export_kwargs["use_visible"] = settings.export_visible_only
             if "use_renderable" in rna_props:
                 export_kwargs["use_renderable"] = settings.export_visible_only
+            if "export_image_format" in rna_props:
+                valid_img_fmts = {item.identifier for item in rna_props["export_image_format"].enum_items}
+                if settings.export_image_format in valid_img_fmts:
+                    export_kwargs["export_image_format"] = settings.export_image_format
+            if "export_image_quality" in rna_props:
+                export_kwargs["export_image_quality"] = settings.export_image_quality
+            if export_fmt == "GLTF_SEPARATE" and "export_keep_originals" in rna_props:
+                export_kwargs["export_keep_originals"] = True
+            if settings.export_static_fast:
+                for bool_key in (
+                    "export_animations",
+                    "export_skins",
+                    "export_morph",
+                    "export_tangents",
+                    "export_cameras",
+                ):
+                    if bool_key in rna_props:
+                        export_kwargs[bool_key] = False
+                if "export_vertex_color" in rna_props:
+                    vc_items = {item.identifier for item in rna_props["export_vertex_color"].enum_items}
+                    if "NONE" in vc_items:
+                        export_kwargs["export_vertex_color"] = "NONE"
+                elif "export_colors" in rna_props:
+                    export_kwargs["export_colors"] = False
         except Exception:
             pass
 
+        t_gltf0 = time.perf_counter()
+        gltf_logger = logging.getLogger("io_scene_gltf2")
+        prev_log_level = gltf_logger.level
+        log_handler = _GltfLogForwardHandler()
+        log_handler.setLevel(logging.INFO)
+        gltf_logger.addHandler(log_handler)
+        if gltf_logger.level == logging.NOTSET or gltf_logger.level > logging.INFO:
+            gltf_logger.setLevel(logging.INFO)
+
+        # 避免第三方插件 anvil-level-design 的 pre_export_hook 在导出瞬间执行 FULL_COPY + separate(LOOSE)
+        anvil_props = getattr(context.scene, "level_design_props", None)
+        anvil_bypassed = False
+        prev_anvil_enabled = False
+        if (
+            anvil_props is not None
+            and hasattr(anvil_props, "gltf_anvil_enabled")
+            and bool(anvil_props.gltf_anvil_enabled)
+        ):
+            prev_anvil_enabled = True
+            anvil_props.gltf_anvil_enabled = False
+            anvil_bypassed = True
+            print(
+                "[BevyPipeline] 检测到 Anvil Level Design glTF 预处理钩子已开启，已在本轮 Bevy 导出期间临时绕过（避免 separate(LOOSE) 拆散网格并拖慢导出），导出后自动恢复。",
+                flush=True,
+            )
+
+        params_summary = (
+            f"format={export_kwargs.get('export_format')}, "
+            f"img={export_kwargs.get('export_image_format', settings.export_image_format)}, "
+            f"quality={export_kwargs.get('export_image_quality', settings.export_image_quality)}, "
+            f"apply={export_kwargs.get('export_apply')}, "
+            f"visible={export_kwargs.get('use_visible', settings.export_visible_only)}, "
+            f"static_fast={settings.export_static_fast}, "
+            f"anvil_bypass={anvil_bypassed}"
+        )
+
+        _EXPORT_PROGRESS.begin(
+            export_node_count,
+            len(unique_mesh_ptrs),
+            len(unique_mat_ptrs),
+            len(unique_img_ptrs),
+            filepath,
+            params_summary=params_summary,
+        )
         try:
             bpy.ops.export_scene.gltf(**export_kwargs)
         finally:
+            _EXPORT_PROGRESS.finish()
+            if anvil_bypassed:
+                try:
+                    anvil_props.gltf_anvil_enabled = prev_anvil_enabled
+                except Exception:
+                    pass
+            gltf_logger.removeHandler(log_handler)
+            gltf_logger.setLevel(prev_log_level)
             if had_prev_prop:
                 context.scene["bevy_world_hdri"] = prev_prop_val
             elif "bevy_world_hdri" in context.scene:
                 del context.scene["bevy_world_hdri"]
+        t_gltf = time.perf_counter() - t_gltf0
 
         sidecar_path = os.path.splitext(filepath)[0] + ".bevy_hdri.json"
         if hdri_cfg is not None:
@@ -1374,14 +1867,45 @@ class BEVY_OT_export_glb(bpy.types.Operator):
             except OSError:
                 pass
 
+        t_total = time.perf_counter() - t_start
+        size_mb = os.path.getsize(filepath) / (1024.0 * 1024.0) if os.path.isfile(filepath) else 0.0
+        print(
+            f"[BevyPipeline] 导出完成 ({export_fmt}, img={settings.export_image_format}, apply={settings.export_apply_modifiers}, fast={settings.export_static_fast}): "
+            f"{filepath} ({size_mb:.2f} MB) | HDRI={t_hdri:.2f}s, glTF={t_gltf:.2f}s, 总耗时={t_total:.2f}s",
+            flush=True,
+        )
+        print("=" * 64, flush=True)
+
         hdri_note = f"（含 World HDRI: {os.path.basename(hdri_cfg['image'])}）" if hdri_cfg else ""
+        mod_note = (
+            f"；提示: 有 {unapplied_mod_objs} 个物体含未应用修改器且未勾选应用修改器"
+            if unapplied_mod_objs > 0
+            else ""
+        )
         if zero_lights > 0:
             self.report(
                 {"WARNING"},
-                f"GLB 已导出: {filepath}{hdri_note}（提示：仍有 {zero_lights} 盏灯强度为 0，建议先点“修复零强度灯光”）",
+                f"导出完成 ({t_total:.2f}s, {size_mb:.1f}MB): {filepath}{hdri_note}（仍有 {zero_lights} 盏灯强度为 0{mod_note}）",
             )
         else:
-            self.report({"INFO"}, f"GLB 导出成功: {filepath}{hdri_note}")
+            self.report(
+                {"INFO"},
+                f"导出成功 ({t_total:.2f}s, {size_mb:.1f}MB): {filepath}{hdri_note}{mod_note}",
+            )
+        return {"FINISHED"}
+
+
+class BEVY_OT_toggle_console(bpy.types.Operator):
+    """打开或隐藏 Blender 系统控制台 (CMD) 窗口，用于查看实时导出进度"""
+    bl_idname = "bevy.toggle_console"
+    bl_label = "打开/切换 CMD 控制台"
+
+    def execute(self, context):
+        try:
+            bpy.ops.wm.console_toggle()
+        except Exception as exc:
+            self.report({"WARNING"}, f"当前平台不支持切换系统控制台（请在终端启动 Blender 查看日志）: {exc}")
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -1494,9 +2018,18 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
         util_box.operator("bevy.merge_similar_materials", icon="NODE_MATERIAL")
         util_box.operator("bevy.fix_zero_lights", icon="LIGHT")
         util_box.prop(settings, "export_path")
+        util_box.prop(settings, "export_format")
+        util_box.prop(settings, "export_image_format")
+        if settings.export_image_format in {"JPEG", "WEBP"}:
+            util_box.prop(settings, "export_image_quality")
+        util_box.prop(settings, "export_static_fast")
         util_box.prop(settings, "export_visible_only")
         util_box.prop(settings, "export_apply_modifiers")
-        util_box.operator("bevy.export_glb", icon="FILE_3D")
+        if bool(getattr(getattr(context.scene, "level_design_props", None), "gltf_anvil_enabled", False)):
+            util_box.label(text="提示: 导出时将自动绕过 Anvil 拆网格钩子", icon="INFO")
+        export_row = util_box.row(align=True)
+        export_row.operator("bevy.export_glb", icon="FILE_3D")
+        export_row.operator("bevy.toggle_console", text="", icon="CONSOLE")
 
 
 CLASSES = (
@@ -1515,6 +2048,7 @@ CLASSES = (
     BEVY_OT_disable_foliage_shadows,
     BEVY_OT_fix_zero_lights,
     BEVY_OT_export_glb,
+    BEVY_OT_toggle_console,
     BEVY_PT_pipeline_panel,
 )
 
