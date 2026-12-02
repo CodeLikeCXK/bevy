@@ -29,8 +29,8 @@ use crate::lod_mesh::{
 };
 use crate::texture_export::SemanticTextureExporter;
 use crate::vlm_baker::{
-    bake_and_save_vlm, estimate_gltf_image_avg_linear_rgb, VlmBakeConfig, VlmMaterialInfo,
-    VlmSceneCollector,
+    bake_and_save_vlm, build_alpha_mask_from_gltf_image, estimate_gltf_image_avg_linear_rgb,
+    VlmBakeConfig, VlmMaterialInfo, VlmSceneCollector,
 };
 
 /// 内存异步写入适配器，实现 futures_io::AsyncWrite（供 Bevy AssetSaver 使用）
@@ -240,6 +240,7 @@ struct InheritedNodeTags {
     lod_dists: Option<String>,
     spawn_group: String,
     cast_shadows: bool,
+    vlm_shadow: Option<bool>,
 }
 
 impl Default for InheritedNodeTags {
@@ -251,6 +252,7 @@ impl Default for InheritedNodeTags {
             lod_dists: None,
             spawn_group: "default".to_string(),
             cast_shadows: true,
+            vlm_shadow: None,
         }
     }
 }
@@ -329,6 +331,7 @@ pub struct SceneExportOptions<'a> {
 
 struct SceneContext<'a> {
     buffers: &'a [gltf::buffer::Data],
+    images: &'a [gltf::image::Data],
     tex_exporter: SemanticTextureExporter<'a>,
     image_avg_colors: &'a [[f32; 3]],
     options: &'a SceneExportOptions<'a>,
@@ -336,6 +339,7 @@ struct SceneContext<'a> {
     material_map: HashMap<MaterialKey, u32>,
     materials: Vec<SceneMaterial>,
     vlm_materials: Vec<VlmMaterialInfo>,
+    alpha_mask_cache: HashMap<(usize, u8, u8), Option<u32>>,
     /// 当前活跃静态批次序号：Key = (chunk_id, material_id, cast_shadows)
     active_batch_seq: HashMap<(String, u32, bool), usize>,
     /// 静态 Meshlet 合并池：Key = (chunk_id, material_id, cast_shadows, batch_seq)
@@ -359,6 +363,8 @@ struct SceneContext<'a> {
     collider_skipped_count: usize,
     degenerate_tris_removed: usize,
     degenerate_prims_skipped: usize,
+    vlm_alpha_mask_prims: usize,
+    vlm_excluded_foliage_prims: usize,
 }
 
 pub fn run_scene_export(
@@ -422,6 +428,7 @@ pub fn run_scene_export(
 
     let mut ctx = SceneContext {
         buffers,
+        images,
         tex_exporter,
         image_avg_colors: &image_avg_colors,
         options,
@@ -429,6 +436,7 @@ pub fn run_scene_export(
         material_map: HashMap::new(),
         materials: Vec::new(),
         vlm_materials: Vec::new(),
+        alpha_mask_cache: HashMap::new(),
         active_batch_seq: HashMap::new(),
         static_batches: HashMap::new(),
         ao_occluders: AoOccluderCollector::default(),
@@ -446,6 +454,8 @@ pub fn run_scene_export(
         collider_skipped_count: 0,
         degenerate_tris_removed: 0,
         degenerate_prims_skipped: 0,
+        vlm_alpha_mask_prims: 0,
+        vlm_excluded_foliage_prims: 0,
     };
 
     // 2. 遍历场景树：继承角标 Flag、按角标与材质分流几何体、提取灯光与 Gameplay 点
@@ -484,6 +494,15 @@ pub fn run_scene_export(
             ctx.tex_exporter.exported_count,
             ctx.tex_exporter.resized_count,
             ctx.tex_exporter.orm_packed_count
+        );
+    }
+    if options.vlm.enabled && (ctx.vlm_alpha_mask_prims > 0 || ctx.vlm_excluded_foliage_prims > 0)
+    {
+        println!(
+            "      VLM 阴影分流: 静态 AlphaMask 透射遮挡图元 {} ({} 面，0 表面砖块) | 动态跳过图元 {}",
+            ctx.vlm_alpha_mask_prims,
+            ctx.vlm_collector.occluder_only_triangle_count(),
+            ctx.vlm_excluded_foliage_prims
         );
     }
 
@@ -793,7 +812,18 @@ fn resolve_node_tags(node: &gltf::Node, parent: &InheritedNodeTags) -> Inherited
     if let Some(cast_shadow) = val.get("bevy_cast_shadow").and_then(|v| v.as_bool()) {
         out.cast_shadows = cast_shadow;
     }
+    if let Some(vlm_shadow) = val.get("bevy_vlm_shadow").and_then(|v| v.as_bool()) {
+        out.vlm_shadow = Some(vlm_shadow);
+    }
     out
+}
+
+fn gltf_wrap_to_vlm_code(mode: gltf::texture::WrappingMode) -> u8 {
+    match mode {
+        gltf::texture::WrappingMode::Repeat => 0,
+        gltf::texture::WrappingMode::ClampToEdge => 1,
+        gltf::texture::WrappingMode::MirroredRepeat => 2,
+    }
 }
 
 /// 预扫描统计每个 `(mesh_index, prim_index)` 在场景中（非镜像且可渲染节点）的引用次数，用于自动实例化检测
@@ -1102,6 +1132,15 @@ fn visit_node(
                     .collect::<Vec<_>>()
                     .join("_");
 
+                let vlm_excluded = is_dynamic_by_prefix
+                    || tags.bevy_tag == "MESHLET_DYN"
+                    || tags.bevy_tag == "MESH3D_DYN"
+                    || tags.vlm_shadow == Some(false)
+                    || node.skin().is_some();
+
+                let effective_is_mask =
+                    alpha_mode == gltf::material::AlphaMode::Mask || force_lod_alpha_mask;
+
                 if (ctx.options.ao.is_active() || ctx.options.vlm.enabled)
                     && alpha_mode == gltf::material::AlphaMode::Opaque
                     && !is_dynamic_by_prefix
@@ -1111,7 +1150,7 @@ fn visit_node(
                         ctx.ao_occluders
                             .push_indexed_mesh(&positions, &indices, Some(&world));
                     }
-                    if ctx.options.vlm.enabled {
+                    if ctx.options.vlm.enabled && !vlm_excluded {
                         let local_n = ensure_local_normals(&positions, normals.as_deref(), &indices);
                         let mat_info = ctx
                             .vlm_materials
@@ -1129,6 +1168,68 @@ fn visit_node(
                             Some(&world),
                             mat_info,
                         );
+                    }
+                } else if ctx.options.vlm.enabled
+                    && ctx.options.vlm.alpha_mask_shadows
+                    && effective_is_mask
+                {
+                    if vlm_excluded {
+                        ctx.vlm_excluded_foliage_prims += 1;
+                    } else {
+                        let base_alpha = gltf_mat.pbr_metallic_roughness().base_color_factor()[3];
+                        let raw_cutoff = gltf_mat.alpha_cutoff().unwrap_or(0.5);
+                        if base_alpha > 1e-4 && raw_cutoff <= base_alpha {
+                            let base_info = gltf_mat.pbr_metallic_roughness().base_color_texture();
+                            let mask_id_opt = if let Some(ref info) = base_info {
+                                let img_idx = info.texture().source().index();
+                                let sampler = info.texture().sampler();
+                                let wrap_u = gltf_wrap_to_vlm_code(sampler.wrap_s());
+                                let wrap_v = gltf_wrap_to_vlm_code(sampler.wrap_t());
+                                *ctx.alpha_mask_cache
+                                    .entry((img_idx, wrap_u, wrap_v))
+                                    .or_insert_with(|| {
+                                        ctx.images.get(img_idx).and_then(|img| {
+                                            build_alpha_mask_from_gltf_image(
+                                                img,
+                                                ctx.options.vlm.alpha_mask_max_size,
+                                                wrap_u,
+                                                wrap_v,
+                                            )
+                                            .map(|m| ctx.vlm_collector.add_alpha_mask(m))
+                                        })
+                                    })
+                            } else {
+                                None
+                            };
+                            let uv_tf = base_info
+                                .as_ref()
+                                .and_then(|t| t.texture_transform().and_then(extract_uv_transform));
+                            let local_n =
+                                ensure_local_normals(&positions, normals.as_deref(), &indices);
+                            let mat_info = ctx
+                                .vlm_materials
+                                .get(mat_id as usize)
+                                .copied()
+                                .unwrap_or(VlmMaterialInfo {
+                                    diffuse_albedo: [0.5, 0.5, 0.5],
+                                    emissive: [0.0, 0.0, 0.0],
+                                    double_sided: true,
+                                });
+                            let eff_cutoff = (raw_cutoff / base_alpha).clamp(0.0, 1.001);
+                            ctx.vlm_collector.push_indexed_mesh_ex(
+                                &positions,
+                                &local_n,
+                                Some(&uvs),
+                                &indices,
+                                Some(&world),
+                                mat_info,
+                                uv_tf,
+                                mask_id_opt.unwrap_or(u32::MAX),
+                                eff_cutoff,
+                                true,
+                            );
+                            ctx.vlm_alpha_mask_prims += 1;
+                        }
                     }
                 }
 
@@ -1248,13 +1349,16 @@ fn visit_node(
                 if auto_instanced {
                     ctx.auto_instanced_count += 1;
                 }
-                let is_dynamic_instance = is_dynamic_by_prefix || tags.bevy_tag == "MESHLET_DYN";
+                let is_dynamic_instance = is_dynamic_by_prefix
+                    || tags.bevy_tag == "MESHLET_DYN"
+                    || tags.bevy_tag == "MESH3D_DYN"
+                    || node.skin().is_some();
                 if !is_dynamic_instance {
                     if ctx.options.ao.is_active() {
                         ctx.ao_occluders
                             .push_indexed_mesh(&positions, &indices, Some(&world));
                     }
-                    if ctx.options.vlm.enabled {
+                    if ctx.options.vlm.enabled && tags.vlm_shadow != Some(false) {
                         let local_n = ensure_local_normals(&positions, normals.as_deref(), &indices);
                         let mat_info = ctx
                             .vlm_materials

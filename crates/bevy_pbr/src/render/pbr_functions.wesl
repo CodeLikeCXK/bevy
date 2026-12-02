@@ -639,7 +639,14 @@ fn apply_pbr_lighting(
 
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u) {
-            if ((view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+            var skip_rt_sun_shadow = false;
+            @if(VIRTUAL_LIGHTMAP && !AO_DEBUG_VLM_SUN_SHADOW) {
+                if (i == 0u && vlm_coverage > 0.5 && vlm_sun_shadow <= 0.001) {
+                    shadow = 0.0;
+                    skip_rt_sun_shadow = true;
+                }
+            }
+            if (!skip_rt_sun_shadow && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
                 shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
             }
             shadow *= in.directional_shadow_factor;
@@ -778,16 +785,18 @@ fn apply_pbr_lighting(
             vec3<f32>(1.35f),
         );
         @if(ENVIRONMENT_MAP) {
-            let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
             let env_geo = environment_map::sample_view_diffuse_irradiance(geo_n);
             vlm_env_geo_luma = dot(env_geo, vlm_luma_weights);
-            if (vlm_env_geo_luma > 1e-4f) {
+            if (vlm_env_geo_luma > 1e-4f && dot(in.N, geo_n) < 0.995f) {
+                let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
                 let floor_c = max(vlm_env_geo_luma * 0.25f, 1e-4f);
                 vlm_dir_mod = clamp(
                     (env_n + vec3<f32>(floor_c)) / (env_geo + vec3<f32>(floor_c)),
                     vec3<f32>(0.55f),
                     vec3<f32>(1.45f),
                 );
+            } else {
+                vlm_dir_mod = vec3<f32>(1.0f);
             }
         }
 
@@ -841,7 +850,7 @@ fn apply_pbr_lighting(
     let environment_light = environment_map::environment_map_light(
         environment_map_lighting_input,
         &clusterable_object_index_ranges,
-        found_diffuse_indirect,
+        found_diffuse_indirect || (vlm_diffuse_blend >= 0.999f),
     );
 
     // Cooperative sky + VXGI division of labor:

@@ -20,7 +20,7 @@ use bevy_math::{EulerRot, Mat3, Mat4, Quat, Vec2, Vec3};
 use bevy_tasks::{AsyncComputeTaskPool, ParallelSlice};
 use lz4_flex::frame::FrameEncoder;
 
-use crate::scene::{SceneLight, SceneMaterial, SceneWorldHdri};
+use crate::scene::{SceneLight, SceneMaterial, SceneUvTransform, SceneWorldHdri};
 
 pub const VLM_FILE_MAGIC: &[u8; 8] = b"BVVLM001";
 pub const VLM_FILE_VERSION: u32 = 2;
@@ -70,6 +70,10 @@ pub struct VlmBakeConfig {
     pub local_light_radius: f32,
     /// 优先使用 headless wgpu Compute Shader 进行 GPU 烘焙（失败自动回退多线程 CPU）
     pub use_gpu: bool,
+    /// 将静态 AlphaMode::Mask 物件（如树叶、镂空栅栏）作为透明穿透阴影遮挡体纳入 VLM 光线追踪（不为其生成表面砖块）
+    pub alpha_mask_shadows: bool,
+    /// AlphaMask 降采样缓存的最大边长（像素，默认 256）
+    pub alpha_mask_max_size: u32,
 }
 
 impl Default for VlmBakeConfig {
@@ -93,6 +97,8 @@ impl Default for VlmBakeConfig {
             local_light_clearance: 0.35,
             local_light_radius: 0.15,
             use_gpu: true,
+            alpha_mask_shadows: true,
+            alpha_mask_max_size: 256,
         }
     }
 }
@@ -257,6 +263,128 @@ pub fn estimate_gltf_image_avg_linear_rgb(data: &gltf::image::Data) -> [f32; 3] 
     ]
 }
 
+/// 离线降采样后的 AlphaMask 单通道遮罩（用于静态 AlphaMode::Mask 透射阴影光线追踪）
+#[derive(Clone, Debug)]
+pub struct VlmAlphaMask {
+    pub width: u32,
+    pub height: u32,
+    /// UV 寻址模式：0 = Repeat, 1 = Clamp, 2 = MirroredRepeat
+    pub wrap_u: u8,
+    pub wrap_v: u8,
+    /// 线性 8-bit Alpha (`0..=255`)
+    pub pixels: Vec<u8>,
+}
+
+impl VlmAlphaMask {
+    #[inline]
+    fn wrap_coord(c: f32, mode: u8) -> f32 {
+        match mode {
+            1 => c.clamp(0.0, 0.99999),
+            2 => {
+                let p = c.rem_euclid(2.0);
+                let m = if p >= 1.0 { 2.0 - p } else { p };
+                m.clamp(0.0, 0.99999)
+            }
+            _ => c.rem_euclid(1.0).clamp(0.0, 0.99999),
+        }
+    }
+
+    #[inline]
+    pub fn sample_alpha(&self, u: f32, v: f32) -> f32 {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return 1.0;
+        }
+        let wu = Self::wrap_coord(u, self.wrap_u);
+        let wv = Self::wrap_coord(v, self.wrap_v);
+        let x = ((wu * self.width as f32).floor() as u32).min(self.width - 1);
+        let y = ((wv * self.height as f32).floor() as u32).min(self.height - 1);
+        self.pixels[(y * self.width + x) as usize] as f32 / 255.0
+    }
+}
+
+/// 从 glTF 解码贴图提取 Alpha 通道并按最大边长盒式降采样为 `VlmAlphaMask`；
+/// 若源贴图不含 Alpha 通道（例如 RGB/R8），返回 `None`（代表全不透明 Alpha=1.0）。
+pub fn build_alpha_mask_from_gltf_image(
+    data: &gltf::image::Data,
+    max_dim: u32,
+    wrap_u: u8,
+    wrap_v: u8,
+) -> Option<VlmAlphaMask> {
+    use gltf::image::Format;
+    let sw = data.width;
+    let sh = data.height;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+
+    let extract_src_alpha = |idx: usize| -> Option<f32> {
+        match data.format {
+            Format::R8G8B8A8 => Some(data.pixels[idx * 4 + 3] as f32 / 255.0),
+            Format::R16G16B16A16 => {
+                let off = idx * 8 + 6;
+                Some(u16::from_le_bytes([data.pixels[off], data.pixels[off + 1]]) as f32 / 65535.0)
+            }
+            Format::R32G32B32A32FLOAT => {
+                let off = idx * 16 + 12;
+                Some(
+                    f32::from_le_bytes(data.pixels[off..off + 4].try_into().unwrap())
+                        .clamp(0.0, 1.0),
+                )
+            }
+            _ => None,
+        }
+    };
+
+    // Quick format support probe
+    extract_src_alpha(0)?;
+
+    let max_dim = max_dim.clamp(16, 1024);
+    let max_side = sw.max(sh);
+    let (dw, dh) = if max_side <= max_dim {
+        (sw, sh)
+    } else {
+        let scale = max_dim as f32 / max_side as f32;
+        (
+            ((sw as f32 * scale).round() as u32).max(1),
+            ((sh as f32 * scale).round() as u32).max(1),
+        )
+    };
+
+    let mut pixels = Vec::with_capacity((dw * dh) as usize);
+    for dy in 0..dh {
+        let sy0 = ((dy as u64 * sh as u64) / dh as u64) as u32;
+        let sy1 = (((dy as u64 + 1) * sh as u64) / dh as u64)
+            .max(sy0 as u64 + 1)
+            .min(sh as u64) as u32;
+        for dx in 0..dw {
+            let sx0 = ((dx as u64 * sw as u64) / dw as u64) as u32;
+            let sx1 = (((dx as u64 + 1) * sw as u64) / dw as u64)
+                .max(sx0 as u64 + 1)
+                .min(sw as u64) as u32;
+            let mut sum = 0.0f32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    if let Some(a) = extract_src_alpha((sy * sw + sx) as usize) {
+                        sum += a;
+                        cnt += 1;
+                    }
+                }
+            }
+            let avg = if cnt > 0 { sum / cnt as f32 } else { 1.0 };
+            pixels.push((avg.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+
+    Some(VlmAlphaMask {
+        width: dw,
+        height: dh,
+        wrap_u,
+        wrap_v,
+        pixels,
+    })
+}
+
 // ============================================================================
 // 共享空间哈希函数（与 virtual_lightmap.wesl 保持位级完全一致；砖块键的构造与原项目 getTileKey 相同，见 README §6）
 // ============================================================================
@@ -350,10 +478,16 @@ pub(crate) struct VlmTri {
     pub(crate) n0: [f32; 3],
     pub(crate) n1: [f32; 3],
     pub(crate) n2: [f32; 3],
+    pub(crate) uv0: [f32; 2],
+    pub(crate) uv1: [f32; 2],
+    pub(crate) uv2: [f32; 2],
     pub(crate) geom_normal: [f32; 3],
     pub(crate) albedo: [f32; 3],
     pub(crate) emissive: [f32; 3],
     pub(crate) double_sided: bool,
+    pub(crate) alpha_mask_id: u32,
+    pub(crate) alpha_cutoff: f32,
+    pub(crate) occluder_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -384,10 +518,18 @@ struct RayHit {
 #[derive(Default)]
 pub struct VlmSceneCollector {
     metas: Vec<BuildMeta>,
+    alpha_masks: Vec<VlmAlphaMask>,
     total_area: f64,
+    occluder_only_tris: usize,
 }
 
 impl VlmSceneCollector {
+    pub fn add_alpha_mask(&mut self, mask: VlmAlphaMask) -> u32 {
+        let id = self.alpha_masks.len() as u32;
+        self.alpha_masks.push(mask);
+        id
+    }
+
     pub fn push_indexed_mesh(
         &mut self,
         positions: &[[f32; 3]],
@@ -395,6 +537,34 @@ impl VlmSceneCollector {
         indices: &[u32],
         world: Option<&Mat4>,
         mat: VlmMaterialInfo,
+    ) {
+        self.push_indexed_mesh_ex(
+            positions,
+            normals,
+            None,
+            indices,
+            world,
+            mat,
+            None,
+            u32::MAX,
+            0.5,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_indexed_mesh_ex(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: Option<&[[f32; 2]]>,
+        indices: &[u32],
+        world: Option<&Mat4>,
+        mat: VlmMaterialInfo,
+        uv_transform: Option<SceneUvTransform>,
+        alpha_mask_id: u32,
+        alpha_cutoff: f32,
+        occluder_only: bool,
     ) {
         let normal_mat = world.map(|m| {
             let lin = Mat3::from_mat4(*m);
@@ -405,6 +575,20 @@ impl VlmSceneCollector {
             }
         });
         let flip_winding = world.is_some_and(|m| m.determinant() < 0.0);
+
+        let xform_uv = |idx: usize| -> [f32; 2] {
+            let raw = uvs.and_then(|arr| arr.get(idx)).copied().unwrap_or([0.0, 0.0]);
+            if let Some(tf) = uv_transform {
+                let s = [raw[0] * tf.scale[0], raw[1] * tf.scale[1]];
+                let (sin_r, cos_r) = (-tf.rotation).sin_cos();
+                [
+                    s[0] * cos_r - s[1] * sin_r + tf.offset[0],
+                    s[0] * sin_r + s[1] * cos_r + tf.offset[1],
+                ]
+            } else {
+                raw
+            }
+        };
 
         self.metas.reserve(indices.len() / 3);
         for tri in indices.chunks_exact(3) {
@@ -464,8 +648,15 @@ impl VlmSceneCollector {
             let n0 = xform_n(i0);
             let n1 = xform_n(i1);
             let n2 = xform_n(i2);
+            let uv0 = xform_uv(i0);
+            let uv1 = xform_uv(i1);
+            let uv2 = xform_uv(i2);
 
-            self.total_area += area as f64;
+            if occluder_only {
+                self.occluder_only_tris += 1;
+            } else {
+                self.total_area += area as f64;
+            }
             self.metas.push(BuildMeta {
                 tri: VlmTri {
                     p0: p0.to_array(),
@@ -474,10 +665,16 @@ impl VlmSceneCollector {
                     n0: n0.to_array(),
                     n1: n1.to_array(),
                     n2: n2.to_array(),
+                    uv0,
+                    uv1,
+                    uv2,
                     geom_normal: geom_n.to_array(),
                     albedo: mat.diffuse_albedo,
                     emissive: mat.emissive,
                     double_sided: mat.double_sided,
+                    alpha_mask_id,
+                    alpha_cutoff,
+                    occluder_only,
                 },
                 aabb_min: p0.min(p1).min(p2).to_array(),
                 aabb_max: p0.max(p1).max(p2).to_array(),
@@ -490,26 +687,32 @@ impl VlmSceneCollector {
         self.metas.len()
     }
 
+    pub fn occluder_only_triangle_count(&self) -> usize {
+        self.occluder_only_tris
+    }
+
     pub fn total_surface_area(&self) -> f64 {
         self.total_area
     }
 
     pub fn build(self) -> VlmBvh {
-        VlmBvh::build_from_metas(self.metas)
+        VlmBvh::build_from_metas(self.metas, self.alpha_masks)
     }
 }
 
 pub struct VlmBvh {
     pub(crate) nodes: Vec<BvhNode>,
     pub(crate) tris: Vec<VlmTri>,
+    pub(crate) alpha_masks: Vec<VlmAlphaMask>,
 }
 
 impl VlmBvh {
-    fn build_from_metas(mut metas: Vec<BuildMeta>) -> Self {
+    fn build_from_metas(mut metas: Vec<BuildMeta>, alpha_masks: Vec<VlmAlphaMask>) -> Self {
         if metas.is_empty() {
             return Self {
                 nodes: Vec::new(),
                 tris: Vec::new(),
+                alpha_masks,
             };
         }
         let count = metas.len();
@@ -518,7 +721,11 @@ impl VlmBvh {
         Self::build_node(&metas, &mut order, 0, count, 0, &mut nodes);
         let tris: Vec<VlmTri> = order.into_iter().map(|idx| metas[idx].tri).collect();
         metas.clear();
-        Self { nodes, tris }
+        Self {
+            nodes,
+            tris,
+            alpha_masks,
+        }
     }
 
     fn build_node(
@@ -637,6 +844,7 @@ impl VlmBvh {
         origin: Vec3,
         dir: Vec3,
         tri: &VlmTri,
+        alpha_masks: &[VlmAlphaMask],
         t_min: f32,
         t_max: f32,
         backface_guard_dist: f32,
@@ -668,8 +876,21 @@ impl VlmBvh {
         if t < t_min || t >= t_max {
             return None;
         }
-        if t < backface_guard_dist && dir.dot(Vec3::from_array(tri.geom_normal)) > 0.0 {
+        if tri.alpha_mask_id == u32::MAX
+            && t < backface_guard_dist
+            && dir.dot(Vec3::from_array(tri.geom_normal)) > 0.0
+        {
             return None;
+        }
+        if tri.alpha_mask_id != u32::MAX
+            && let Some(mask) = alpha_masks.get(tri.alpha_mask_id as usize)
+        {
+            let w = 1.0 - u - v;
+            let tex_u = tri.uv0[0] * w + tri.uv1[0] * u + tri.uv2[0] * v;
+            let tex_v = tri.uv0[1] * w + tri.uv1[1] * u + tri.uv2[1] * v;
+            if mask.sample_alpha(tex_u, tex_v) < tri.alpha_cutoff {
+                return None;
+            }
         }
         Some((t, u, v))
     }
@@ -715,6 +936,7 @@ impl VlmBvh {
                         origin,
                         dir,
                         tri,
+                        &self.alpha_masks,
                         t_min,
                         max_dist,
                         backface_guard_dist,
@@ -779,6 +1001,7 @@ impl VlmBvh {
                         origin,
                         dir,
                         tri,
+                        &self.alpha_masks,
                         t_min,
                         best_t,
                         backface_guard_dist,
@@ -1398,6 +1621,9 @@ fn build_surface_tiles_generic<T: RasterTileStorage>(
         let sample_step = texel_size * 0.6;
 
         for tri in tris {
+            if tri.occluder_only {
+                continue;
+            }
             let n0 = Vec3::from_array(tri.n0);
             let n1 = Vec3::from_array(tri.n1);
             let n2 = Vec3::from_array(tri.n2);
@@ -3429,5 +3655,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_alpha_mask_occluder_penetration_and_zero_tiles() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+
+        // 1. 构造不透明地面 (y=0, [-1, 1]^2)
+        let floor_pos = [
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+        ];
+        let floor_n = [[0.0, 1.0, 0.0]; 4];
+        let floor_idx = [0, 2, 1, 0, 3, 2];
+
+        // 2. 构造悬空 AlphaMask 遮挡牌 (y=1.5, [0, 1]^2):
+        //    2x2 棋盘格 Alpha 贴图: 左下(u<0.5, v<0.5) 透明(0), 右上(u>=0.5, v>=0.5) 不透明(255)
+        let leaf_pos = [
+            [-1.0, 1.5, -1.0],
+            [1.0, 1.5, -1.0],
+            [1.0, 1.5, 1.0],
+            [-1.0, 1.5, 1.0],
+        ];
+        let leaf_n = [[0.0, 1.0, 0.0]; 4];
+        let leaf_uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let leaf_idx = [0, 2, 1, 0, 3, 2];
+
+        let mut collector = VlmSceneCollector::default();
+        collector.push_indexed_mesh(
+            &floor_pos,
+            &floor_n,
+            &floor_idx,
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.5, 0.5, 0.5],
+                emissive: [0.0, 0.0, 0.0],
+                double_sided: false,
+            },
+        );
+        let mask_id = collector.add_alpha_mask(VlmAlphaMask {
+            width: 2,
+            height: 2,
+            wrap_u: 1,
+            wrap_v: 1,
+            pixels: vec![
+                0, 255, // y=0 (v in [0, 0.5)): left transparent, right opaque
+                255, 255, // y=1 (v in [0.5, 1.0]): both opaque
+            ],
+        });
+        collector.push_indexed_mesh_ex(
+            &leaf_pos,
+            &leaf_n,
+            Some(&leaf_uv),
+            &leaf_idx,
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.2, 0.5, 0.2],
+                emissive: [0.0, 0.0, 0.0],
+                double_sided: true,
+            },
+            None,
+            mask_id,
+            0.5,
+            true,
+        );
+
+        let bvh = collector.build();
+        // occluder_only 的 AlphaMask 不应分配任何 y=1.5 附近的新表面砖块
+        let (_, tile_list) = build_surface_tiles(&bvh.tris, 0.25, 1);
+        assert!(
+            !tile_list.is_empty() && tile_list.iter().all(|t| t.coord.w_slice < 2),
+            "AlphaMask 遮挡体不应分配表面砖块"
+        );
+
+        // 从透明象限 (-0.5, 0.02, -0.5) 向上 (u=0.25, v=0.25 -> alpha=0) 射线应穿透遮挡牌
+        assert!(
+            !bvh.is_occluded(
+                Vec3::new(-0.5, 0.02, -0.5),
+                Vec3::Y,
+                0.01,
+                10.0,
+                0.05,
+                false,
+            ),
+            "透明纹素区域应当透光"
+        );
+
+        // 从不透明象限 (0.5, 0.02, 0.5) 向上 (u=0.75, v=0.75 -> alpha=1) 射线应被阻挡
+        assert!(
+            bvh.is_occluded(
+                Vec3::new(0.5, 0.02, 0.5),
+                Vec3::Y,
+                0.01,
+                10.0,
+                0.05,
+                false,
+            ),
+            "不透明纹素区域应当投射阴影"
+        );
     }
 }

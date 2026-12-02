@@ -1,6 +1,7 @@
 use super::{
     pipelines::MeshletPipelines,
     resource_manager::{MeshletViewBindGroups, MeshletViewResources, ResourceManager},
+    MeshletLodSettings,
 };
 use crate::{LightEntity, ShadowView};
 use bevy_color::LinearRgba;
@@ -36,8 +37,12 @@ pub fn meshlet_visibility_buffer_raster(
         &MeshletViewResources,
     )>,
     resource_manager: Res<ResourceManager>,
+    lod_settings: Option<Res<MeshletLodSettings>>,
     mut ctx: RenderContext,
 ) {
+    let lod_settings = lod_settings.map(|s| *s).unwrap_or_default();
+    let main_lod_params = lod_settings.perspective_gpu_params();
+    let shadow_lod_params = lod_settings.shadow_gpu_params();
     let (
         camera,
         view_depth,
@@ -99,6 +104,7 @@ pub fn meshlet_visibility_buffer_raster(
         first_bvh_cull_pipeline,
         first_meshlet_cull_pipeline,
         remap_1d_to_2d_dispatch_pipeline,
+        main_lod_params,
     );
     raster_pass(
         true,
@@ -138,6 +144,7 @@ pub fn meshlet_visibility_buffer_raster(
         second_bvh_cull_pipeline,
         second_meshlet_cull_pipeline,
         remap_1d_to_2d_dispatch_pipeline,
+        main_lod_params,
     );
     raster_pass(
         false,
@@ -219,6 +226,7 @@ pub fn meshlet_visibility_buffer_raster(
             first_bvh_cull_pipeline,
             first_meshlet_cull_pipeline,
             remap_1d_to_2d_dispatch_pipeline,
+            shadow_lod_params,
         );
         raster_pass(
             true,
@@ -262,6 +270,7 @@ pub fn meshlet_visibility_buffer_raster(
                 second_bvh_cull_pipeline,
                 second_meshlet_cull_pipeline,
                 remap_1d_to_2d_dispatch_pipeline,
+                shadow_lod_params,
             );
             raster_pass(
                 false,
@@ -313,7 +322,14 @@ fn first_cull(
     first_bvh_cull_pipeline: &ComputePipeline,
     first_meshlet_cull_pipeline: &ComputePipeline,
     remap_1d_to_2d_pipeline: Option<&ComputePipeline>,
+    lod_params: [f32; 4],
 ) {
+    let lod_bits = [
+        lod_params[0].to_bits(),
+        lod_params[1].to_bits(),
+        lod_params[2].to_bits(),
+        lod_params[3].to_bits(),
+    ];
     let workgroups = meshlet_view_resources.scene_instance_count.div_ceil(128);
     cull_pass(
         "meshlet_first_instance_cull",
@@ -341,7 +357,14 @@ fn first_cull(
             view_offset,
             previous_view_offset,
             first_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
+            &[
+                ping as u32,
+                meshlet_view_resources.rightmost_slot,
+                lod_bits[0],
+                lod_bits[1],
+                lod_bits[2],
+                lod_bits[3],
+            ],
         )
         .dispatch_workgroups_indirect(
             if ping {
@@ -380,7 +403,13 @@ fn first_cull(
         view_offset,
         previous_view_offset,
         first_meshlet_cull_pipeline,
-        &[meshlet_view_resources.rightmost_slot],
+        &[
+            meshlet_view_resources.rightmost_slot,
+            lod_bits[0],
+            lod_bits[1],
+            lod_bits[2],
+            lod_bits[3],
+        ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.front_meshlet_cull_dispatch, 0);
     remap_1d_to_2d(
@@ -400,7 +429,14 @@ fn second_cull(
     second_bvh_cull_pipeline: &ComputePipeline,
     second_meshlet_cull_pipeline: &ComputePipeline,
     remap_1d_to_2d_pipeline: Option<&ComputePipeline>,
+    lod_params: [f32; 4],
 ) {
+    let lod_bits = [
+        lod_params[0].to_bits(),
+        lod_params[1].to_bits(),
+        lod_params[2].to_bits(),
+        lod_params[3].to_bits(),
+    ];
     cull_pass(
         "meshlet_second_instance_cull",
         ctx,
@@ -427,7 +463,14 @@ fn second_cull(
             view_offset,
             previous_view_offset,
             second_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
+            &[
+                ping as u32,
+                meshlet_view_resources.rightmost_slot,
+                lod_bits[0],
+                lod_bits[1],
+                lod_bits[2],
+                lod_bits[3],
+            ],
         )
         .dispatch_workgroups_indirect(
             if ping {
@@ -466,7 +509,13 @@ fn second_cull(
         view_offset,
         previous_view_offset,
         second_meshlet_cull_pipeline,
-        &[meshlet_view_resources.rightmost_slot],
+        &[
+            meshlet_view_resources.rightmost_slot,
+            lod_bits[0],
+            lod_bits[1],
+            lod_bits[2],
+            lod_bits[3],
+        ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.back_meshlet_cull_dispatch, 0);
     remap_1d_to_2d(

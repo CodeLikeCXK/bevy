@@ -166,6 +166,14 @@ struct Args {
     /// VLM 独立太阳阴影层安全砖块上限（默认 800000；每层 4090x4090 R8Unorm 可容纳 167281 砖块，约 16MB/层）
     #[arg(long, default_value_t = 800_000)]
     vlm_shadow_max_tiles: usize,
+
+    /// 禁用静态 AlphaMode::Mask 物件（如树叶/镂空栏杆）的 VLM 透明穿透阴影烘焙
+    #[arg(long, default_value_t = false)]
+    no_vlm_alpha_mask_shadows: bool,
+
+    /// VLM AlphaMask 透射遮罩降采样最大边长（像素，默认 256，范围 64..=1024）
+    #[arg(long, default_value_t = 256)]
+    vlm_alpha_mask_size: u32,
 }
 
 use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
@@ -203,6 +211,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         local_light_clearance: args.vlm_light_clearance,
         local_light_radius: args.vlm_light_radius,
         use_gpu: !args.vlm_cpu,
+        alpha_mask_shadows: !args.no_vlm_alpha_mask_shadows,
+        alpha_mask_max_size: args.vlm_alpha_mask_size.clamp(64, 1024),
         ..Default::default()
     };
 

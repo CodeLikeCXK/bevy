@@ -180,6 +180,7 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
@@ -205,6 +206,7 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
@@ -226,6 +228,7 @@ impl ResourceManager {
                         uniform_buffer::<PreviousViewData>(true),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
@@ -245,6 +248,7 @@ impl ResourceManager {
                         texture_2d(TextureSampleType::Float { filterable: false }),
                         uniform_buffer::<ViewUniform>(true),
                         uniform_buffer::<PreviousViewData>(true),
+                        storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_sized(false, None),
@@ -794,6 +798,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 previous_view_uniforms.clone(),
                 meshlet_mesh_manager.bvh_nodes.binding(),
                 instance_manager.instance_uniforms.binding().unwrap(),
+                instance_manager.instance_aabbs.binding().unwrap(),
                 view_resources
                     .first_bvh_cull_count_front
                     .as_entire_binding(),
@@ -831,6 +836,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 previous_view_uniforms.clone(),
                 meshlet_mesh_manager.bvh_nodes.binding(),
                 instance_manager.instance_uniforms.binding().unwrap(),
+                instance_manager.instance_aabbs.binding().unwrap(),
                 view_resources.first_bvh_cull_count_back.as_entire_binding(),
                 view_resources
                     .first_bvh_cull_count_front
@@ -868,6 +874,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 previous_view_uniforms.clone(),
                 meshlet_mesh_manager.bvh_nodes.binding(),
                 instance_manager.instance_uniforms.binding().unwrap(),
+                instance_manager.instance_aabbs.binding().unwrap(),
                 view_resources
                     .second_bvh_cull_count_front
                     .as_entire_binding(),
@@ -900,6 +907,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 previous_view_uniforms.clone(),
                 meshlet_mesh_manager.bvh_nodes.binding(),
                 instance_manager.instance_uniforms.binding().unwrap(),
+                instance_manager.instance_aabbs.binding().unwrap(),
                 view_resources
                     .second_bvh_cull_count_back
                     .as_entire_binding(),
@@ -932,6 +940,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 previous_view_uniforms.clone(),
                 meshlet_mesh_manager.meshlet_cull_data.binding(),
                 instance_manager.instance_uniforms.binding().unwrap(),
+                instance_manager.instance_aabbs.binding().unwrap(),
                 view_resources
                     .visibility_buffer_software_raster_indirect_args
                     .as_entire_binding(),
@@ -963,6 +972,7 @@ pub fn prepare_meshlet_view_bind_groups(
                 previous_view_uniforms.clone(),
                 meshlet_mesh_manager.meshlet_cull_data.binding(),
                 instance_manager.instance_uniforms.binding().unwrap(),
+                instance_manager.instance_aabbs.binding().unwrap(),
                 view_resources
                     .visibility_buffer_software_raster_indirect_args
                     .as_entire_binding(),

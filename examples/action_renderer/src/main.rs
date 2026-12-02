@@ -17,7 +17,10 @@ use bevy::{
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
     image::{ImageAddressMode, ImagePlugin, ImageSampler, ImageSamplerDescriptor},
     light::DirectionalLightShadowMap,
-    pbr::{experimental::meshlet::MeshletPlugin, AoDebugView},
+    pbr::{
+        experimental::meshlet::{MeshletLodSettings, MeshletPlugin},
+        AoDebugView,
+    },
     post_process::bloom::Bloom,
     prelude::*,
     render::{
@@ -220,6 +223,26 @@ struct Cli {
     /// 即使启用了 VLM 也强制静态场景继续投射实时 CSM 阴影（默认关闭以省去静态高模阴影光栅化开销，仅动态角色投射实时阴影）
     #[arg(long, default_value_t = false)]
     static_realtime_shadows: bool,
+
+    /// Meshlet 屏幕空间 LOD 误差阈值（渲染像素，推荐 1.0~3.0；越小精度越高、越大簇数越少，可用 , / . 键实时调节）
+    #[arg(long, default_value_t = 1.0)]
+    meshlet_lod_error: f32,
+
+    /// 可选远景 Meshlet 屏幕 LOD 误差阈值（渲染像素，需 >= --meshlet-lod-error；未指定则全距离统一阈值）
+    #[arg(long)]
+    meshlet_lod_far_error: Option<f32>,
+
+    /// Meshlet 远景 LOD 放宽起始距离（米，实例包围球距相机距离）
+    #[arg(long, default_value_t = 10.0)]
+    meshlet_lod_near_dist: f32,
+
+    /// Meshlet 远景 LOD 达到最大阈值的距离（米）
+    #[arg(long, default_value_t = 40.0)]
+    meshlet_lod_far_dist: f32,
+
+    /// Meshlet 阴影视图 LOD 误差阈值（阴影纹素，默认 2.0）
+    #[arg(long, default_value_t = 2.0)]
+    meshlet_shadow_lod_error: f32,
 }
 
 #[derive(Resource, Clone)]
@@ -429,7 +452,40 @@ fn main() {
     );
     let initial_internal_size = compute_scaled_size(initial_output_size, render_scale);
 
-    app.insert_resource(GlobalAmbientLight {
+    let lod_near_error = if cli.meshlet_lod_error.is_finite() {
+        cli.meshlet_lod_error.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    let lod_far_error = cli
+        .meshlet_lod_far_error
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(lod_near_error, 8.0));
+    let lod_near_dist = if cli.meshlet_lod_near_dist.is_finite() {
+        cli.meshlet_lod_near_dist.max(0.0)
+    } else {
+        10.0
+    };
+    let lod_far_dist = if cli.meshlet_lod_far_dist.is_finite() {
+        cli.meshlet_lod_far_dist.max(lod_near_dist + 1.0)
+    } else {
+        lod_near_dist + 30.0
+    };
+    let lod_shadow_error = if cli.meshlet_shadow_lod_error.is_finite() {
+        cli.meshlet_shadow_lod_error.clamp(0.5, 8.0)
+    } else {
+        2.0
+    };
+    let meshlet_lod_settings = MeshletLodSettings {
+        error_threshold: lod_near_error,
+        far_error_threshold: lod_far_error,
+        near_distance: lod_near_dist,
+        far_distance: lod_far_dist,
+        shadow_error_threshold: lod_shadow_error,
+    };
+
+    app.insert_resource(meshlet_lod_settings)
+        .insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
         brightness: 0.02,
         ..default()

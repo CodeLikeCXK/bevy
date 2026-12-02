@@ -58,13 +58,15 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::Has,
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectResource},
+    resource::Resource,
     schedule::IntoScheduleConfigs,
     system::{Commands, Query, Res},
     template::FromTemplate,
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
+    extract_resource::{ExtractResource, ExtractResourcePlugin},
     renderer::RenderDevice,
     settings::WgpuFeatures,
     view::{prepare_view_targets, Msaa},
@@ -147,7 +149,9 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "fill_counts.wesl");
 
         app.init_asset::<MeshletMesh>()
-            .register_asset_loader(MeshletMeshLoader);
+            .register_asset_loader(MeshletMeshLoader)
+            .init_resource::<MeshletLodSettings>()
+            .add_plugins(ExtractResourcePlugin::<MeshletLodSettings>::default());
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -162,6 +166,7 @@ impl Plugin for MeshletPlugin {
             };
 
         render_app
+            .init_resource::<MeshletLodSettings>()
             .insert_resource(InstanceManager::new())
             .add_systems(
                 RenderStartup,
@@ -269,5 +274,104 @@ fn configure_meshlet_views(
                 MeshletViewMaterialsDeferredGBufferPrepass::default(),
             ));
         }
+    }
+}
+
+/// Global screen-space LOD error threshold settings for [`MeshletPlugin`].
+///
+/// Controls how aggressively meshlet DAG simplification error is culled in screen space,
+/// supporting both a base/near threshold and an optional instance-level distance ramp
+/// (`near_distance` .. `far_distance`) that remains crack-free across every meshlet instance.
+#[derive(Resource, ExtractResource, Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Resource, Default, Clone, PartialEq)]
+#[extract_app(RenderApp)]
+pub struct MeshletLodSettings {
+    /// Perspective view base (or near-distance) screen-space LOD error threshold in internal pixels.
+    pub error_threshold: f32,
+    /// Optional far-distance screen-space LOD error threshold in internal pixels.
+    /// When `None`, `error_threshold` applies uniformly at all distances.
+    pub far_error_threshold: Option<f32>,
+    /// Distance (world units) from the camera to an instance's bounding sphere where relaxation begins.
+    pub near_distance: f32,
+    /// Distance (world units) from the camera to an instance's bounding sphere where `far_error_threshold` is reached.
+    pub far_distance: f32,
+    /// Orthographic shadow view LOD error threshold in shadow texels.
+    pub shadow_error_threshold: f32,
+}
+
+impl Default for MeshletLodSettings {
+    fn default() -> Self {
+        Self {
+            error_threshold: 1.0,
+            far_error_threshold: None,
+            near_distance: 10.0,
+            far_distance: 40.0,
+            shadow_error_threshold: 2.0,
+        }
+    }
+}
+
+impl MeshletLodSettings {
+    /// Returns `[lod_error_near, lod_error_far, lod_dist_near, lod_dist_far]` for perspective views.
+    pub fn perspective_gpu_params(&self) -> [f32; 4] {
+        let near_err = if self.error_threshold.is_finite() {
+            self.error_threshold.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let far_err = match self.far_error_threshold {
+            Some(v) if v.is_finite() => v.clamp(near_err, 16.0),
+            _ => near_err,
+        };
+        let near_dist = if self.near_distance.is_finite() {
+            self.near_distance.max(0.0)
+        } else {
+            10.0
+        };
+        let far_dist = if self.far_distance.is_finite() {
+            self.far_distance.max(near_dist + 0.001)
+        } else {
+            near_dist + 30.0
+        };
+        [near_err, far_err, near_dist, far_dist]
+    }
+
+    /// Returns `[lod_error_near, lod_error_far, lod_dist_near, lod_dist_far]` for shadow views.
+    pub fn shadow_gpu_params(&self) -> [f32; 4] {
+        let shadow_err = if self.shadow_error_threshold.is_finite() {
+            self.shadow_error_threshold.clamp(0.1, 16.0)
+        } else {
+            2.0
+        };
+        [shadow_err, shadow_err, 0.0, 1.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MeshletLodSettings;
+
+    #[test]
+    fn meshlet_lod_settings_defaults_match_reference() {
+        let s = MeshletLodSettings::default();
+        assert_eq!(s.perspective_gpu_params(), [1.0, 1.0, 10.0, 40.0]);
+        assert_eq!(s.shadow_gpu_params(), [2.0, 2.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn meshlet_lod_settings_clamps_non_finite_and_preserves_monotonic_range() {
+        let s = MeshletLodSettings {
+            error_threshold: f32::NAN,
+            far_error_threshold: Some(0.25),
+            near_distance: -5.0,
+            far_distance: -10.0,
+            shadow_error_threshold: 99.0,
+        };
+        let p = s.perspective_gpu_params();
+        assert_eq!(p[0], 1.0);
+        assert_eq!(p[1], 1.0); // clamped >= near_err
+        assert_eq!(p[2], 0.0);
+        assert!(p[3] > p[2]);
+        assert_eq!(s.shadow_gpu_params(), [16.0, 16.0, 0.0, 1.0]);
     }
 }

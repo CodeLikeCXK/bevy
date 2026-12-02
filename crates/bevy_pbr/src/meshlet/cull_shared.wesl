@@ -6,34 +6,54 @@ import package::meshlet::bindings::{
     view,
     previous_view,
     meshlet_instance_uniforms,
+    meshlet_instance_aabbs,
 };
 import bevy_render::maths::affine3_to_square;
 
 /// https://github.com/zeux/meshoptimizer/blob/1e48e96c7e8059321de492865165e9ef071bffba/demo/nanite.cpp#L115
-fn lod_error_is_imperceptible(lod_sphere: vec4<f32>, simplification_error: f32, instance_id: u32) -> bool {
+fn lod_error_is_imperceptible(
+    lod_sphere: vec4<f32>,
+    simplification_error: f32,
+    instance_id: u32,
+    lod_error_near: f32,
+    lod_error_far: f32,
+    lod_dist_near: f32,
+    lod_dist_far: f32,
+) -> bool {
     let world_from_local = affine3_to_square(meshlet_instance_uniforms[instance_id].world_from_local);
     let world_scale = max(length(world_from_local[0]), max(length(world_from_local[1]), length(world_from_local[2])));
     let camera_pos = view.world_position;
 
     let projection = view.clip_from_view;
     if projection[3][3] == 1.0 {
-        // Orthographic (directional shadow cascades): relax from 1.0 to 2.0 shadow texels
-        // (rotation-invariant because cascade diameter & viewport.w are independent of camera orientation,
-        // while staying within PCF kernel width to avoid silhouette popping across cascade transitions).
+        // Orthographic (directional shadow cascades): rotation-invariant threshold in shadow texels
         let world_error = simplification_error * world_scale;
         let proj = projection[1][1];
         let height = 2.0 / proj;
         let norm_error = world_error / height;
-        return norm_error * view.viewport.w < 2.0;
+        return norm_error * view.viewport.w < lod_error_near;
     } else {
         // Perspective
         var near = projection[3][2];
+        let world_error = simplification_error * world_scale;
         let world_sphere_center = (world_from_local * vec4<f32>(lod_sphere.xyz, 1.0)).xyz;
         let world_sphere_radius = lod_sphere.w * world_scale;
         let d_pos = world_sphere_center - camera_pos;
         let d = sqrt(dot(d_pos, d_pos)) - world_sphere_radius;
-        let norm_error = simplification_error / max(d, near) * projection[1][1] * 0.5;
-        return norm_error * view.viewport.w < 2.5; //original 1.0. Change to 2.5 for low spec
+        let norm_error = world_error / max(d, near) * projection[1][1] * 0.5;
+        var lod_threshold = lod_error_near;
+        if lod_error_far != lod_error_near {
+            // Compute threshold once per instance using its bounding sphere so every cluster
+            // in the instance uses the exact same cut threshold (watertight, zero DAG cracks).
+            let inst_aabb = meshlet_instance_aabbs[instance_id];
+            let inst_world_center = (world_from_local * vec4<f32>(inst_aabb.center, 1.0)).xyz;
+            let inst_world_radius = length(inst_aabb.half_extent) * world_scale;
+            let inst_dist = max(length(inst_world_center - camera_pos) - inst_world_radius, 0.0);
+            let dist_span = max(lod_dist_far - lod_dist_near, 0.001);
+            let t = saturate((inst_dist - lod_dist_near) / dist_span);
+            lod_threshold = mix(lod_error_near, lod_error_far, t);
+        }
+        return norm_error * view.viewport.w < lod_threshold;
     }
 }
 

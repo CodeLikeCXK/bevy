@@ -44,6 +44,11 @@ struct BakeParams {
     gi_scale: f32,
     sky_yaw_rad: f32,
     sky_scale: f32,
+
+    has_alpha_masks: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct GpuBvhNode {
@@ -120,6 +125,9 @@ struct RayHit {
 
 // Shadow-only streaming pass
 @group(0) @binding(10) var<storage, read_write> shadow_texels: array<GpuShadowTexel>;
+
+// AlphaMask packed table (Pass 1, Pass 2, and Shadow-only)
+@group(0) @binding(11) var<storage, read> alpha_data: array<u32>;
 
 fn load_tri(tri_idx: u32) -> GpuTri {
     if (tri_idx < TRIS_PER_BUFFER) {
@@ -345,6 +353,36 @@ fn intersect_aabb(ro_inv_rd: vec3<f32>, inv_dir: vec3<f32>, bmin: vec3<f32>, bma
     return select(-1.0, enter, enter <= exit);
 }
 
+fn wrap_alpha_coord(c: f32, mode: u32) -> f32 {
+    if (mode == 1u) {
+        return clamp(c, 0.0, 0.99999);
+    }
+    if (mode == 2u) {
+        let p = c - 2.0 * floor(c * 0.5);
+        let m = select(p, 2.0 - p, p >= 1.0);
+        return clamp(m, 0.0, 0.99999);
+    }
+    return clamp(fract(c), 0.0, 0.99999);
+}
+
+fn sample_alpha_mask(mask_desc_off: u32, uv: vec2<f32>) -> f32 {
+    let pixel_off = alpha_data[mask_desc_off];
+    let width = alpha_data[mask_desc_off + 1u];
+    let height = alpha_data[mask_desc_off + 2u];
+    if (width == 0u || height == 0u) {
+        return 1.0;
+    }
+    let wrap_packed = alpha_data[mask_desc_off + 3u];
+    let wu = wrap_alpha_coord(uv.x, wrap_packed & 3u);
+    let wv = wrap_alpha_coord(uv.y, (wrap_packed >> 2u) & 3u);
+    let x = min(u32(floor(wu * f32(width))), width - 1u);
+    let y = min(u32(floor(wv * f32(height))), height - 1u);
+    let byte_idx = y * width + x;
+    let word = alpha_data[pixel_off + (byte_idx >> 2u)];
+    let shift = (byte_idx & 3u) * 8u;
+    return f32((word >> shift) & 255u) / 255.0;
+}
+
 fn intersect_tri(
     origin: vec3<f32>,
     dir: vec3<f32>,
@@ -386,9 +424,27 @@ fn intersect_tri(
     if (t < t_min || t >= t_max) {
         return vec3<f32>(-1.0, 0.0, 0.0);
     }
-    if (t < backface_guard_dist) {
-        let gn = unpack_oct_normal(tri.tri_meta.x);
-        if (dot(dir, gn) > 0.0) {
+
+    var alpha_off = 0xFFFFFFFFu;
+    if (params.has_alpha_masks != 0u) {
+        alpha_off = alpha_data[tri_idx];
+    }
+    if (alpha_off == 0xFFFFFFFFu) {
+        if (t < backface_guard_dist) {
+            let gn = unpack_oct_normal(tri.tri_meta.x);
+            if (dot(dir, gn) > 0.0) {
+                return vec3<f32>(-1.0, 0.0, 0.0);
+            }
+        }
+    } else {
+        let uv0 = vec2<f32>(bitcast<f32>(alpha_data[alpha_off]), bitcast<f32>(alpha_data[alpha_off + 1u]));
+        let uv1 = vec2<f32>(bitcast<f32>(alpha_data[alpha_off + 2u]), bitcast<f32>(alpha_data[alpha_off + 3u]));
+        let uv2 = vec2<f32>(bitcast<f32>(alpha_data[alpha_off + 4u]), bitcast<f32>(alpha_data[alpha_off + 5u]));
+        let mask_desc_off = alpha_data[alpha_off + 6u];
+        let cutoff = bitcast<f32>(alpha_data[alpha_off + 7u]);
+        let w = 1.0 - u - v;
+        let uv = uv0 * w + uv1 * u + uv2 * v;
+        if (sample_alpha_mask(mask_desc_off, uv) < cutoff) {
             return vec3<f32>(-1.0, 0.0, 0.0);
         }
     }

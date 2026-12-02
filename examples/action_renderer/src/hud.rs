@@ -16,7 +16,7 @@ use bevy::{
     ecs::system::SystemParam,
     light::{DirectionalLightShadowMap, IrradianceVolume},
     pbr::{
-        experimental::meshlet::{MeshletMesh, MeshletMesh3d},
+        experimental::meshlet::{MeshletLodSettings, MeshletMesh, MeshletMesh3d},
         AoDebugView,
     },
     prelude::*,
@@ -61,6 +61,7 @@ impl Plugin for HudPlugin {
                     cache_meshlet_asset_stats,
                     toggle_hud_visibility,
                     cycle_ao_debug_view,
+                    adjust_meshlet_lod_error,
                     update_hud_text,
                 )
                     .chain(),
@@ -161,6 +162,58 @@ fn cycle_ao_debug_view(
     timer.0.set_elapsed(duration);
 }
 
+fn adjust_meshlet_lod_error(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut timer: ResMut<HudRefreshTimer>,
+    mut lod_settings: ResMut<MeshletLodSettings>,
+) {
+    let down = keys.just_pressed(KeyCode::Comma);
+    let up = keys.just_pressed(KeyCode::Period);
+    if !down && !up {
+        return;
+    }
+
+    let delta = if up { 0.25 } else { -0.25 };
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if shift_held {
+        let base_far = lod_settings
+            .far_error_threshold
+            .unwrap_or(lod_settings.error_threshold);
+        let next_far = ((base_far + delta).clamp(lod_settings.error_threshold, 6.0) * 100.0).round() / 100.0;
+        lod_settings.far_error_threshold = if next_far <= lod_settings.error_threshold + 0.001 {
+            None
+        } else {
+            Some(next_far)
+        };
+    } else {
+        let next_near = ((lod_settings.error_threshold + delta).clamp(0.5, 4.0) * 100.0).round() / 100.0;
+        lod_settings.error_threshold = next_near;
+        if let Some(far) = lod_settings.far_error_threshold {
+            lod_settings.far_error_threshold = if far <= next_near + 0.001 {
+                None
+            } else {
+                Some(far.max(next_near))
+            };
+        }
+    }
+
+    match lod_settings.far_error_threshold {
+        Some(far) => info!(
+            "Meshlet LOD 阈值调整为: {:.2} -> {:.2} px ({:.0}-{:.0}m)",
+            lod_settings.error_threshold,
+            far,
+            lod_settings.near_distance,
+            lod_settings.far_distance,
+        ),
+        None => info!(
+            "Meshlet LOD 阈值调整为: {:.2} px",
+            lod_settings.error_threshold
+        ),
+    }
+    let duration = timer.0.duration();
+    timer.0.set_elapsed(duration);
+}
+
 fn format_compact_count(count: usize) -> String {
     if count >= 1_000_000 {
         format!("{:.2}M", count as f64 / 1_000_000.0)
@@ -203,6 +256,7 @@ fn update_hud_text(
     diagnostics: Res<DiagnosticsStore>,
     resolution_cfg: Res<RenderResolutionConfig>,
     scene_config: Res<MeshletSceneConfig>,
+    lod_settings: Res<MeshletLodSettings>,
     shadow_map: Res<DirectionalLightShadowMap>,
     irradiance_config: Res<IrradianceConfig>,
     vlm_status: Res<VlmStatus>,
@@ -417,13 +471,29 @@ fn update_hud_text(
         )
     };
 
+    let lod_params = lod_settings.perspective_gpu_params();
+    let meshlet_lod_label = if lod_params[1] > lod_params[0] + 0.001 {
+        format!(
+            "LOD: {:.2}->{:.2}px ({:.0}-{:.0}m)",
+            lod_params[0], lod_params[1], lod_params[2], lod_params[3]
+        )
+    } else if resolution_cfg.scale < 0.999 {
+        format!(
+            "LOD: {:.2}px (~{:.1}px disp)",
+            lod_params[0],
+            lod_params[0] / resolution_cfg.scale
+        )
+    } else {
+        format!("LOD: {:.2}px", lod_params[0])
+    };
+
     text.0 = format!(
         "FPS: {:.1} (avg {:.1}) | Frame: {:.1} ms | Res: {} | View: {}\n\
          {} | VLM: {}\n\
          Lights: Dir {} (Shadow {}) | Local {}/{} | GI: {} | Sky: {}\n\
-         Chunks: {}/{} | Meshlet: {} inst, {} clusters ({} pool tris)\n\
+         Chunks: {}/{} | Meshlet: {} inst, {} clusters ({} pool tris) | {}\n\
          Mesh3d LOD: {}/{} visible ({} tris) | Total Pool Tris: {}\n\
-         [F3] HUD  [F4] View  [V] VLM  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±{}",
+         [F3] HUD  [F4] View  [V] VLM  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [, / .] LOD-/+ (Shift=Far){}",
         fps_cur,
         fps_avg,
         frame_ms,
@@ -442,6 +512,7 @@ fn update_hud_text(
         meshlet_inst_count,
         format_compact_count(total_clusters),
         format_compact_count(total_meshlet_pool_tris),
+        meshlet_lod_label,
         mesh3d_visible_entities,
         mesh3d_total_entities,
         format_compact_count(mesh3d_visible_tris),

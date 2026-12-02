@@ -156,46 +156,30 @@ fn vlm_lookup_tile_and_uv(
     let tile_u = i32(tile_coord_f.x);
     let tile_v = i32(tile_coord_f.y);
 
-    var tile_index = vlm_find_tile_in_table(
-        tile_u,
-        tile_v,
-        w_slice,
-        dir_id,
-        level,
-        table_offset,
-        table_mask,
-        search_count,
+    // Prefer outward depth slice along the surface normal (+1 for +X/+Y/+Z, -1 for -X/-Y/-Z)
+    // so 3D relief meshes never fall back into inner wall cavities.
+    let is_positive_axis = (dir_id & 1u) == 0u;
+    let first_delta = select(
+        select(1, -1, fract(w_scaled) <= 0.65),
+        select(-1, 1, fract(w_scaled) >= 0.35),
+        is_positive_axis,
     );
-    if (tile_index == VLM_TILE_NONE) {
-        // Prefer outward depth slice along the surface normal (+1 for +X/+Y/+Z, -1 for -X/-Y/-Z)
-        // so 3D relief meshes never fall back into inner wall cavities.
-        let is_positive_axis = (dir_id & 1u) == 0u;
-        let first_delta = select(
-            select(1, -1, fract(w_scaled) <= 0.65),
-            select(-1, 1, fract(w_scaled) >= 0.35),
-            is_positive_axis,
-        );
+
+    var tile_index = VLM_TILE_NONE;
+    for (var attempt = 0u; attempt < 3u; attempt = attempt + 1u) {
+        let dw = select(select(first_delta, -first_delta, attempt == 2u), 0, attempt == 0u);
         tile_index = vlm_find_tile_in_table(
             tile_u,
             tile_v,
-            w_slice + first_delta,
+            w_slice + dw,
             dir_id,
             level,
             table_offset,
             table_mask,
             search_count,
         );
-        if (tile_index == VLM_TILE_NONE) {
-            tile_index = vlm_find_tile_in_table(
-                tile_u,
-                tile_v,
-                w_slice - first_delta,
-                dir_id,
-                level,
-                table_offset,
-                table_mask,
-                search_count,
-            );
+        if (tile_index != VLM_TILE_NONE) {
+            break;
         }
     }
     let local_uv = clamp((uv_world - tile_coord_f * tile_world_size) / texel_size, vec2<f32>(0.0), vec2<f32>(8.0));
@@ -261,6 +245,9 @@ fn vlm_sample_shadow_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) ->
 
 @if(VIRTUAL_LIGHTMAP)
 fn vlm_sample_shadow_direction(world_pos: vec3<f32>, dir_id: u32, preferred_level: u32) -> f32 {
+    if (vlm_params.shadow_level_count <= 1u) {
+        return vlm_sample_shadow_dir_level(world_pos, dir_id, 0u);
+    }
     var val = vlm_sample_shadow_dir_level(world_pos, dir_id, preferred_level);
     if (val >= 0.0) {
         return val;
@@ -336,24 +323,15 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -
     if (vlm_params.sun_dir_and_has_shadow.w > 0.5) {
         if (dot(N, vlm_params.sun_dir_and_has_shadow.xyz) <= -0.01) {
             raw_sun_vis = 0.0;
-        } else {
+        } else if (final_val.a > 0.005) {
+            // Query dedicated 4cm sun shadow along primary axis dir0 only (prevents 90-degree corner
+            // light-bleed and halves shadow hash lookups), and skip deep-shadow interiors where GI alpha <= 0.005.
             let shadow_pref_level = select(
                 0u,
                 min(1u, vlm_params.shadow_level_count - 1u),
                 vlm_params.shadow_level_count > 1u && view_dist > vlm_params.level0_max_distance,
             );
-            let sh0 = vlm_sample_shadow_direction(world_pos, dir0, shadow_pref_level);
-            var dedicated_shadow = sh0;
-            if (w > 0.001) {
-                let sh1 = vlm_sample_shadow_direction(world_pos, dir1, shadow_pref_level);
-                if (sh1 >= 0.0) {
-                    if (sh0 >= 0.0) {
-                        dedicated_shadow = mix(sh0, sh1, w);
-                    } else {
-                        dedicated_shadow = sh1;
-                    }
-                }
-            }
+            let dedicated_shadow = vlm_sample_shadow_direction(world_pos, dir0, shadow_pref_level);
             if (dedicated_shadow >= 0.0) {
                 raw_sun_vis = dedicated_shadow;
             }

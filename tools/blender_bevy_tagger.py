@@ -35,6 +35,7 @@ from collections import defaultdict, deque
 import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from mathutils import Matrix
 
 
 # ==============================================================================
@@ -371,7 +372,7 @@ class BEVY_OT_clear_tag(bpy.types.Operator):
     def execute(self, context):
         settings = context.scene.bevy_pipeline_settings
         targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
-        keys = ("bevy_tag", "bevy_chunk", "bevy_lod_ratios", "bevy_lod_dists", "bevy_spawn_group", "bevy_cast_shadow")
+        keys = ("bevy_tag", "bevy_chunk", "bevy_lod_ratios", "bevy_lod_dists", "bevy_spawn_group", "bevy_cast_shadow", "bevy_vlm_shadow")
         count = 0
         for obj in targets:
             for k in keys:
@@ -513,6 +514,35 @@ class BEVY_OT_set_cast_shadow(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BEVY_OT_set_vlm_shadow(bpy.types.Operator):
+    """设置选中物体是否参与离线 VLM 静态阴影烘焙（动态植被/可砍树请关闭，避免地面留下永久树影）"""
+    bl_idname = "bevy.set_vlm_shadow"
+    bl_label = "设置 VLM 烘焙阴影参与"
+    bl_options = {"REGISTER", "UNDO"}
+
+    enable_vlm_shadow: BoolProperty(default=True)
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
+        if not targets:
+            self.report({"WARNING"}, "未选中任何物体或激活集合为空")
+            return {"CANCELLED"}
+        count = 0
+        for obj in targets:
+            if obj.type != "MESH":
+                continue
+            if self.enable_vlm_shadow:
+                if "bevy_vlm_shadow" in obj:
+                    del obj["bevy_vlm_shadow"]
+            else:
+                obj["bevy_vlm_shadow"] = False
+            count += 1
+        state = "参与 (静态)" if self.enable_vlm_shadow else "跳过 (动态植被)"
+        self.report({"INFO"}, f"已为 {count} 个网格设置 VLM 烘焙阴影: {state}")
+        return {"FINISHED"}
+
+
 class BEVY_OT_disable_foliage_shadows(bpy.types.Operator):
     """自动为所有 MESH3D_LOD 或植物关键词物体关闭实时阴影投射，大幅降低 Meshlet 阴影 Pass 耗时"""
     bl_idname = "bevy.disable_foliage_shadows"
@@ -590,11 +620,20 @@ def _mesh_has_degenerate_polys(mesh) -> bool:
 
 
 def _obj_has_bad_scale(obj) -> bool:
-    """检查物体是否存在零缩放或负缩放（镜像）。"""
+    """检查物体是否存在零缩放、负缩放（镜像）、非均匀缩放或放大 Meshlet 量化误差的极端缩放。"""
     sx, sy, sz = obj.scale.x, obj.scale.y, obj.scale.z
-    if min(abs(sx), abs(sy), abs(sz)) < 1e-4:
+    ax, ay, az = abs(sx), abs(sy), abs(sz)
+    if min(ax, ay, az) < 1e-4:
         return True
-    return (sx * sy * sz) < 0.0
+    if (sx * sy * sz) < 0.0:
+        return True
+    max_s = max(ax, ay, az)
+    min_s = min(ax, ay, az)
+    if max(abs(sx - sy), abs(sy - sz), abs(sx - sz)) > 1e-3 * max(1.0, max_s):
+        return True
+    if max_s > 1.5 or min_s < 0.5:
+        return True
+    return False
 
 
 def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
@@ -882,6 +921,145 @@ class BEVY_OT_clean_topology(bpy.types.Operator):
             {"INFO"},
             f"拓扑净化完成：处理 {cleaned_meshes} 个 / 跳过健康网格 {skipped_clean_meshes} 个，清理退化面 {removed_deg_faces} 个，孤立点 {removed_loose_verts} 个，补全 UV {added_uvs} 个",
         )
+        return {"FINISHED"}
+
+
+def _flip_mesh_winding(mesh) -> None:
+    """负缩放镜像后翻转面绕序（法线朝外），防止 Bevy 渲染出现里外反转。"""
+    try:
+        mesh.flip_normals()
+        return
+    except Exception:
+        pass
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        if bm.faces:
+            bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+            bm.normal_update()
+            bm.to_mesh(mesh)
+    finally:
+        bm.free()
+
+
+class BEVY_OT_apply_scale(bpy.types.Operator):
+    """安全将物体缩放烘焙进网格几何：按相同缩放分组保留实例化复用，自动修复负缩放面朝向并保持子级世界位姿"""
+    bl_idname = "bevy.apply_scale"
+    bl_label = "一键应用缩放 (保实例化/修负缩放)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        if settings.target_scope == "COLLECTION":
+            targets = _collect_target_objects(context, True)
+        elif context.selected_objects:
+            targets = list(context.selected_objects)
+        else:
+            targets = [
+                o
+                for o in context.scene.objects
+                if _is_object_exportable(o, settings.export_visible_only)
+            ]
+
+        if not targets:
+            self.report({"WARNING"}, "未找到可处理的物体")
+            return {"CANCELLED"}
+
+        # 统计整个工程中每个 Mesh 数据块的对象引用数，避免误改作用域外对象
+        mesh_user_counts = defaultdict(int)
+        for scene_obj in bpy.data.objects:
+            if scene_obj.type == "MESH" and scene_obj.data:
+                mesh_user_counts[scene_obj.data.as_pointer()] += 1
+
+        # 按 (mesh_ptr) -> (quantized_scale) 分组，保证相同缩放的实例化对象继续共享同一 Mesh
+        grouped_by_mesh = defaultdict(lambda: defaultdict(list))
+        mesh_refs = {}
+        already_unit = 0
+        skipped_zero = 0
+        skipped_rigged = 0
+        skipped_shapekey = 0
+
+        for obj in targets:
+            if obj.type != "MESH" or not obj.data:
+                continue
+            sx, sy, sz = float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)
+            if max(abs(sx - 1.0), abs(sy - 1.0), abs(sz - 1.0)) <= 1e-4:
+                already_unit += 1
+                continue
+            if min(abs(sx), abs(sy), abs(sz)) < 1e-6:
+                skipped_zero += 1
+                continue
+            if any(m.type == "ARMATURE" for m in obj.modifiers):
+                skipped_rigged += 1
+                continue
+            mesh = obj.data
+            if getattr(mesh, "shape_keys", None) is not None:
+                skipped_shapekey += 1
+                continue
+
+            m_ptr = mesh.as_pointer()
+            mesh_refs[m_ptr] = mesh
+            scale_key = (round(sx, 4), round(sy, 4), round(sz, 4))
+            grouped_by_mesh[m_ptr][scale_key].append(obj)
+
+        if not grouped_by_mesh:
+            msg = (
+                f"无需应用缩放（已是 1.0: {already_unit}"
+                f", 跳过骨骼: {skipped_rigged}, 形态键: {skipped_shapekey}, 零缩放: {skipped_zero}）"
+            )
+            self.report({"INFO"}, msg)
+            return {"FINISHED"}
+
+        applied_objs = 0
+        inplace_meshes = 0
+        cloned_meshes = 0
+        flipped_neg_meshes = 0
+
+        for m_ptr, scale_groups in grouped_by_mesh.items():
+            orig_mesh = mesh_refs[m_ptr]
+            total_in_targets = sum(len(objs) for objs in scale_groups.values())
+            total_users = mesh_user_counts.get(m_ptr, total_in_targets)
+            can_reuse_original = total_users == total_in_targets
+
+            # 引用数最多的一组优先原地修改原 Mesh，其余不同缩放组或存在外部引用时各自共享一份克隆
+            sorted_groups = sorted(
+                scale_groups.items(),
+                key=lambda item: len(item[1]),
+                reverse=True,
+            )
+
+            for idx, (_scale_key, objs) in enumerate(sorted_groups):
+                sx, sy, sz = float(objs[0].scale.x), float(objs[0].scale.y), float(objs[0].scale.z)
+                scale_mat = Matrix.Diagonal((sx, sy, sz, 1.0))
+
+                if idx == 0 and can_reuse_original:
+                    target_mesh = orig_mesh
+                    inplace_meshes += 1
+                else:
+                    target_mesh = orig_mesh.copy()
+                    cloned_meshes += 1
+
+                target_mesh.transform(scale_mat)
+                if sx * sy * sz < 0.0:
+                    _flip_mesh_winding(target_mesh)
+                    flipped_neg_meshes += 1
+                target_mesh.update()
+
+                for obj in objs:
+                    if obj.data != target_mesh:
+                        obj.data = target_mesh
+                    for child in obj.children:
+                        child.matrix_parent_inverse = scale_mat @ child.matrix_parent_inverse
+                    obj.scale = (1.0, 1.0, 1.0)
+                    applied_objs += 1
+
+        context.view_layer.update()
+        msg = (
+            f"应用缩放完成: 处理 {applied_objs} 个物体 | 原地 Mesh {inplace_meshes}, 拆分组副本 {cloned_meshes}, 修复负缩放镜像 {flipped_neg_meshes}"
+            f" | 跳过(骨骼 {skipped_rigged}/形态键 {skipped_shapekey}/零缩放 {skipped_zero}/已标准 {already_unit})"
+        )
+        print(f"[BevyPipeline] {msg}", flush=True)
+        self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -1929,9 +2107,11 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
         if active:
             cur_tag = active.get("bevy_tag", "未打标 (默认 MESHLET_STATIC)")
             cur_shadow = "开启" if active.get("bevy_cast_shadow", True) else "关闭 (NotShadowCaster)"
+            cur_vlm_shadow = "参与 (静态)" if active.get("bevy_vlm_shadow", True) else "跳过 (动态植被)"
             status_box.label(text=f"当前物体: {active.name}", icon="OBJECT_DATA")
             status_box.label(text=f"当前角标: {cur_tag}", icon="BOOKMARKS")
             status_box.label(text=f"实时阴影: {cur_shadow}", icon="LIGHT_SUN")
+            status_box.label(text=f"VLM 烘焙阴影: {cur_vlm_shadow}", icon="SHADERFX")
             if "bevy_chunk" in active:
                 status_box.label(text=f"Chunk: {active['bevy_chunk']}")
         else:
@@ -1962,6 +2142,11 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
         op_sh_on.enable_shadow = True
         op_sh_off = shadow_row.operator("bevy.set_cast_shadow", text="关闭阴影")
         op_sh_off.enable_shadow = False
+        vlm_shadow_row = tag_box.row(align=True)
+        op_vlm_on = vlm_shadow_row.operator("bevy.set_vlm_shadow", text="静态参与VLM影")
+        op_vlm_on.enable_vlm_shadow = True
+        op_vlm_off = vlm_shadow_row.operator("bevy.set_vlm_shadow", text="动态跳过VLM影")
+        op_vlm_off.enable_vlm_shadow = False
         tag_box.operator("bevy.disable_foliage_shadows", icon="OUTLINER_OB_FORCE_FIELD")
         tag_box.operator("bevy.clear_tag", icon="X")
 
@@ -1999,6 +2184,7 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
         audit_box.prop(settings, "merge_dist")
         audit_box.prop(settings, "auto_create_uv")
         audit_box.operator("bevy.clean_topology", icon="MESH_DATA")
+        audit_box.operator("bevy.apply_scale", icon="FULLSCREEN_EXIT")
 
         # 植物离散叶片抽稀区（专治千万面独立叶片无法被 meshopt 简化的场景）
         leaf_box = layout.box()
@@ -2041,10 +2227,12 @@ CLASSES = (
     BEVY_OT_select_audit_issue,
     BEVY_OT_clamp_subsurf,
     BEVY_OT_clean_topology,
+    BEVY_OT_apply_scale,
     BEVY_OT_decimate_discrete_leaves,
     BEVY_OT_merge_similar_materials,
     BEVY_OT_fix_fbx_materials,
     BEVY_OT_set_cast_shadow,
+    BEVY_OT_set_vlm_shadow,
     BEVY_OT_disable_foliage_shadows,
     BEVY_OT_fix_zero_lights,
     BEVY_OT_export_glb,

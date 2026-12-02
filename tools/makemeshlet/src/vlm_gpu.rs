@@ -62,6 +62,11 @@ struct GpuBakeParams {
     gi_scale: f32,
     sky_yaw_rad: f32,
     sky_scale: f32,
+
+    has_alpha_masks: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -116,7 +121,7 @@ struct GpuShadowTexel {
     level: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<GpuBakeParams>() == 112);
+const _: () = assert!(std::mem::size_of::<GpuBakeParams>() == 128);
 const _: () = assert!(std::mem::size_of::<GpuBvhNode>() == 32);
 const _: () = assert!(std::mem::size_of::<GpuTri>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuLocalLight>() == 64);
@@ -293,11 +298,13 @@ pub(crate) struct VlmGpuContext {
     queue: wgpu::Queue,
     limits: wgpu::Limits,
     node_count: u32,
+    has_alpha_masks: bool,
     scene_gpu_bytes: usize,
     params_buf: wgpu::Buffer,
     bvh_buf: wgpu::Buffer,
     tris_0_buf: wgpu::Buffer,
     tris_1_buf: wgpu::Buffer,
+    alpha_data_buf: wgpu::Buffer,
     direct_bgl: wgpu::BindGroupLayout,
     direct_pipeline: wgpu::ComputePipeline,
     bounce_bgl: wgpu::BindGroupLayout,
@@ -343,9 +350,9 @@ impl VlmGpuContext {
         }
 
         let adapter_limits = adapter.limits();
-        if adapter_limits.max_storage_buffers_per_shader_stage < 8 {
+        if adapter_limits.max_storage_buffers_per_shader_stage < 9 {
             return Err(format!(
-                "GPU `{}` 的 max_storage_buffers_per_shader_stage={} < 8，回退 CPU",
+                "GPU `{}` 的 max_storage_buffers_per_shader_stage={} < 9，回退 CPU",
                 adapter_info.name, adapter_limits.max_storage_buffers_per_shader_stage
             ));
         }
@@ -451,6 +458,64 @@ impl VlmGpuContext {
             &limits,
         )?;
 
+        let mut has_alpha_masks = false;
+        let alpha_words: Vec<u32> = if !bvh.alpha_masks.is_empty()
+            && bvh.tris.iter().any(|t| t.alpha_mask_id != u32::MAX)
+        {
+            has_alpha_masks = true;
+            let tri_count = bvh.tris.len();
+            let mut words = vec![u32::MAX; tri_count];
+
+            let mut mask_desc_offsets = Vec::with_capacity(bvh.alpha_masks.len());
+            for mask in &bvh.alpha_masks {
+                let desc_off = words.len() as u32;
+                mask_desc_offsets.push(desc_off);
+                let pixel_off = desc_off + 4;
+                let wrap_packed =
+                    (mask.wrap_u as u32 & 3) | ((mask.wrap_v as u32 & 3) << 2);
+                words.push(pixel_off);
+                words.push(mask.width);
+                words.push(mask.height);
+                words.push(wrap_packed);
+                for chunk in mask.pixels.chunks(4) {
+                    let mut w = 0u32;
+                    for (bi, &b) in chunk.iter().enumerate() {
+                        w |= (b as u32) << (bi * 8);
+                    }
+                    words.push(w);
+                }
+            }
+
+            for (ti, tri) in bvh.tris.iter().enumerate() {
+                if tri.alpha_mask_id != u32::MAX
+                    && let Some(&desc_off) = mask_desc_offsets.get(tri.alpha_mask_id as usize)
+                {
+                    let rec_off = words.len() as u32;
+                    words[ti] = rec_off;
+                    words.push(tri.uv0[0].to_bits());
+                    words.push(tri.uv0[1].to_bits());
+                    words.push(tri.uv1[0].to_bits());
+                    words.push(tri.uv1[1].to_bits());
+                    words.push(tri.uv2[0].to_bits());
+                    words.push(tri.uv2[1].to_bits());
+                    words.push(desc_off);
+                    words.push(tri.alpha_cutoff.to_bits());
+                }
+            }
+            words
+        } else {
+            vec![u32::MAX; 4]
+        };
+
+        let alpha_data_buf = create_buffer_with_bytes(
+            &device,
+            "vlm_alpha_data",
+            bytemuck::cast_slice(&alpha_words),
+            wgpu::BufferUsages::STORAGE,
+            true,
+            &limits,
+        )?;
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vlm_bake_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("vlm_bake.wgsl").into()),
@@ -477,6 +542,7 @@ impl VlmGpuContext {
                 storage_entry(4, false),
                 storage_entry(5, true),
                 storage_entry(9, true),
+                storage_entry(11, true),
             ],
         });
         let direct_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -505,6 +571,7 @@ impl VlmGpuContext {
                 storage_entry(7, true),
                 storage_entry(8, true),
                 storage_entry(9, true),
+                storage_entry(11, true),
             ],
         });
         let bounce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -529,6 +596,7 @@ impl VlmGpuContext {
                 storage_entry(2, true),
                 storage_entry(9, true),
                 storage_entry(10, false),
+                storage_entry(11, true),
             ],
         });
         let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -547,10 +615,11 @@ impl VlmGpuContext {
 
         pop_error_scopes(validation_scope, oom_scope, "GPU 上下文与管线初始化")?;
 
-        let scene_gpu_bytes =
-            std::mem::size_of_val(gpu_nodes.as_slice()) + std::mem::size_of_val(gpu_tris.as_slice());
+        let scene_gpu_bytes = std::mem::size_of_val(gpu_nodes.as_slice())
+            + std::mem::size_of_val(gpu_tris.as_slice())
+            + std::mem::size_of_val(alpha_words.as_slice());
         println!(
-            "  [VLM-GPU] 已启用硬件加速: {} (场景 BVH+Tri 显存 {:.1} MB, 初始化 {:.2}s)",
+            "  [VLM-GPU] 已启用硬件加速: {} (场景 BVH+Tri+Alpha 显存 {:.1} MB, 初始化 {:.2}s)",
             adapter_label,
             scene_gpu_bytes as f64 / (1024.0 * 1024.0),
             t_init.elapsed().as_secs_f64()
@@ -561,11 +630,13 @@ impl VlmGpuContext {
             queue,
             limits,
             node_count: bvh.nodes.len() as u32,
+            has_alpha_masks,
             scene_gpu_bytes,
             params_buf,
             bvh_buf,
             tris_0_buf,
             tris_1_buf,
+            alpha_data_buf,
             direct_bgl,
             direct_pipeline,
             bounce_bgl,
@@ -740,6 +811,10 @@ impl VlmGpuContext {
                     binding: 9,
                     resource: self.tris_1_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: self.alpha_data_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -783,6 +858,10 @@ impl VlmGpuContext {
                     wgpu::BindGroupEntry {
                         binding: 9,
                         resource: self.tris_1_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: self.alpha_data_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -832,6 +911,10 @@ impl VlmGpuContext {
             gi_scale: config.gi_scale.max(0.0),
             sky_yaw_rad: sky.yaw_rad,
             sky_scale: sky.scale,
+            has_alpha_masks: u32::from(self.has_alpha_masks),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
 
         let multi_slice = active_texels.len() > MAX_ACTIVE_SLICE_TEXELS;
@@ -1047,6 +1130,10 @@ impl VlmGpuContext {
                     binding: 10,
                     resource: shadow_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: self.alpha_data_buf.as_entire_binding(),
+                },
             ],
         });
         pop_error_scopes(validation_scope, oom_scope, "Shadow 流式缓冲初始化")?;
@@ -1079,6 +1166,10 @@ impl VlmGpuContext {
             gi_scale: 0.0,
             sky_yaw_rad: 0.0,
             sky_scale: 0.0,
+            has_alpha_masks: u32::from(self.has_alpha_masks),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
 
         let mut host_batch: Vec<GpuShadowTexel> = Vec::with_capacity(slice_cap);

@@ -118,7 +118,14 @@ var<immediate> constants: Constants;
 }
 
 @if(MESHLET_BVH_CULLING_PASS)
-struct Constants { read_from_front: u32, rightmost_slot: u32 }
+struct Constants {
+    read_from_front: u32,
+    rightmost_slot: u32,
+    lod_error_near: f32,
+    lod_error_far: f32,
+    lod_dist_near: f32,
+    lod_dist_far: f32,
+}
 @if(MESHLET_BVH_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -132,30 +139,37 @@ var<immediate> constants: Constants;
 
 // Per entity instance data
 @group(0) @binding(4) var<storage, read> meshlet_instance_uniforms: array<Mesh>;
+@group(0) @binding(5) var<storage, read> meshlet_instance_aabbs: array<MeshletAabb>;
 
 // BVH cull queue data
-@group(0) @binding(5) var<storage, read> meshlet_bvh_cull_count_read: u32;
-@group(0) @binding(6) var<storage, read_write> meshlet_bvh_cull_count_write: atomic<u32>;
-@group(0) @binding(7) var<storage, read_write> meshlet_bvh_cull_dispatch: DispatchIndirectArgs;
-@group(0) @binding(8) var<storage, read_write> meshlet_bvh_cull_queue: array<InstancedOffset>;
+@group(0) @binding(6) var<storage, read> meshlet_bvh_cull_count_read: u32;
+@group(0) @binding(7) var<storage, read_write> meshlet_bvh_cull_count_write: atomic<u32>;
+@group(0) @binding(8) var<storage, read_write> meshlet_bvh_cull_dispatch: DispatchIndirectArgs;
+@group(0) @binding(9) var<storage, read_write> meshlet_bvh_cull_queue: array<InstancedOffset>;
 
 // Meshlet cull queue data
-@group(0) @binding(9) var<storage, read_write> meshlet_meshlet_cull_count_early: atomic<u32>;
-@group(0) @binding(10) var<storage, read_write> meshlet_meshlet_cull_count_late: atomic<u32>;
-@group(0) @binding(11) var<storage, read_write> meshlet_meshlet_cull_dispatch_early: DispatchIndirectArgs;
-@group(0) @binding(12) var<storage, read_write> meshlet_meshlet_cull_dispatch_late: DispatchIndirectArgs;
-@group(0) @binding(13) var<storage, read_write> meshlet_meshlet_cull_queue: array<InstancedOffset>;
+@group(0) @binding(10) var<storage, read_write> meshlet_meshlet_cull_count_early: atomic<u32>;
+@group(0) @binding(11) var<storage, read_write> meshlet_meshlet_cull_count_late: atomic<u32>;
+@group(0) @binding(12) var<storage, read_write> meshlet_meshlet_cull_dispatch_early: DispatchIndirectArgs;
+@group(0) @binding(13) var<storage, read_write> meshlet_meshlet_cull_dispatch_late: DispatchIndirectArgs;
+@group(0) @binding(14) var<storage, read_write> meshlet_meshlet_cull_queue: array<InstancedOffset>;
 }
 
 // Second pass queue data
 @if(MESHLET_BVH_CULLING_PASS && MESHLET_FIRST_CULLING_PASS) {
-@group(0) @binding(14) var<storage, read_write> meshlet_second_pass_bvh_count: atomic<u32>;
-@group(0) @binding(15) var<storage, read_write> meshlet_second_pass_bvh_dispatch: DispatchIndirectArgs;
-@group(0) @binding(16) var<storage, read_write> meshlet_second_pass_bvh_queue: array<InstancedOffset>;
+@group(0) @binding(15) var<storage, read_write> meshlet_second_pass_bvh_count: atomic<u32>;
+@group(0) @binding(16) var<storage, read_write> meshlet_second_pass_bvh_dispatch: DispatchIndirectArgs;
+@group(0) @binding(17) var<storage, read_write> meshlet_second_pass_bvh_queue: array<InstancedOffset>;
 }
 
 @if(MESHLET_CLUSTER_CULLING_PASS)
-struct Constants { rightmost_slot: u32 }
+struct Constants {
+    rightmost_slot: u32,
+    lod_error_near: f32,
+    lod_error_far: f32,
+    lod_dist_near: f32,
+    lod_dist_far: f32,
+}
 @if(MESHLET_CLUSTER_CULLING_PASS) {
 var<immediate> constants: Constants;
 
@@ -169,25 +183,26 @@ var<immediate> constants: Constants;
 
 // Per entity instance data
 @group(0) @binding(4) var<storage, read> meshlet_instance_uniforms: array<Mesh>;
+@group(0) @binding(5) var<storage, read> meshlet_instance_aabbs: array<MeshletAabb>;
 
 // Raster queue data
-@group(0) @binding(5) var<storage, read_write> meshlet_software_raster_indirect_args: DispatchIndirectArgs;
-@group(0) @binding(6) var<storage, read_write> meshlet_hardware_raster_indirect_args: DrawIndirectArgs;
-@group(0) @binding(7) var<storage, read> meshlet_previous_raster_counts: array<u32>;
-@group(0) @binding(8) var<storage, read_write> meshlet_raster_clusters: array<InstancedOffset>;
+@group(0) @binding(6) var<storage, read_write> meshlet_software_raster_indirect_args: DispatchIndirectArgs;
+@group(0) @binding(7) var<storage, read_write> meshlet_hardware_raster_indirect_args: DrawIndirectArgs;
+@group(0) @binding(8) var<storage, read> meshlet_previous_raster_counts: array<u32>;
+@group(0) @binding(9) var<storage, read_write> meshlet_raster_clusters: array<InstancedOffset>;
 
 // Meshlet cull queue data
-@group(0) @binding(9) var<storage, read> meshlet_meshlet_cull_count_read: u32;
+@group(0) @binding(10) var<storage, read> meshlet_meshlet_cull_count_read: u32;
 }
 
 // Second pass queue data
 @if(MESHLET_CLUSTER_CULLING_PASS && MESHLET_FIRST_CULLING_PASS) {
-@group(0) @binding(10) var<storage, read_write> meshlet_meshlet_cull_count_write: atomic<u32>;
-@group(0) @binding(11) var<storage, read_write> meshlet_meshlet_cull_dispatch: DispatchIndirectArgs;
-@group(0) @binding(12) var<storage, read_write> meshlet_meshlet_cull_queue: array<InstancedOffset>;
+@group(0) @binding(11) var<storage, read_write> meshlet_meshlet_cull_count_write: atomic<u32>;
+@group(0) @binding(12) var<storage, read_write> meshlet_meshlet_cull_dispatch: DispatchIndirectArgs;
+@group(0) @binding(13) var<storage, read_write> meshlet_meshlet_cull_queue: array<InstancedOffset>;
 }
 @if(MESHLET_CLUSTER_CULLING_PASS && !MESHLET_FIRST_CULLING_PASS)
-@group(0) @binding(10) var<storage, read> meshlet_meshlet_cull_queue: array<InstancedOffset>;
+@group(0) @binding(11) var<storage, read> meshlet_meshlet_cull_queue: array<InstancedOffset>;
 
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS) {
 @group(0) @binding(0) var<storage, read> meshlet_raster_clusters: array<InstancedOffset>; // Per cluster

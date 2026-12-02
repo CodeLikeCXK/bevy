@@ -304,7 +304,7 @@ impl Default for VlmConfig {
             enabled: true,
             intensity: 1.0,
             sun_shadow_strength: 1.0,
-            direction_blend: 0.55,
+            direction_blend: 0.80,
             level0_max_distance: 18.0,
         }
     }

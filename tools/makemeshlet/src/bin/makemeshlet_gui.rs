@@ -91,6 +91,8 @@ struct GuiConfig {
     vlm_shadow_texel_size: f32,
     vlm_shadow_levels: u32,
     vlm_shadow_max_tiles: usize,
+    vlm_alpha_mask_shadows: bool,
+    vlm_alpha_mask_size: u32,
 }
 
 impl Default for GuiConfig {
@@ -135,6 +137,8 @@ impl Default for GuiConfig {
             vlm_shadow_texel_size: 0.04,
             vlm_shadow_levels: 1,
             vlm_shadow_max_tiles: 800_000,
+            vlm_alpha_mask_shadows: true,
+            vlm_alpha_mask_size: 256,
         }
     }
 }
@@ -337,6 +341,13 @@ impl GuiConfig {
                 if self.vlm_shadow_max_tiles != 800_000 {
                     args.push("--vlm-shadow-max-tiles".to_string());
                     args.push(self.vlm_shadow_max_tiles.to_string());
+                }
+                if !self.vlm_alpha_mask_shadows {
+                    args.push("--no-vlm-alpha-mask-shadows".to_string());
+                }
+                if self.vlm_alpha_mask_size != 256 {
+                    args.push("--vlm-alpha-mask-size".to_string());
+                    args.push(self.vlm_alpha_mask_size.to_string());
                 }
             }
         }
@@ -1292,6 +1303,23 @@ impl MakemeshletGuiApp {
                                                 .speed(0.01),
                                         );
                                     });
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(
+                                            &mut self.config.vlm_alpha_mask_shadows,
+                                            "静态 AlphaMask 透射投射阴影",
+                                        )
+                                        .on_hover_text("让静态树叶/镂空 AlphaMode::Mask 物体穿透 Alpha 遮罩投射树影到地面（0 表面砖块，动态植被可在 Blender 标记跳过）");
+                                        if self.config.vlm_alpha_mask_shadows {
+                                            ui.label("遮罩上限:");
+                                            ui.add(
+                                                egui::DragValue::new(
+                                                    &mut self.config.vlm_alpha_mask_size,
+                                                )
+                                                .range(64..=1024)
+                                                .speed(16),
+                                            );
+                                        }
+                                    });
 
                                     ui.separator();
                                     ui.label(
@@ -1645,8 +1673,13 @@ mod tests {
         cfg.vlm_shadow_texel_size = 0.03;
         cfg.vlm_shadow_levels = 2;
         cfg.vlm_shadow_max_tiles = 1_000_000;
+        cfg.vlm_alpha_mask_shadows = false;
+        cfg.vlm_alpha_mask_size = 128;
 
         let args = cfg.build_cli_args();
+        assert!(args.contains(&"--no-vlm-alpha-mask-shadows".to_string()));
+        assert!(args.contains(&"--vlm-alpha-mask-size".to_string()));
+        assert!(args.contains(&"128".to_string()));
         assert!(args.contains(&"--scene".to_string()));
         assert!(args.contains(&"--no-merge".to_string()));
         assert!(args.contains(&"--export-textures".to_string()));

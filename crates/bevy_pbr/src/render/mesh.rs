@@ -3799,7 +3799,10 @@ impl SpecializedMeshPipeline for MeshPipeline {
             shader_defs.push("IRRADIANCE_VOLUME".into());
         }
 
-        if key.contains(MeshPipelineKey::VIRTUAL_LIGHTMAP) {
+        let vlm_receivable = key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS)
+            == MeshPipelineKey::BLEND_OPAQUE
+            && !key.contains(MeshPipelineKey::MAY_DISCARD);
+        if key.contains(MeshPipelineKey::VIRTUAL_LIGHTMAP) && vlm_receivable {
             shader_defs.push("VIRTUAL_LIGHTMAP".into());
         }
 
