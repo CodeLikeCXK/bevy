@@ -44,10 +44,14 @@ pub struct VlmBakeConfig {
     pub samples: u32,
     /// 多次反弹迭代轮数（基于哈希缓存自举，默认 2）
     pub bounces: u32,
-    /// 主平行光软阴影视锥角半径（度），默认 0.8°
+    /// 主平行光软阴影视锥角半径（度），默认 1.2°
     pub sun_angle_deg: f32,
+    /// 主平行光软阴影锥形射线采样数（1..=64，默认 24）
+    pub sun_shadow_rays: u32,
     /// 间接光反弹强度倍率（默认 1.0）
     pub gi_scale: f32,
+    /// 天光离线烘焙强度倍率（默认 1.0；已基于户外物理日光/天光比例标定）
+    pub sky_scale: f32,
     /// 导出强度 <= 0.01 的太阳光兜底照度 (lux)
     pub default_sun_illuminance: f32,
     /// 导出强度 <= 0.01 的局部光兜底流明 (lm)
@@ -76,8 +80,10 @@ impl Default for VlmBakeConfig {
             levels: 2,
             samples: 32,
             bounces: 2,
-            sun_angle_deg: 0.8,
+            sun_angle_deg: 1.2,
+            sun_shadow_rays: 24,
             gi_scale: 1.0,
+            sky_scale: 1.0,
             default_sun_illuminance: 22000.0,
             default_point_lumens: 1600.0,
             max_tiles: 240_000,
@@ -883,9 +889,10 @@ pub(crate) struct SkySampler {
 }
 
 impl SkySampler {
-    fn from_world_hdri(hdri: Option<&SceneWorldHdri>, out_dir: &Path) -> Self {
+    fn from_world_hdri(hdri: Option<&SceneWorldHdri>, out_dir: &Path, sky_scale: f32) -> Self {
+        let user_scale = sky_scale.max(0.0);
         let Some(cfg) = hdri else {
-            return Self::procedural_default(1.0);
+            return Self::procedural_default(1.0, user_scale);
         };
         let path = out_dir.join(&cfg.image);
         if path.is_file()
@@ -915,20 +922,21 @@ impl SkySampler {
                     height: dst_h,
                     pixels,
                     yaw_rad: cfg.yaw_degrees.to_radians(),
-                    scale: 250.0 * cfg.strength.max(0.05),
+                    // 标定至约户外晴天太阳直射照度 (22000 lux) 的 ~15%–20% 天光能量比
+                    scale: 600.0 * cfg.strength.max(0.05) * user_scale,
                 };
             }
         }
-        Self::procedural_default(cfg.strength.max(0.1))
+        Self::procedural_default(cfg.strength.max(0.1), user_scale)
     }
 
-    fn procedural_default(strength: f32) -> Self {
+    fn procedural_default(strength: f32, sky_scale: f32) -> Self {
         Self {
             width: 0,
             height: 0,
             pixels: Vec::new(),
             yaw_rad: 0.0,
-            scale: 220.0 * strength,
+            scale: 550.0 * strength * sky_scale.max(0.0),
         }
     }
 
@@ -2290,7 +2298,7 @@ pub fn bake_and_save_vlm(
     let t_bvh = Instant::now();
     let bvh = collector.build();
     let (sun, local_lights) = prepare_lights(scene_lights, &config);
-    let sky = SkySampler::from_world_hdri(world_hdri, out_dir);
+    let sky = SkySampler::from_world_hdri(world_hdri, out_dir, config.sky_scale);
 
     let t_rast = Instant::now();
     let (mut tiles_map, mut tile_list) =
@@ -2333,7 +2341,11 @@ pub fn bake_and_save_vlm(
 
     let sun_half_angle_rad = config.sun_angle_deg.clamp(0.0, 10.0).to_radians();
     let cos_sun_cone = sun_half_angle_rad.cos();
-    let sun_shadow_rays = if sun_half_angle_rad > 1e-4 { 16u32 } else { 1u32 };
+    let sun_shadow_rays = if sun_half_angle_rad > 1e-4 {
+        config.sun_shadow_rays.clamp(1, 64)
+    } else {
+        1u32
+    };
 
     // 复用同一 GPU 上下文：BVH + 三角形仅上传一次
     let gpu_ctx = if config.use_gpu {

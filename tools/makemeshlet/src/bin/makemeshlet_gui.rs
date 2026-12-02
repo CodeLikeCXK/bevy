@@ -81,7 +81,9 @@ struct GuiConfig {
     vlm_samples: u32,
     vlm_bounces: u32,
     vlm_sun_angle_deg: f32,
+    vlm_shadow_rays: u32,
     vlm_gi_scale: f32,
+    vlm_sky_scale: f32,
     vlm_light_clearance: f32,
     vlm_light_radius: f32,
     vlm_cpu: bool,
@@ -122,8 +124,10 @@ impl Default for GuiConfig {
             vlm_levels: 2,
             vlm_samples: 32,
             vlm_bounces: 2,
-            vlm_sun_angle_deg: 0.8,
+            vlm_sun_angle_deg: 1.2,
+            vlm_shadow_rays: 24,
             vlm_gi_scale: 1.0,
+            vlm_sky_scale: 1.0,
             vlm_light_clearance: 0.35,
             vlm_light_radius: 0.15,
             vlm_cpu: false,
@@ -291,13 +295,21 @@ impl GuiConfig {
                     args.push("--vlm-bounces".to_string());
                     args.push(self.vlm_bounces.to_string());
                 }
-                if (self.vlm_sun_angle_deg - 0.8).abs() > 1e-5 {
+                if (self.vlm_sun_angle_deg - 1.2).abs() > 1e-5 {
                     args.push("--vlm-sun-angle-deg".to_string());
                     args.push(format_float(self.vlm_sun_angle_deg));
+                }
+                if self.vlm_shadow_rays != 24 {
+                    args.push("--vlm-shadow-rays".to_string());
+                    args.push(self.vlm_shadow_rays.to_string());
                 }
                 if (self.vlm_gi_scale - 1.0).abs() > 1e-5 {
                     args.push("--vlm-gi-scale".to_string());
                     args.push(format_float(self.vlm_gi_scale));
+                }
+                if (self.vlm_sky_scale - 1.0).abs() > 1e-5 {
+                    args.push("--vlm-sky-scale".to_string());
+                    args.push(format_float(self.vlm_sky_scale));
                 }
                 if (self.vlm_light_clearance - 0.35).abs() > 1e-5 {
                     args.push("--vlm-light-clearance".to_string());
@@ -1231,7 +1243,7 @@ impl MakemeshletGuiApp {
                                     });
                                     ui.horizontal(|ui| {
                                         ui.label("太阳软阴影角 (°):")
-                                            .on_hover_text(">0 发射 16 条锥形软阴影射线，0 为硬阴影");
+                                            .on_hover_text("--vlm-sun-angle-deg，默认 1.2°；>0 发射多条锥形软阴影射线，0 为硬阴影");
                                         ui.add(
                                             egui::DragValue::new(&mut self.config.vlm_sun_angle_deg)
                                                 .range(0.0..=15.0)
@@ -1239,9 +1251,26 @@ impl MakemeshletGuiApp {
                                         );
                                     });
                                     ui.horizontal(|ui| {
+                                        ui.label("太阳阴影射线数:")
+                                            .on_hover_text("--vlm-shadow-rays，默认 24；仅在软阴影角 > 0 时生效");
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.config.vlm_shadow_rays)
+                                                .range(1..=64),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
                                         ui.label("间接光 GI 倍率:");
                                         ui.add(
                                             egui::DragValue::new(&mut self.config.vlm_gi_scale)
+                                                .range(0.0..=5.0)
+                                                .speed(0.05),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("天光烘焙倍率:")
+                                            .on_hover_text("--vlm-sky-scale，默认 1.0；调整离线天光基础照度以控制阴影亮度与冷暖比例");
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.config.vlm_sky_scale)
                                                 .range(0.0..=5.0)
                                                 .speed(0.05),
                                         );
@@ -1608,6 +1637,9 @@ mod tests {
         cfg.ao_bias = 0.005;
         cfg.vlm_texel_size = 0.08;
         cfg.vlm_bounces = 3;
+        cfg.vlm_sun_angle_deg = 1.6;
+        cfg.vlm_shadow_rays = 32;
+        cfg.vlm_sky_scale = 1.25;
         cfg.vlm_cpu = true;
         cfg.vlm_max_tiles = 180_000;
         cfg.vlm_shadow_texel_size = 0.03;
@@ -1631,6 +1663,12 @@ mod tests {
         assert!(args.contains(&"0.08".to_string()));
         assert!(args.contains(&"--vlm-bounces".to_string()));
         assert!(args.contains(&"3".to_string()));
+        assert!(args.contains(&"--vlm-sun-angle-deg".to_string()));
+        assert!(args.contains(&"1.6".to_string()));
+        assert!(args.contains(&"--vlm-shadow-rays".to_string()));
+        assert!(args.contains(&"32".to_string()));
+        assert!(args.contains(&"--vlm-sky-scale".to_string()));
+        assert!(args.contains(&"1.25".to_string()));
         assert!(args.contains(&"--vlm-cpu".to_string()));
         assert!(args.contains(&"--vlm-max-tiles".to_string()));
         assert!(args.contains(&"180000".to_string()));

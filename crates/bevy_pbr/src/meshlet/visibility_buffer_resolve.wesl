@@ -47,12 +47,26 @@ fn compute_partial_derivatives(vertex_world_positions: array<vec4<f32>, 3>, ndc_
     let vertex_clip_position_1 = position_world_to_clip(vertex_world_positions[1].xyz);
     let vertex_clip_position_2 = position_world_to_clip(vertex_world_positions[2].xyz);
 
-    let inv_w = 1.0 / vec3(vertex_clip_position_0.w, vertex_clip_position_1.w, vertex_clip_position_2.w);
+    let w0 = select(vertex_clip_position_0.w, 1e-6, abs(vertex_clip_position_0.w) < 1e-6);
+    let w1 = select(vertex_clip_position_1.w, 1e-6, abs(vertex_clip_position_1.w) < 1e-6);
+    let w2 = select(vertex_clip_position_2.w, 1e-6, abs(vertex_clip_position_2.w) < 1e-6);
+    let inv_w = 1.0 / vec3(w0, w1, w2);
     let ndc_0 = vertex_clip_position_0.xy * inv_w[0];
     let ndc_1 = vertex_clip_position_1.xy * inv_w[1];
     let ndc_2 = vertex_clip_position_2.xy * inv_w[2];
 
     let det = determinant(mat2x2(ndc_2 - ndc_1, ndc_0 - ndc_1));
+    if abs(det) < 1e-12 {
+        result.barycentrics = vec3(1.0 / 3.0);
+        result.ddx = vec3(0.0);
+        result.ddy = vec3(0.0);
+        @if(AO_DEBUG_MESHLET_TRIANGLE_DENSITY) {
+            result.triangle_area_px = 0.0;
+            result.triangle_edge_px = 0.0;
+        }
+        return result;
+    }
+
     let inv_det = 1.0 / det;
     result.ddx = vec3(ndc_1.y - ndc_2.y, ndc_2.y - ndc_0.y, ndc_0.y - ndc_1.y) * inv_det * inv_w;
     result.ddy = vec3(ndc_2.x - ndc_1.x, ndc_0.x - ndc_2.x, ndc_1.x - ndc_0.x) * inv_det * inv_w;
@@ -62,6 +76,16 @@ fn compute_partial_derivatives(vertex_world_positions: array<vec4<f32>, 3>, ndc_
 
     let delta_v = ndc_uv - ndc_0;
     let interp_inv_w = inv_w.x + delta_v.x * ddx_sum + delta_v.y * ddy_sum;
+    if abs(interp_inv_w) < 1e-12 {
+        result.barycentrics = vec3(1.0 / 3.0);
+        result.ddx = vec3(0.0);
+        result.ddy = vec3(0.0);
+        @if(AO_DEBUG_MESHLET_TRIANGLE_DENSITY) {
+            result.triangle_area_px = 0.0;
+            result.triangle_edge_px = 0.0;
+        }
+        return result;
+    }
     let interp_w = 1.0 / interp_inv_w;
 
     result.barycentrics = vec3(
@@ -78,11 +102,28 @@ fn compute_partial_derivatives(vertex_world_positions: array<vec4<f32>, 3>, ndc_
     result.ddy *= -1.0;
     ddy_sum *= -1.0;
 
-    let interp_ddx_w = 1.0 / (interp_inv_w + ddx_sum);
-    let interp_ddy_w = 1.0 / (interp_inv_w + ddy_sum);
-
-    result.ddx = interp_ddx_w * (result.barycentrics * interp_inv_w + result.ddx) - result.barycentrics;
-    result.ddy = interp_ddy_w * (result.barycentrics * interp_inv_w + result.ddy) - result.barycentrics;
+    let denom_ddx = interp_inv_w + ddx_sum;
+    let denom_ddy = interp_inv_w + ddy_sum;
+    if abs(denom_ddx) < 1e-12 {
+        result.ddx = vec3(0.0);
+    } else {
+        let interp_ddx_w = 1.0 / denom_ddx;
+        result.ddx = clamp(
+            interp_ddx_w * (result.barycentrics * interp_inv_w + result.ddx) - result.barycentrics,
+            vec3(-1e4),
+            vec3(1e4),
+        );
+    }
+    if abs(denom_ddy) < 1e-12 {
+        result.ddy = vec3(0.0);
+    } else {
+        let interp_ddy_w = 1.0 / denom_ddy;
+        result.ddy = clamp(
+            interp_ddy_w * (result.barycentrics * interp_inv_w + result.ddy) - result.barycentrics,
+            vec3(-1e4),
+            vec3(1e4),
+        );
+    }
 
     @if(AO_DEBUG_MESHLET_TRIANGLE_DENSITY) {
         result.triangle_area_px = 0.5 * abs(det) / (two_over_screen_size.x * two_over_screen_size.y);
@@ -90,6 +131,10 @@ fn compute_partial_derivatives(vertex_world_positions: array<vec4<f32>, 3>, ndc_
         let edge_dists = max(result.barycentrics, vec3(0.0)) / max(grad_len, vec3(1e-6));
         result.triangle_edge_px = min(edge_dists.x, min(edge_dists.y, edge_dists.z));
     }
+
+    let clamped_bary = max(result.barycentrics, vec3(0.0));
+    let bary_sum = clamped_bary.x + clamped_bary.y + clamped_bary.z;
+    result.barycentrics = select(vec3(1.0 / 3.0), clamped_bary / bary_sum, bary_sum > 1e-6);
 
     return result;
 }
@@ -118,8 +163,7 @@ struct VertexOutput {
 /// Load the visibility buffer texture and resolve it into a VertexOutput.
 @if(MESHLET_MESH_MATERIAL_PASS)
 fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
-    let frag_coord_1d = u32(frag_coord.y) * u32(view.viewport.z) + u32(frag_coord.x);
-    let packed_ids = meshlet_visibility_buffer[frag_coord_1d];
+    let packed_ids = textureLoad(meshlet_visibility_buffer, vec2<u32>(frag_coord.xy), 0).r;
     let cluster_id = packed_ids >> 7u;
     let instanced_offset = meshlet_raster_clusters[cluster_id];
     let meshlet_id = instanced_offset.offset;
@@ -156,11 +200,27 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     let ddx_world_position = world_positions_camera_relative * partial_derivatives.ddx;
     let ddy_world_position = world_positions_camera_relative * partial_derivatives.ddy;
 
-    let world_normal = mat3x3(
+    let interpolated_normal = mat3x3(
         normal_local_to_world(vertex_0.normal, &instance_uniform),
         normal_local_to_world(vertex_1.normal, &instance_uniform),
         normal_local_to_world(vertex_2.normal, &instance_uniform),
     ) * partial_derivatives.barycentrics;
+    let normal_len_sq = dot(interpolated_normal, interpolated_normal);
+    var world_normal: vec3<f32>;
+    if normal_len_sq > 1e-12 {
+        world_normal = interpolated_normal * inverseSqrt(normal_len_sq);
+    } else {
+        let geometric_normal = cross(
+            world_position_1.xyz - world_position_0.xyz,
+            world_position_2.xyz - world_position_0.xyz,
+        );
+        let geom_len_sq = dot(geometric_normal, geometric_normal);
+        world_normal = select(
+            vec3(0.0, 1.0, 0.0),
+            geometric_normal * inverseSqrt(max(geom_len_sq, 1e-12)),
+            geom_len_sq > 1e-12,
+        );
+    }
 
     let uv = mat3x2(vertex_0.uv, vertex_1.uv, vertex_2.uv) * partial_derivatives.barycentrics;
     let ddx_uv = mat3x2(vertex_0.uv, vertex_1.uv, vertex_2.uv) * partial_derivatives.ddx;
@@ -251,14 +311,19 @@ fn calculate_world_tangent(
 
     var world_tangent = jacobian_sign * (ddy_uv.y * ddx_world_position_s - ddx_uv.y * ddy_world_position_s);
 
-    // The sign intrinsic returns 0 if the argument is 0
-    if jacobian_sign != 0.0 {
-        world_tangent = normalize(world_tangent);
+    let tangent_len_sq = dot(world_tangent, world_tangent);
+    if tangent_len_sq > 1e-12 {
+        world_tangent = world_tangent * inverseSqrt(tangent_len_sq);
+    } else {
+        let up = select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(world_normal.y) > 0.99);
+        world_tangent = normalize(cross(up, world_normal));
+        return vec4(world_tangent, 1.0);
     }
 
     // The second factor here ensures a consistent handedness between
     // the tangent frame and surface basis w.r.t. screenspace.
     let w = jacobian_sign * sign(dot(ddy_world_position, cross(world_normal, ddx_world_position)));
+    let handedness = select(-w, 1.0, w == 0.0);
 
-    return vec4(world_tangent, -w); // TODO: Unclear why we need to negate this to match mikktspace generated tangents
+    return vec4(world_tangent, handedness); // TODO: Unclear why we need to negate this to match mikktspace generated tangents
 }

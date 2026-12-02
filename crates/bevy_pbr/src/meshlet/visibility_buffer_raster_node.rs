@@ -6,7 +6,6 @@ use crate::{LightEntity, ShadowView};
 use bevy_color::LinearRgba;
 use bevy_core_pipeline::prepass::PreviousViewUniformOffset;
 use bevy_ecs::prelude::*;
-use bevy_math::UVec2;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
@@ -49,8 +48,6 @@ pub fn meshlet_visibility_buffer_raster(
     ) = view.into_inner();
 
     let Some((
-        clear_visibility_buffer_pipeline,
-        clear_visibility_buffer_shadow_view_pipeline,
         first_instance_cull_pipeline,
         second_instance_cull_pipeline,
         first_bvh_cull_pipeline,
@@ -59,10 +56,6 @@ pub fn meshlet_visibility_buffer_raster(
         second_meshlet_cull_pipeline,
         downsample_depth_first_pipeline,
         downsample_depth_second_pipeline,
-        downsample_depth_first_shadow_view_pipeline,
-        downsample_depth_second_shadow_view_pipeline,
-        visibility_buffer_software_raster_pipeline,
-        visibility_buffer_software_raster_shadow_view_pipeline,
         visibility_buffer_hardware_raster_pipeline,
         visibility_buffer_hardware_raster_shadow_view_pipeline,
         visibility_buffer_hardware_raster_shadow_view_unclipped_pipeline,
@@ -90,12 +83,10 @@ pub fn meshlet_visibility_buffer_raster(
         None,
     );
 
-    clear_visibility_buffer_pass(
-        &mut ctx,
-        &meshlet_view_bind_groups.clear_visibility_buffer,
-        clear_visibility_buffer_pipeline,
-        meshlet_view_resources.view_size,
-    );
+    let main_visibility_view = meshlet_view_resources
+        .visibility_buffer
+        .as_ref()
+        .map(|t| &t.default_view);
 
     ctx.command_encoder().push_debug_group("meshlet_first_pass");
     first_cull(
@@ -112,12 +103,11 @@ pub fn meshlet_visibility_buffer_raster(
     raster_pass(
         true,
         &mut ctx,
-        &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
         &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-        &meshlet_view_resources.dummy_render_target.default_view,
+        &meshlet_view_resources.depth_texture.default_view,
+        main_visibility_view,
         meshlet_view_bind_groups,
         view_offset,
-        visibility_buffer_software_raster_pipeline,
         visibility_buffer_hardware_raster_pipeline,
         fill_counts_pipeline,
         Some(camera),
@@ -152,12 +142,11 @@ pub fn meshlet_visibility_buffer_raster(
     raster_pass(
         false,
         &mut ctx,
-        &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
         &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-        &meshlet_view_resources.dummy_render_target.default_view,
+        &meshlet_view_resources.depth_texture.default_view,
+        main_visibility_view,
         meshlet_view_bind_groups,
         view_offset,
-        visibility_buffer_software_raster_pipeline,
         visibility_buffer_hardware_raster_pipeline,
         fill_counts_pipeline,
         Some(camera),
@@ -170,8 +159,7 @@ pub fn meshlet_visibility_buffer_raster(
         view_depth.get_attachment(StoreOp::Store),
         meshlet_view_bind_groups,
         resolve_depth_pipeline,
-        camera,
-        meshlet_view_resources.view_size,
+        Some(camera),
     );
     resolve_material_depth(
         &mut ctx,
@@ -208,6 +196,10 @@ pub fn meshlet_visibility_buffer_raster(
         } else {
             visibility_buffer_hardware_raster_shadow_view_pipeline
         };
+        let shadow_visibility_view = meshlet_view_resources
+            .visibility_buffer
+            .as_ref()
+            .map(|t| &t.default_view);
 
         ctx.command_encoder().push_debug_group(&format!(
             "meshlet_visibility_buffer_raster: {}",
@@ -215,13 +207,6 @@ pub fn meshlet_visibility_buffer_raster(
         ));
         let time_span_shadow =
             diagnostics.time_span(ctx.command_encoder(), shadow_view.pass_name.clone());
-
-        clear_visibility_buffer_pass(
-            &mut ctx,
-            &meshlet_view_bind_groups.clear_visibility_buffer,
-            clear_visibility_buffer_shadow_view_pipeline,
-            meshlet_view_resources.view_size,
-        );
 
         ctx.command_encoder().push_debug_group("meshlet_first_pass");
         first_cull(
@@ -238,12 +223,11 @@ pub fn meshlet_visibility_buffer_raster(
         raster_pass(
             true,
             &mut ctx,
-            &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
             &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-            &meshlet_view_resources.dummy_render_target.default_view,
+            &meshlet_view_resources.depth_texture.default_view,
+            shadow_visibility_view,
             meshlet_view_bind_groups,
             view_offset,
-            visibility_buffer_software_raster_shadow_view_pipeline,
             shadow_visibility_buffer_hardware_raster_pipeline,
             fill_counts_pipeline,
             None,
@@ -262,8 +246,8 @@ pub fn meshlet_visibility_buffer_raster(
                     &mut ctx,
                     meshlet_view_resources.view_size,
                     &meshlet_view_bind_groups.downsample_depth,
-                    downsample_depth_first_shadow_view_pipeline,
-                    downsample_depth_second_shadow_view_pipeline,
+                    downsample_depth_first_pipeline,
+                    downsample_depth_second_pipeline,
                 );
 
             ctx.command_encoder()
@@ -282,12 +266,11 @@ pub fn meshlet_visibility_buffer_raster(
             raster_pass(
                 false,
                 &mut ctx,
-                &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
                 &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-                &meshlet_view_resources.dummy_render_target.default_view,
+                &meshlet_view_resources.depth_texture.default_view,
+                shadow_visibility_view,
                 meshlet_view_bind_groups,
                 view_offset,
-                visibility_buffer_software_raster_shadow_view_pipeline,
                 shadow_visibility_buffer_hardware_raster_pipeline,
                 fill_counts_pipeline,
                 None,
@@ -301,8 +284,7 @@ pub fn meshlet_visibility_buffer_raster(
             shadow_view.depth_attachment.get_attachment(StoreOp::Store),
             meshlet_view_bind_groups,
             resolve_depth_shadow_view_pipeline,
-            camera,
-            meshlet_view_resources.view_size,
+            None,
         );
         if !is_directional_shadow {
             meshlet_view_resources
@@ -312,36 +294,13 @@ pub fn meshlet_visibility_buffer_raster(
                     &mut ctx,
                     meshlet_view_resources.view_size,
                     &meshlet_view_bind_groups.downsample_depth,
-                    downsample_depth_first_shadow_view_pipeline,
-                    downsample_depth_second_shadow_view_pipeline,
+                    downsample_depth_first_pipeline,
+                    downsample_depth_second_pipeline,
                 );
         }
         ctx.command_encoder().pop_debug_group();
         time_span_shadow.end(ctx.command_encoder());
     }
-}
-
-// TODO: Replace this with vkCmdClearColorImage once wgpu supports it
-fn clear_visibility_buffer_pass(
-    ctx: &mut RenderContext,
-    clear_visibility_buffer_bind_group: &BindGroup,
-    clear_visibility_buffer_pipeline: &ComputePipeline,
-    view_size: UVec2,
-) {
-    let command_encoder = ctx.command_encoder();
-    let mut clear_visibility_buffer_pass =
-        command_encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("clear_visibility_buffer"),
-            timestamp_writes: None,
-        });
-    clear_visibility_buffer_pass.set_pipeline(clear_visibility_buffer_pipeline);
-    clear_visibility_buffer_pass.set_immediates(0, bytemuck::bytes_of(&view_size));
-    clear_visibility_buffer_pass.set_bind_group(0, clear_visibility_buffer_bind_group, &[]);
-    clear_visibility_buffer_pass.dispatch_workgroups(
-        view_size.x.div_ceil(16),
-        view_size.y.div_ceil(16),
-        1,
-    );
 }
 
 fn first_cull(
@@ -556,52 +515,50 @@ fn remap_1d_to_2d(
 fn raster_pass(
     first_pass: bool,
     ctx: &mut RenderContext,
-    visibility_buffer_software_raster_indirect_args: &Buffer,
     visibility_buffer_hardware_raster_indirect_args: &Buffer,
-    dummy_render_target: &TextureView,
+    depth_texture: &TextureView,
+    visibility_buffer: Option<&TextureView>,
     meshlet_view_bind_groups: &MeshletViewBindGroups,
     view_offset: &ViewUniformOffset,
-    visibility_buffer_software_raster_pipeline: &ComputePipeline,
     visibility_buffer_hardware_raster_pipeline: &RenderPipeline,
     fill_counts_pipeline: &ComputePipeline,
     camera: Option<&ExtractedCamera>,
     raster_cluster_rightmost_slot: u32,
 ) {
-    let mut software_pass = ctx
-        .command_encoder()
-        .begin_compute_pass(&ComputePassDescriptor {
-            label: Some(if first_pass {
-                "raster_software_first"
-            } else {
-                "raster_software_second"
-            }),
-            timestamp_writes: None,
-        });
-    software_pass.set_pipeline(visibility_buffer_software_raster_pipeline);
-    software_pass.set_bind_group(
-        0,
-        &meshlet_view_bind_groups.visibility_buffer_raster,
-        &[view_offset.offset],
-    );
-    software_pass.dispatch_workgroups_indirect(visibility_buffer_software_raster_indirect_args, 0);
-    drop(software_pass);
-
+    let color_attachment = visibility_buffer.map(|vis_view| {
+        Some(RenderPassColorAttachment {
+            view: vis_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: if first_pass {
+                    LoadOp::Clear(LinearRgba::NONE.into())
+                } else {
+                    LoadOp::Load
+                },
+                store: StoreOp::Store,
+            },
+        })
+    });
     let mut hardware_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(if first_pass {
             "raster_hardware_first"
         } else {
             "raster_hardware_second"
         }),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: dummy_render_target,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Clear(LinearRgba::BLACK.into()),
-                store: StoreOp::Discard,
-            },
-        })],
-        depth_stencil_attachment: None,
+        color_attachments: color_attachment.as_slice(),
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: depth_texture,
+            depth_ops: Some(Operations {
+                load: if first_pass {
+                    LoadOp::Clear(0.0)
+                } else {
+                    LoadOp::Load
+                },
+                store: StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
@@ -635,8 +592,7 @@ fn resolve_depth(
     depth_stencil_attachment: RenderPassDepthStencilAttachment,
     meshlet_view_bind_groups: &MeshletViewBindGroups,
     resolve_depth_pipeline: &RenderPipeline,
-    camera: &ExtractedCamera,
-    view_size: UVec2,
+    camera: Option<&ExtractedCamera>,
 ) {
     let mut resolve_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("resolve_depth"),
@@ -646,11 +602,10 @@ fn resolve_depth(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    if let Some(viewport) = &camera.viewport {
+    if let Some(viewport) = camera.and_then(|camera| camera.viewport.as_ref()) {
         resolve_pass.set_camera_viewport(viewport);
     }
     resolve_pass.set_render_pipeline(resolve_depth_pipeline);
-    resolve_pass.set_immediates(0, bytemuck::bytes_of(&view_size.x));
     resolve_pass.set_bind_group(0, &meshlet_view_bind_groups.resolve_depth, &[]);
     resolve_pass.draw(0..3, 0..1);
 }
@@ -685,7 +640,6 @@ fn resolve_material_depth(
             resolve_pass.set_camera_viewport(viewport);
         }
         resolve_pass.set_render_pipeline(resolve_material_depth_pipeline);
-        resolve_pass.set_immediates(0, bytemuck::bytes_of(&meshlet_view_resources.view_size.x));
         resolve_pass.set_bind_group(0, resolve_material_depth_bind_group, &[]);
         resolve_pass.draw(0..3, 0..1);
     }

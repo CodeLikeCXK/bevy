@@ -20,11 +20,12 @@ use bevy::{
     asset::RenderAssetUsages,
     image::TextureFormatPixelInfo,
     light::{EnvironmentMapLight, GeneratedEnvironmentMapLight, Skybox},
-    pbr::generate::{filtering_system, GeneratorBindGroups, RenderEnvironmentMap},
+    pbr::generate::{filtering_system, GeneratorBindGroups, GeneratorPipelines, RenderEnvironmentMap},
     prelude::*,
     render::{
         render_resource::{
-            Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+            CachedPipelineState, Extent3d, PipelineCache, TextureDimension, TextureFormat,
+            TextureViewDescriptor, TextureViewDimension,
         },
         Render, RenderApp, RenderSystems,
     },
@@ -133,10 +134,39 @@ impl Plugin for SkyboxScenePlugin {
 fn mark_generated_ibl_ready(
     flag: Res<IblFilterCompletionFlag>,
     query: Query<(), (With<GeneratorBindGroups>, With<RenderEnvironmentMap>)>,
+    pipeline_cache: Res<PipelineCache>,
+    pipelines: Option<Res<GeneratorPipelines>>,
+    mut logged_err: Local<bool>,
 ) {
-    if !query.is_empty() {
-        flag.0.store(true, Ordering::Release);
+    if query.is_empty() {
+        return;
     }
+    let Some(pipelines) = pipelines else {
+        return;
+    };
+
+    let required_pipelines = [
+        ("copy", pipelines.copy),
+        ("downsample_first", pipelines.downsample_first),
+        ("downsample_second", pipelines.downsample_second),
+        ("radiance", pipelines.radiance),
+        ("irradiance", pipelines.irradiance),
+    ];
+
+    for (name, id) in required_pipelines {
+        if pipeline_cache.get_compute_pipeline(id).is_none() {
+            if !*logged_err
+                && let CachedPipelineState::Err(err) =
+                    pipeline_cache.get_compute_pipeline_state(id)
+            {
+                error!("HDRI IBL Compute 管线 `{name}` 编译失败: {err}");
+                *logged_err = true;
+            }
+            return;
+        }
+    }
+
+    flag.0.store(true, Ordering::Release);
 }
 
 fn load_skybox_assets(

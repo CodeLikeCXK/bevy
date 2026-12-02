@@ -123,13 +123,21 @@ struct Args {
     #[arg(long, default_value_t = 2)]
     vlm_bounces: u32,
 
-    /// VLM 主平行光软阴影视锥角半径（度，默认 0.8°）
-    #[arg(long, default_value_t = 0.8)]
+    /// VLM 主平行光软阴影视锥角半径（度，默认 1.2°）
+    #[arg(long, default_value_t = 1.2)]
     vlm_sun_angle_deg: f32,
+
+    /// VLM 主平行光软阴影锥形射线采样数（1..=64，默认 24）
+    #[arg(long, default_value_t = 24)]
+    vlm_shadow_rays: u32,
 
     /// VLM 间接光反弹强度倍率（默认 1.0）
     #[arg(long, default_value_t = 1.0)]
     vlm_gi_scale: f32,
+
+    /// VLM 天光离线烘焙强度倍率（默认 1.0；控制暗部天光基础照度）
+    #[arg(long, default_value_t = 1.0)]
+    vlm_sky_scale: f32,
 
     /// VLM 点/聚光灯遮挡测试终点灯具避让半径（米，默认 0.35；跳过灯笼/灯罩自身几何体，消除圆点走样）
     #[arg(long, default_value_t = 0.35)]
@@ -185,7 +193,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         samples: args.vlm_samples,
         bounces: args.vlm_bounces,
         sun_angle_deg: args.vlm_sun_angle_deg,
+        sun_shadow_rays: args.vlm_shadow_rays,
         gi_scale: args.vlm_gi_scale,
+        sky_scale: args.vlm_sky_scale,
         max_tiles: args.vlm_max_tiles,
         shadow_texel_size: args.vlm_shadow_texel_size,
         shadow_levels: args.vlm_shadow_levels,
@@ -218,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if scene_mode {
         if vlm_config.enabled {
             println!(
-                "静态 Virtual Lightmap: ON (backend={}, GI={:.3}m/L{}/max={}, Shadow={:.3}m/L{}/max={}, samples={}, bounces={}, sun_angle={:.2}°)",
+                "静态 Virtual Lightmap: ON (backend={}, GI={:.3}m/L{}/max={}, Shadow={:.3}m/L{}/max={}, samples={}, bounces={}, sun_angle={:.2}°/{}rays, sky_scale={:.2})",
                 if vlm_config.use_gpu {
                     "GPU 优先 (自动回退 CPU)"
                 } else {
@@ -232,7 +242,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 vlm_config.shadow_max_tiles,
                 vlm_config.samples,
                 vlm_config.bounces,
-                vlm_config.sun_angle_deg
+                vlm_config.sun_angle_deg,
+                vlm_config.sun_shadow_rays,
+                vlm_config.sky_scale
             );
         } else {
             println!("静态 Virtual Lightmap: OFF (--no-vlm)");

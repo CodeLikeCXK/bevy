@@ -49,8 +49,6 @@ pub struct ResourceManager {
     previous_depth_pyramids: EntityHashMap<TextureView>,
 
     // Bind group layouts
-    pub clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor,
-    pub clear_visibility_buffer_shadow_view_bind_group_layout: BindGroupLayoutDescriptor,
     pub first_instance_cull_bind_group_layout: BindGroupLayoutDescriptor,
     pub second_instance_cull_bind_group_layout: BindGroupLayoutDescriptor,
     pub first_bvh_cull_bind_group_layout: BindGroupLayoutDescriptor,
@@ -58,11 +56,8 @@ pub struct ResourceManager {
     pub first_meshlet_cull_bind_group_layout: BindGroupLayoutDescriptor,
     pub second_meshlet_cull_bind_group_layout: BindGroupLayoutDescriptor,
     pub visibility_buffer_raster_bind_group_layout: BindGroupLayoutDescriptor,
-    pub visibility_buffer_raster_shadow_view_bind_group_layout: BindGroupLayoutDescriptor,
     pub downsample_depth_bind_group_layout: BindGroupLayoutDescriptor,
-    pub downsample_depth_shadow_view_bind_group_layout: BindGroupLayoutDescriptor,
     pub resolve_depth_bind_group_layout: BindGroupLayoutDescriptor,
-    pub resolve_depth_shadow_view_bind_group_layout: BindGroupLayoutDescriptor,
     pub resolve_material_depth_bind_group_layout: BindGroupLayoutDescriptor,
     pub material_shade_bind_group_layout: BindGroupLayoutDescriptor,
     pub fill_counts_bind_group_layout: BindGroupLayoutDescriptor,
@@ -133,23 +128,6 @@ impl ResourceManager {
             previous_depth_pyramids: EntityHashMap::default(),
 
             // TODO: Buffer min sizes
-            clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor::new(
-                "meshlet_clear_visibility_buffer_bind_group_layout",
-                &BindGroupLayoutEntries::sequential(
-                    ShaderStages::COMPUTE,
-                    (
-                        storage_buffer_sized(false, None),
-                        storage_buffer_sized(false, None),
-                    ),
-                ),
-            ),
-            clear_visibility_buffer_shadow_view_bind_group_layout: BindGroupLayoutDescriptor::new(
-                "meshlet_clear_visibility_buffer_shadow_view_bind_group_layout",
-                &BindGroupLayoutEntries::single(
-                    ShaderStages::COMPUTE,
-                    storage_buffer_sized(false, None),
-                ),
-            ),
             first_instance_cull_bind_group_layout: BindGroupLayoutDescriptor::new(
                 "meshlet_first_instance_culling_bind_group_layout",
                 &BindGroupLayoutEntries::sequential(
@@ -285,34 +263,7 @@ impl ResourceManager {
                         texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly)
                     };
                     (
-                        storage_buffer_read_only_sized(false, None),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        texture_storage_2d(
-                            TextureFormat::R32Float,
-                            StorageTextureAccess::ReadWrite,
-                        ),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        write_only_r32float(),
-                        sampler(SamplerBindingType::NonFiltering),
-                    )
-                }),
-            ),
-            downsample_depth_shadow_view_bind_group_layout: BindGroupLayoutDescriptor::new(
-                "meshlet_downsample_depth_shadow_view_bind_group_layout",
-                &BindGroupLayoutEntries::sequential(ShaderStages::COMPUTE, {
-                    let write_only_r32float = || {
-                        texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly)
-                    };
-                    (
-                        storage_buffer_read_only_sized(false, None),
+                        texture_2d(TextureSampleType::Depth),
                         write_only_r32float(),
                         write_only_r32float(),
                         write_only_r32float(),
@@ -335,7 +286,7 @@ impl ResourceManager {
             visibility_buffer_raster_bind_group_layout: BindGroupLayoutDescriptor::new(
                 "meshlet_visibility_buffer_raster_bind_group_layout",
                 &BindGroupLayoutEntries::sequential(
-                    ShaderStages::FRAGMENT | ShaderStages::VERTEX | ShaderStages::COMPUTE,
+                    ShaderStages::VERTEX,
                     (
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
@@ -343,26 +294,6 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_sized(false, None),
-                        uniform_buffer::<ViewUniform>(true),
-                        storage_buffer_sized(false, None),
-                    ),
-                ),
-            ),
-            visibility_buffer_raster_shadow_view_bind_group_layout: BindGroupLayoutDescriptor::new(
-                "meshlet_visibility_buffer_raster_shadow_view_bind_group_layout",
-                &BindGroupLayoutEntries::sequential(
-                    ShaderStages::FRAGMENT | ShaderStages::VERTEX | ShaderStages::COMPUTE,
-                    (
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_sized(false, None),
                         uniform_buffer::<ViewUniform>(true),
                     ),
                 ),
@@ -371,14 +302,7 @@ impl ResourceManager {
                 "meshlet_resolve_depth_bind_group_layout",
                 &BindGroupLayoutEntries::single(
                     ShaderStages::FRAGMENT,
-                    storage_buffer_read_only_sized(false, None),
-                ),
-            ),
-            resolve_depth_shadow_view_bind_group_layout: BindGroupLayoutDescriptor::new(
-                "meshlet_resolve_depth_shadow_view_bind_group_layout",
-                &BindGroupLayoutEntries::single(
-                    ShaderStages::FRAGMENT,
-                    storage_buffer_read_only_sized(false, None),
+                    texture_2d(TextureSampleType::Depth),
                 ),
             ),
             resolve_material_depth_bind_group_layout: BindGroupLayoutDescriptor::new(
@@ -386,10 +310,10 @@ impl ResourceManager {
                 &BindGroupLayoutEntries::sequential(
                     ShaderStages::FRAGMENT,
                     (
+                        texture_2d(TextureSampleType::Depth),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
-                        storage_buffer_read_only_sized(false, None),
+                        texture_2d(TextureSampleType::Uint),
                     ),
                 ),
             ),
@@ -398,7 +322,7 @@ impl ResourceManager {
                 &BindGroupLayoutEntries::sequential(
                     ShaderStages::FRAGMENT,
                     (
-                        storage_buffer_read_only_sized(false, None),
+                        texture_2d(TextureSampleType::Uint),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
@@ -459,9 +383,8 @@ pub struct MeshletViewResources {
     pub rightmost_slot: u32,
     pub max_bvh_depth: u32,
     instance_visibility: Buffer,
-    pub dummy_render_target: CachedTexture,
-    pub visibility_buffer: Buffer,
-    pub depth_buffer: Buffer,
+    pub depth_texture: CachedTexture,
+    pub visibility_buffer: Option<CachedTexture>,
     pub second_pass_count: Buffer,
     pub second_pass_dispatch: Buffer,
     pub second_pass_candidates: Buffer,
@@ -486,12 +409,10 @@ pub struct MeshletViewResources {
     previous_depth_pyramid: TextureView,
     pub material_depth: Option<CachedTexture>,
     pub view_size: UVec2,
-    not_shadow_view: bool,
 }
 
 #[derive(Component)]
 pub struct MeshletViewBindGroups {
-    pub clear_visibility_buffer: BindGroup,
     pub first_instance_cull: BindGroup,
     pub second_instance_cull: BindGroup,
     pub first_bvh_cull_ping: BindGroup,
@@ -594,34 +515,33 @@ pub fn prepare_meshlet_per_frame_resources(
         instance_visibility.write_buffer(&render_device, &render_queue);
         let instance_visibility = instance_visibility.buffer().unwrap().clone();
 
-        // TODO: Remove this once wgpu allows render passes with no attachments
-        let dummy_render_target = texture_cache.get(
+        let depth_texture = texture_cache.get(
             &render_device,
             TextureDescriptor {
-                label: Some("meshlet_dummy_render_target"),
+                label: Some("meshlet_depth_texture"),
                 size: view.viewport.zw().to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
-                format: TextureFormat::R8Uint,
-                usage: TextureUsages::RENDER_ATTACHMENT,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
         );
-
-        let buffer_size = (view.viewport.z * view.viewport.w) as u64 * 4;
-        let visibility_buffer = render_device.create_buffer(&BufferDescriptor {
-            label: Some("meshlet_visibility_buffer"),
-            size: buffer_size,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let depth_buffer = render_device.create_buffer(&BufferDescriptor {
-            label: Some("meshlet_depth_buffer"),
-            size: buffer_size,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let visibility_buffer = not_shadow_view.then(|| {
+            texture_cache.get(
+                &render_device,
+                TextureDescriptor {
+                    label: Some("meshlet_visibility_buffer"),
+                    size: view.viewport.zw().to_extents(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::R32Uint,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
         });
 
         let second_pass_count = render_device.create_buffer_with_data(&BufferInitDescriptor {
@@ -764,9 +684,8 @@ pub fn prepare_meshlet_per_frame_resources(
             rightmost_slot: resource_manager.cull_queue_rightmost_slot,
             max_bvh_depth: instance_manager.max_bvh_depth,
             instance_visibility,
-            dummy_render_target,
+            depth_texture,
             visibility_buffer,
-            depth_buffer,
             second_pass_count,
             second_pass_dispatch,
             second_pass_candidates: second_pass_candidates.clone(),
@@ -792,7 +711,6 @@ pub fn prepare_meshlet_per_frame_resources(
             material_depth: not_shadow_view
                 .then(|| texture_cache.get(&render_device, material_depth)),
             view_size: view.viewport.zw(),
-            not_shadow_view,
         });
     }
 }
@@ -817,27 +735,6 @@ pub fn prepare_meshlet_view_bind_groups(
 
     // TODO: Some of these bind groups can be reused across multiple views
     for (view_entity, view_resources) in &views {
-        let clear_visibility_buffer = if view_resources.not_shadow_view {
-            render_device.create_bind_group(
-                "meshlet_clear_visibility_buffer_bind_group",
-                &pipeline_cache.get_bind_group_layout(
-                    &resource_manager.clear_visibility_buffer_bind_group_layout,
-                ),
-                &BindGroupEntries::sequential((
-                    view_resources.depth_buffer.as_entire_binding(),
-                    view_resources.visibility_buffer.as_entire_binding(),
-                )),
-            )
-        } else {
-            render_device.create_bind_group(
-                "meshlet_clear_visibility_buffer_shadow_view_bind_group_layout",
-                &pipeline_cache.get_bind_group_layout(
-                    &resource_manager.clear_visibility_buffer_shadow_view_bind_group_layout,
-                ),
-                &BindGroupEntries::single(view_resources.depth_buffer.as_entire_binding()),
-            )
-        };
-
         let first_instance_cull = render_device.create_bind_group(
             "meshlet_first_instance_cull_bind_group",
             &pipeline_cache
@@ -1086,112 +983,84 @@ pub fn prepare_meshlet_view_bind_groups(
         let downsample_depth = view_resources.depth_pyramid.create_bind_group(
             &render_device,
             "meshlet_downsample_depth_bind_group",
-            &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
-                &resource_manager.downsample_depth_bind_group_layout
-            } else {
-                &resource_manager.downsample_depth_shadow_view_bind_group_layout
-            }),
-            view_resources.depth_buffer.as_entire_binding(),
+            &pipeline_cache
+                .get_bind_group_layout(&resource_manager.downsample_depth_bind_group_layout),
+            &view_resources.depth_texture.default_view,
             &resource_manager.depth_pyramid_sampler,
         );
 
-        let visibility_buffer_raster = if view_resources.not_shadow_view {
-            render_device.create_bind_group(
-                "meshlet_visibility_raster_buffer_bind_group",
-                &pipeline_cache.get_bind_group_layout(
-                    &resource_manager.visibility_buffer_raster_bind_group_layout,
-                ),
-                &BindGroupEntries::sequential((
-                    resource_manager
-                        .visibility_buffer_raster_clusters
-                        .as_entire_binding(),
-                    meshlet_mesh_manager.meshlets.binding(),
-                    meshlet_mesh_manager.indices.binding(),
-                    meshlet_mesh_manager.vertex_positions.binding(),
-                    instance_manager.instance_uniforms.binding().unwrap(),
-                    resource_manager
-                        .visibility_buffer_raster_cluster_prev_counts
-                        .as_entire_binding(),
-                    resource_manager
-                        .software_raster_cluster_count
-                        .as_entire_binding(),
-                    view_resources.depth_buffer.as_entire_binding(),
-                    view_uniforms.clone(),
-                    view_resources.visibility_buffer.as_entire_binding(),
-                )),
-            )
-        } else {
-            render_device.create_bind_group(
-                "meshlet_visibility_raster_buffer_shadow_view_bind_group_layout",
-                &pipeline_cache.get_bind_group_layout(
-                    &resource_manager.visibility_buffer_raster_shadow_view_bind_group_layout,
-                ),
-                &BindGroupEntries::sequential((
-                    resource_manager
-                        .visibility_buffer_raster_clusters
-                        .as_entire_binding(),
-                    meshlet_mesh_manager.meshlets.binding(),
-                    meshlet_mesh_manager.indices.binding(),
-                    meshlet_mesh_manager.vertex_positions.binding(),
-                    instance_manager.instance_uniforms.binding().unwrap(),
-                    resource_manager
-                        .visibility_buffer_raster_cluster_prev_counts
-                        .as_entire_binding(),
-                    resource_manager
-                        .software_raster_cluster_count
-                        .as_entire_binding(),
-                    view_resources.depth_buffer.as_entire_binding(),
-                    view_uniforms.clone(),
-                )),
-            )
-        };
+        let visibility_buffer_raster = render_device.create_bind_group(
+            "meshlet_visibility_raster_buffer_bind_group",
+            &pipeline_cache.get_bind_group_layout(
+                &resource_manager.visibility_buffer_raster_bind_group_layout,
+            ),
+            &BindGroupEntries::sequential((
+                resource_manager
+                    .visibility_buffer_raster_clusters
+                    .as_entire_binding(),
+                meshlet_mesh_manager.meshlets.binding(),
+                meshlet_mesh_manager.indices.binding(),
+                meshlet_mesh_manager.vertex_positions.binding(),
+                instance_manager.instance_uniforms.binding().unwrap(),
+                resource_manager
+                    .visibility_buffer_raster_cluster_prev_counts
+                    .as_entire_binding(),
+                view_uniforms.clone(),
+            )),
+        );
 
         let resolve_depth = render_device.create_bind_group(
             "meshlet_resolve_depth_bind_group",
-            &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
-                &resource_manager.resolve_depth_bind_group_layout
-            } else {
-                &resource_manager.resolve_depth_shadow_view_bind_group_layout
-            }),
-            &BindGroupEntries::single(view_resources.depth_buffer.as_entire_binding()),
+            &pipeline_cache
+                .get_bind_group_layout(&resource_manager.resolve_depth_bind_group_layout),
+            &BindGroupEntries::single(&view_resources.depth_texture.default_view),
         );
 
-        let resolve_material_depth = view_resources.material_depth.as_ref().map(|_| {
-            render_device.create_bind_group(
-                "meshlet_resolve_material_depth_bind_group",
-                &pipeline_cache.get_bind_group_layout(
-                    &resource_manager.resolve_material_depth_bind_group_layout,
-                ),
-                &BindGroupEntries::sequential((
-                    view_resources.depth_buffer.as_entire_binding(),
-                    resource_manager
-                        .visibility_buffer_raster_clusters
-                        .as_entire_binding(),
-                    instance_manager.instance_material_ids.binding().unwrap(),
-                    view_resources.visibility_buffer.as_entire_binding(),
-                )),
-            )
-        });
+        let resolve_material_depth =
+            view_resources
+                .visibility_buffer
+                .as_ref()
+                .map(|visibility_buffer| {
+                    render_device.create_bind_group(
+                        "meshlet_resolve_material_depth_bind_group",
+                        &pipeline_cache.get_bind_group_layout(
+                            &resource_manager.resolve_material_depth_bind_group_layout,
+                        ),
+                        &BindGroupEntries::sequential((
+                            &view_resources.depth_texture.default_view,
+                            resource_manager
+                                .visibility_buffer_raster_clusters
+                                .as_entire_binding(),
+                            instance_manager.instance_material_ids.binding().unwrap(),
+                            &visibility_buffer.default_view,
+                        )),
+                    )
+                });
 
-        let material_shade = view_resources.material_depth.as_ref().map(|_| {
-            render_device.create_bind_group(
-                "meshlet_mesh_material_shade_bind_group",
-                &pipeline_cache
-                    .get_bind_group_layout(&resource_manager.material_shade_bind_group_layout),
-                &BindGroupEntries::sequential((
-                    view_resources.visibility_buffer.as_entire_binding(),
-                    resource_manager
-                        .visibility_buffer_raster_clusters
-                        .as_entire_binding(),
-                    meshlet_mesh_manager.meshlets.binding(),
-                    meshlet_mesh_manager.indices.binding(),
-                    meshlet_mesh_manager.vertex_positions.binding(),
-                    meshlet_mesh_manager.vertex_normals.binding(),
-                    meshlet_mesh_manager.vertex_uvs.binding(),
-                    instance_manager.instance_uniforms.binding().unwrap(),
-                )),
-            )
-        });
+        let material_shade =
+            view_resources
+                .visibility_buffer
+                .as_ref()
+                .map(|visibility_buffer| {
+                    render_device.create_bind_group(
+                        "meshlet_mesh_material_shade_bind_group",
+                        &pipeline_cache.get_bind_group_layout(
+                            &resource_manager.material_shade_bind_group_layout,
+                        ),
+                        &BindGroupEntries::sequential((
+                            &visibility_buffer.default_view,
+                            resource_manager
+                                .visibility_buffer_raster_clusters
+                                .as_entire_binding(),
+                            meshlet_mesh_manager.meshlets.binding(),
+                            meshlet_mesh_manager.indices.binding(),
+                            meshlet_mesh_manager.vertex_positions.binding(),
+                            meshlet_mesh_manager.vertex_normals.binding(),
+                            meshlet_mesh_manager.vertex_uvs.binding(),
+                            instance_manager.instance_uniforms.binding().unwrap(),
+                        )),
+                    )
+                });
 
         let remap_1d_to_2d_dispatch = resource_manager
             .remap_1d_to_2d_dispatch_bind_group_layout
@@ -1254,7 +1123,6 @@ pub fn prepare_meshlet_view_bind_groups(
         };
 
         commands.entity(view_entity).insert(MeshletViewBindGroups {
-            clear_visibility_buffer,
             first_instance_cull,
             second_instance_cull,
             first_bvh_cull_ping,

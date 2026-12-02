@@ -323,6 +323,15 @@ fn calculate_contact_shadow(
     return 1.0;
 }
 
+@if(VIRTUAL_LIGHTMAP)
+fn vlm_multibounce_ao(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
+    let a = 2.0404 * albedo - 0.3324;
+    let b = -4.7951 * albedo + 0.6417;
+    let c = 2.7552 * albedo + 0.6903;
+    let x = vec3<f32>(saturate(ao));
+    return saturate(max(x, ((x * a + b) * x + c) * x));
+}
+
 @if(!PREPASS_FRAGMENT)
 fn apply_pbr_lighting(
     in: pbr_types::PbrInput,
@@ -745,10 +754,44 @@ fn apply_pbr_lighting(
 }
 
     var vlm_diffuse_blend = 0.0f;
+    var vlm_env_geo_luma = 0.0f;
 @if(VIRTUAL_LIGHTMAP) {
     if (!found_diffuse_indirect && vlm_coverage > 0.0) {
         vlm_diffuse_blend = saturate(vlm_coverage);
-        indirect_light += vlm_irradiance * diffuse_color * diffuse_occlusion * vlm_diffuse_blend;
+        let vlm_luma_weights = vec3<f32>(0.2126f, 0.7152f, 0.0722f);
+        let geo_n_len = length(in.world_normal);
+        let geo_n = select(in.N, in.world_normal / geo_n_len, geo_n_len > 1e-5f);
+
+        // P0: Prevent offline macro vertex_ao from double-darkening VLM's baked geometric occlusion,
+        // while applying multibounce AO so shadowed crevices keep color saturation instead of crushing black.
+        let macro_vao = saturate(in.vertex_ao);
+        let tex_ao = clamp(diffuse_occlusion / max(macro_vao, 0.02f), vec3<f32>(0.0f), vec3<f32>(1.0f));
+        let vlm_ao_combined = mix(vec3<f32>(0.30f), vec3<f32>(1.0f), tex_ao) * mix(0.62f, 1.0f, macro_vao);
+        let vlm_ao_scalar = dot(vlm_ao_combined, vlm_luma_weights);
+        let vlm_ao = vlm_multibounce_ao(vlm_ao_scalar, diffuse_color);
+
+        // P1: Restore shadow-side normal-map relief & sky/ground color temperature using HDRI diffuse ratio.
+        let vlm_dy = in.N.y - geo_n.y;
+        var vlm_dir_mod = clamp(
+            vec3<f32>(1.0f + vlm_dy * 0.22f, 1.0f + vlm_dy * 0.26f, 1.0f + vlm_dy * 0.34f),
+            vec3<f32>(0.65f),
+            vec3<f32>(1.35f),
+        );
+        @if(ENVIRONMENT_MAP) {
+            let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
+            let env_geo = environment_map::sample_view_diffuse_irradiance(geo_n);
+            vlm_env_geo_luma = dot(env_geo, vlm_luma_weights);
+            if (vlm_env_geo_luma > 1e-4f) {
+                let floor_c = max(vlm_env_geo_luma * 0.25f, 1e-4f);
+                vlm_dir_mod = clamp(
+                    (env_n + vec3<f32>(floor_c)) / (env_geo + vec3<f32>(floor_c)),
+                    vec3<f32>(0.55f),
+                    vec3<f32>(1.45f),
+                );
+            }
+        }
+
+        indirect_light += vlm_irradiance * vlm_dir_mod * diffuse_color * vlm_ao * vlm_diffuse_blend;
     }
 }
 
@@ -820,7 +863,25 @@ fn apply_pbr_lighting(
 
     indirect_light += sky_diffuse * (1.0 - vlm_diffuse_blend);
     if (!use_ssr) {
-        let ibl_spec = environment_light.specular * specular_occlusion;
+        var effective_spec_occ = specular_occlusion;
+        @if(VIRTUAL_LIGHTMAP) {
+            if (vlm_diffuse_blend > 0.0f) {
+                // P2: Localize IBL specular using VLM energy ratio while preserving grazing Fresnel rim light.
+                let vlm_luma = dot(vlm_irradiance, coop_luma_weights);
+                let vlm_ref_luma = max(vlm_env_geo_luma, 1.0f);
+                let vlm_rel_vis = saturate(vlm_luma / vlm_ref_luma);
+                let vlm_lit_vis = max(vlm_rel_vis, vlm_sun_shadow * 0.65f);
+                let fresnel_grazing = pow(saturate(1.0f - NdotV), 3.0f);
+                let vlm_spec_local = clamp(
+                    mix(0.22f, 1.0f, sqrt(vlm_lit_vis)) + fresnel_grazing * 0.18f,
+                    0.22f,
+                    1.12f,
+                );
+                let vlm_spec_occ = mix(0.45f, 1.0f, specular_occlusion);
+                effective_spec_occ = mix(specular_occlusion, vlm_spec_occ * vlm_spec_local, vlm_diffuse_blend);
+            }
+        }
+        let ibl_spec = environment_light.specular * effective_spec_occ;
         indirect_light += ibl_spec;
         @if(AO_DEBUG_IBL_SPECULAR_ONLY) {
             debug_ibl_specular = ibl_spec;

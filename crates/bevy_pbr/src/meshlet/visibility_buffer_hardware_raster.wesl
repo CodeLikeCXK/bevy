@@ -2,14 +2,10 @@
 
 import package::{
     meshlet::bindings::{
-        meshlet_cluster_meshlet_ids,
         meshlets,
-        meshlet_cluster_instance_ids,
         meshlet_instance_uniforms,
         meshlet_raster_clusters,
         meshlet_previous_raster_counts,
-        meshlet_depth_buffer,
-        meshlet_visibility_buffer,
         view,
         get_meshlet_triangle_count,
         get_meshlet_vertex_id,
@@ -59,21 +55,10 @@ fn vertex(@builtin(instance_index) instance_index: u32, @builtin(vertex_index) v
     );
 }
 
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
 @fragment
-fn fragment(vertex_output: VertexOutput) {
-    // Clamp unclamped directional shadow depths to [0, 1] before bitcasting so negative
-    // far-out-of-bounds depths cannot win atomicMax via their IEEE-754 sign bit.
-    let depth = bitcast<u32>(clamp(vertex_output.position.z, 0.0, 1.0));
-    let frag_coord_1d = u32(vertex_output.position.y) * u32(view.viewport.z) + u32(vertex_output.position.x);
-    @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT) {
-        let prev = atomicMax(&meshlet_depth_buffer[frag_coord_1d], depth);
-        if depth >= prev {
-            atomicExchange(&meshlet_visibility_buffer[frag_coord_1d], vertex_output.packed_ids);
-        }
-    }
-    @else {
-        atomicMax(&meshlet_depth_buffer[frag_coord_1d], depth);
-    }
+fn fragment(vertex_output: VertexOutput) -> @location(0) u32 {
+    return vertex_output.packed_ids;
 }
 
 fn dummy_vertex() -> VertexOutput {

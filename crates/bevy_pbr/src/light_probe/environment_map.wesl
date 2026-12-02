@@ -279,6 +279,34 @@ fn compute_radiances(
     return radiances;
 }
 
+@if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
+fn sample_view_diffuse_irradiance(world_dir: vec3<f32>) -> vec3<f32> {
+    if (light_probes.view_cubemap_index < 0) {
+        return vec3<f32>(0.0);
+    }
+    var dir = quat_rotate(light_probes.view_rotation, world_dir);
+    dir.z = -dir.z;
+    return textureSampleLevel(
+        bindings::diffuse_environment_maps[light_probes.view_cubemap_index],
+        bindings::environment_map_sampler,
+        dir,
+        0.0).rgb * light_probes.intensity_for_view;
+}
+
+@else   // MULTIPLE_LIGHT_PROBES_IN_ARRAY
+fn sample_view_diffuse_irradiance(world_dir: vec3<f32>) -> vec3<f32> {
+    if (light_probes.view_cubemap_index < 0) {
+        return vec3<f32>(0.0);
+    }
+    var dir = quat_rotate(light_probes.view_rotation, world_dir);
+    dir.z = -dir.z;
+    return textureSampleLevel(
+        bindings::diffuse_environment_map,
+        bindings::environment_map_sampler,
+        dir,
+        0.0).rgb * light_probes.intensity_for_view;
+}
+
 @if(STANDARD_MATERIAL_CLEARCOAT)
 
 /// Adds the environment map light from the clearcoat layer to that of the base
