@@ -15,7 +15,8 @@ use bevy_asset::saver::{AssetSaver, SavedAsset};
 use bevy_asset::{AssetPath, RenderAssetUsages};
 use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy_pbr::experimental::meshlet::{
-    MeshletMesh, MeshletMeshSaver, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+    MeshletMesh, MeshletMeshBuildOptions, MeshletMeshSaver,
+    MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
 };
 use clap::Parser;
 use scene::{MemoryWriter, SceneExportOptions};
@@ -174,6 +175,10 @@ struct Args {
     /// VLM AlphaMask 透射遮罩降采样最大边长（像素，默认 256，范围 64..=1024）
     #[arg(long, default_value_t = 256)]
     vlm_alpha_mask_size: u32,
+
+    /// 启用植被/离散叶片 Meshlet 构建模式（空间邻近聚类 + sloppy 远景兜底简化；场景模式下也可由节点 extras bevy_foliage=true 逐物体触发）
+    #[arg(long, default_value_t = false)]
+    foliage_meshlet: bool,
 }
 
 use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
@@ -297,6 +302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             vlm: vlm_config,
             lod_keep_blend: args.lod_keep_blend,
             vlm_only: args.vlm_only,
+            foliage_meshlet: args.foliage_meshlet,
         };
         return scene::run_scene_export(&document, &buffers, &images, &options);
     }
@@ -431,10 +437,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("\n[2/4] 正在执行 Meshlet 簇划分与分层 LOD 构建...");
             println!("      (METIS 图分割 + 边界锁定边折叠简化 + BVH8 树构建)");
             let start_meshlet = Instant::now();
-            let meshlet_mesh = match MeshletMesh::from_mesh_with_ao(
+            let meshlet_mesh = match MeshletMesh::from_mesh_with_options(
                 &bevy_mesh,
                 args.quantization,
                 vertex_ao.as_deref(),
+                MeshletMeshBuildOptions {
+                    foliage_mode: args.foliage_meshlet,
+                },
             ) {
                 Ok(meshlet) => meshlet,
                 Err(err) => {

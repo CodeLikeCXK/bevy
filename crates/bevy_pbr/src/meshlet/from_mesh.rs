@@ -9,11 +9,12 @@ use bevy_render::render_resource::PrimitiveTopology;
 use bevy_shape::{Aabb3d, BoundingSphere, BoundingVolume};
 use bevy_tasks::{AsyncComputeTaskPool, ParallelSlice};
 use bitvec::{order::Lsb0, vec::BitVec, view::BitView};
-use core::{f32, ops::Range};
+use core::ops::Range;
 use itertools::Itertools;
 use meshopt::{
-    build_meshlets, ffi::meshopt_Meshlet, generate_position_remap,
-    simplify_with_attributes_and_locks, Meshlets, SimplifyOptions, VertexDataAdapter,
+    build_meshlets, ffi::meshopt_Meshlet, generate_position_remap, simplify_scale,
+    simplify_sloppy_with_locks, simplify_with_attributes_and_locks, Meshlets, SimplifyOptions,
+    VertexDataAdapter,
 };
 use metis::{option::Opt, Graph};
 use smallvec::SmallVec;
@@ -25,6 +26,16 @@ const TARGET_MESHLETS_PER_GROUP: usize = 8;
 // Reject groups that keep over 60% of their original triangles. We'd much rather render a few
 // extra triangles than create too many meshlets, increasing cull overhead.
 const SIMPLIFICATION_FAILURE_PERCENTAGE: f32 = 0.60;
+// Foliage / disconnected-leaf simplification allows slightly looser per-step retention before
+// falling back to sloppy spatial collapse.
+const FOLIAGE_SIMPLIFICATION_FAILURE_PERCENTAGE: f32 = 0.75;
+
+/// Options controlling how [`MeshletMesh`] clusters and LODs are built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MeshletMeshBuildOptions {
+    /// Enable foliage / disconnected-island aware clustering and simplification fallback.
+    pub foliage_mode: bool,
+}
 
 /// Default vertex position quantization factor for use with [`MeshletMesh::from_mesh`].
 ///
@@ -75,6 +86,22 @@ impl MeshletMesh {
         vertex_position_quantization_factor: u8,
         vertex_ao: Option<&[f32]>,
     ) -> Result<Self, MeshToMeshletMeshConversionError> {
+        Self::from_mesh_with_options(
+            mesh,
+            vertex_position_quantization_factor,
+            vertex_ao,
+            MeshletMeshBuildOptions::default(),
+        )
+    }
+
+    /// Process a [`Mesh`] along with optional per-vertex static ambient occlusion (`0.0..=1.0`)
+    /// and custom [`MeshletMeshBuildOptions`] to generate a [`MeshletMesh`].
+    pub fn from_mesh_with_options(
+        mesh: &Mesh,
+        vertex_position_quantization_factor: u8,
+        vertex_ao: Option<&[f32]>,
+        options: MeshletMeshBuildOptions,
+    ) -> Result<Self, MeshToMeshletMeshConversionError> {
         let s = debug_span!("build meshlet mesh");
         let _e = s.enter();
 
@@ -94,13 +121,23 @@ impl MeshletMesh {
         let vertex_stride = mesh.get_vertex_size() as usize;
         let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
         let vertex_normals = bytemuck::cast_slice(&vertex_buffer[12..16]);
+        let mesh_error_scale = if options.foliage_mode {
+            simplify_scale(&vertices)
+        } else {
+            1.0
+        };
 
         // Generate a position-only vertex buffer for determining triangle/meshlet connectivity
         let position_only_vertex_remap = generate_position_remap(&vertices);
 
         // Split the mesh into an initial list of meshlets (LOD 0)
-        let (mut meshlets, mut cull_data) =
-            compute_meshlets(&indices, &vertices, &position_only_vertex_remap, None);
+        let (mut meshlets, mut cull_data) = compute_meshlets(
+            &indices,
+            &vertices,
+            &position_only_vertex_remap,
+            None,
+            options.foliage_mode,
+        );
 
         let mut vertex_locks = vec![false; vertices.vertex_count];
 
@@ -109,6 +146,7 @@ impl MeshletMesh {
         let mut all_groups = Vec::new();
         let mut simplification_queue: Vec<_> = (0..meshlets.len() as u32).collect();
         let mut stuck = Vec::new();
+        let mut lod_level: u32 = 0;
         while !simplification_queue.is_empty() {
             let s = debug_span!("simplify lod", meshlets = simplification_queue.len());
             let _e = s.enter();
@@ -121,11 +159,12 @@ impl MeshletMesh {
             );
 
             // Group meshlets into roughly groups of size TARGET_MESHLETS_PER_GROUP,
-            // grouping meshlets with a high number of shared vertices
+            // grouping meshlets with a high number of shared vertices (plus spatial neighbors for foliage)
             let groups = group_meshlets(
                 &simplification_queue,
                 &cull_data,
                 &connected_meshlets_per_meshlet,
+                options.foliage_mode,
             );
             simplification_queue.clear();
 
@@ -156,6 +195,9 @@ impl MeshletMesh {
                     vertex_normals,
                     vertex_stride,
                     &vertex_locks,
+                    options.foliage_mode,
+                    lod_level,
+                    mesh_error_scale,
                 ) else {
                     // Couldn't simplify the group enough
                     return Err(group);
@@ -174,6 +216,7 @@ impl MeshletMesh {
                     &vertices,
                     &position_only_vertex_remap,
                     Some((group.lod_bounds, group.parent_error)),
+                    options.foliage_mode,
                 );
 
                 Ok((group, new_meshlets))
@@ -210,6 +253,7 @@ impl MeshletMesh {
             }
 
             bvh.add_lod(first_group, &all_groups);
+            lod_level += 1;
         }
 
         // If there's any stuck meshlets left, add another LOD level with only them
@@ -300,11 +344,28 @@ fn triangles_in_meshlets(meshlets: &Meshlets, ids: impl IntoIterator<Item = u32>
         .sum()
 }
 
+fn expand_bits_10(mut v: u32) -> u32 {
+    v = (v | (v << 16)) & 0x0300_00FF;
+    v = (v | (v << 8)) & 0x0300_F00F;
+    v = (v | (v << 4)) & 0x030C_30C3;
+    v = (v | (v << 2)) & 0x0924_9249;
+    v
+}
+
+fn morton3d(pos: Vec3, min: Vec3, inv_extent: Vec3) -> u32 {
+    let norm = ((pos - min) * inv_extent).clamp(Vec3::ZERO, Vec3::splat(1.0));
+    let qx = (norm.x * 1023.0).round() as u32;
+    let qy = (norm.y * 1023.0).round() as u32;
+    let qz = (norm.z * 1023.0).round() as u32;
+    expand_bits_10(qx) | (expand_bits_10(qy) << 1) | (expand_bits_10(qz) << 2)
+}
+
 fn compute_meshlets(
     indices: &[u32],
     vertices: &VertexDataAdapter,
     position_only_vertex_remap: &[u32],
     prev_lod_data: Option<(BoundingSphere, f32)>,
+    foliage_mode: bool,
 ) -> (Meshlets, Vec<TempMeshletCullData>) {
     // For each vertex, build a list of all triangles that use it
     let mut vertices_to_triangles = vec![Vec::new(); position_only_vertex_remap.len()];
@@ -314,32 +375,78 @@ fn compute_meshlets(
         vertex_to_triangles.push(i / 3);
     }
 
-    // For each triangle pair, count how many vertices they share
-    let mut triangle_pair_to_shared_vertex_count = <HashMap<_, _>>::default();
+    // For each triangle pair, count how many vertices they share (weighted for spatial foliage if enabled)
+    let mut triangle_pair_to_weight = <HashMap<_, i32>>::default();
+    let shared_weight_mul = if foliage_mode { 16 } else { 1 };
     for vertex_triangle_ids in vertices_to_triangles {
         for (triangle_id1, triangle_id2) in vertex_triangle_ids.into_iter().tuple_combinations() {
-            let count = triangle_pair_to_shared_vertex_count
+            if triangle_id1 == triangle_id2 {
+                continue;
+            }
+            let weight = triangle_pair_to_weight
                 .entry((
                     triangle_id1.min(triangle_id2),
                     triangle_id1.max(triangle_id2),
                 ))
                 .or_insert(0);
-            *count += 1;
+            *weight += shared_weight_mul;
         }
     }
 
-    // For each triangle, gather all other triangles that share at least one vertex along with their shared vertex count
+    let get_vertex = |v: u32| -> Vec3 {
+        *bytemuck::from_bytes::<Vec3>(
+            &vertices.reader.get_ref()
+                [vertices.position_offset + v as usize * vertices.vertex_stride..][..12],
+        )
+    };
+
     let triangle_count = indices.len() / 3;
+    if foliage_mode && triangle_count > 1 {
+        let mut centroids = Vec::with_capacity(triangle_count);
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        for tri_id in 0..triangle_count {
+            let base = tri_id * 3;
+            let c = (get_vertex(indices[base])
+                + get_vertex(indices[base + 1])
+                + get_vertex(indices[base + 2]))
+                * (1.0 / 3.0);
+            cmin = cmin.min(c);
+            cmax = cmax.max(c);
+            centroids.push(c);
+        }
+        let extent = (cmax - cmin).max(Vec3::splat(1e-5));
+        let inv_extent = Vec3::ONE / extent;
+        let mut sorted_tris: Vec<(u32, usize)> = centroids
+            .iter()
+            .enumerate()
+            .map(|(tri_id, &c)| (morton3d(c, cmin, inv_extent), tri_id))
+            .collect();
+        sorted_tris.sort_unstable();
+
+        for i in 0..sorted_tris.len() {
+            let ti = sorted_tris[i].1;
+            let end = (i + 3).min(sorted_tris.len());
+            for j in (i + 1)..end {
+                let tj = sorted_tris[j].1;
+                if ti != tj {
+                    triangle_pair_to_weight
+                        .entry((ti.min(tj), ti.max(tj)))
+                        .or_insert(1);
+                }
+            }
+        }
+    }
+
+    // For each triangle, gather all adjacent triangles along with their edge weights
     let mut connected_triangles_per_triangle = vec![Vec::new(); triangle_count];
-    for ((triangle_id1, triangle_id2), shared_vertex_count) in triangle_pair_to_shared_vertex_count
-    {
+    for ((triangle_id1, triangle_id2), edge_weight) in triangle_pair_to_weight {
         // We record both id1->id2 and id2->id1 as adjacency is symmetrical
-        connected_triangles_per_triangle[triangle_id1].push((triangle_id2, shared_vertex_count));
-        connected_triangles_per_triangle[triangle_id2].push((triangle_id1, shared_vertex_count));
+        connected_triangles_per_triangle[triangle_id1].push((triangle_id2, edge_weight));
+        connected_triangles_per_triangle[triangle_id2].push((triangle_id1, edge_weight));
     }
 
     // The order of triangles depends on hash traversal order; to produce deterministic results, sort them
-    // TODO: Wouldn't it be faster to use a `BTreeMap` above instead of `HashMap` + sorting?
     for list in connected_triangles_per_triangle.iter_mut() {
         list.sort_unstable();
     }
@@ -349,10 +456,9 @@ fn compute_meshlets(
     let mut adjwgt = Vec::new();
     for connected_triangles in connected_triangles_per_triangle {
         xadj.push(adjncy.len() as i32);
-        for (connected_triangle_id, shared_vertex_count) in connected_triangles {
+        for (connected_triangle_id, edge_weight) in connected_triangles {
             adjncy.push(connected_triangle_id as i32);
-            adjwgt.push(shared_vertex_count);
-            // TODO: Additional weight based on triangle center spatial proximity?
+            adjwgt.push(edge_weight.max(1));
         }
     }
     xadj.push(adjncy.len() as i32);
@@ -362,13 +468,15 @@ fn compute_meshlets(
     options[metis::option::UFactor::INDEX] = 1; // Important that there's very little imbalance between partitions
 
     let mut meshlet_per_triangle = vec![0; triangle_count];
-    let partition_count = triangle_count.div_ceil(126); // Need to undershoot to prevent METIS from going over 128 triangles per meshlet
-    Graph::new(1, partition_count as i32, &xadj, &adjncy)
-        .unwrap()
-        .set_options(&options)
-        .set_adjwgt(&adjwgt)
-        .part_recursive(&mut meshlet_per_triangle)
-        .unwrap();
+    let partition_count = triangle_count.div_ceil(126).max(1); // Need to undershoot to prevent METIS from going over 128 triangles per meshlet
+    if partition_count > 1 && triangle_count > 1 {
+        Graph::new(1, partition_count as i32, &xadj, &adjncy)
+            .unwrap()
+            .set_options(&options)
+            .set_adjwgt(&adjwgt)
+            .part_recursive(&mut meshlet_per_triangle)
+            .unwrap();
+    }
 
     let mut indices_per_meshlet = vec![Vec::new(); partition_count];
     for (triangle_id, meshlet) in meshlet_per_triangle.into_iter().enumerate() {
@@ -384,13 +492,10 @@ fn compute_meshlets(
         triangles: Vec::new(),
     };
     let mut cull_data = Vec::new();
-    let get_vertex = |&v: &u32| {
-        *bytemuck::from_bytes::<Vec3>(
-            &vertices.reader.get_ref()
-                [vertices.position_offset + v as usize * vertices.vertex_stride..][..12],
-        )
-    };
     for meshlet_indices in &indices_per_meshlet {
+        if meshlet_indices.is_empty() {
+            continue;
+        }
         let meshlet = build_meshlets(meshlet_indices, vertices, 256, 128, 0.0);
         for meshlet in meshlet.iter() {
             let (lod_group_sphere, error) = prev_lod_data.unwrap_or_else(|| {
@@ -401,7 +506,7 @@ fn compute_meshlets(
             cull_data.push(TempMeshletCullData {
                 aabb: Aabb3d::from_point_cloud(
                     Isometry3d::IDENTITY,
-                    meshlet.vertices.iter().map(get_vertex),
+                    meshlet.vertices.iter().map(|&v| get_vertex(v)),
                 ),
                 lod_group_sphere,
                 error,
@@ -465,16 +570,79 @@ fn group_meshlets(
     simplification_queue: &[u32],
     meshlet_cull_data: &[TempMeshletCullData],
     connected_meshlets_per_meshlet: &[Vec<(usize, usize)>],
+    foliage_mode: bool,
 ) -> Vec<TempMeshletGroup> {
-    let mut xadj = Vec::with_capacity(simplification_queue.len() + 1);
+    let n = simplification_queue.len();
+    let mut edge_weights = <HashMap<(usize, usize), i32>>::default();
+    let shared_mul = if foliage_mode { 16 } else { 1 };
+    for (u, connected_meshlets) in connected_meshlets_per_meshlet.iter().enumerate() {
+        for &(v, shared_vertex_count) in connected_meshlets {
+            if u >= v {
+                continue;
+            }
+            let w = if foliage_mode {
+                (shared_vertex_count as i32).saturating_mul(shared_mul).max(shared_mul)
+            } else {
+                shared_vertex_count as i32
+            };
+            edge_weights.insert((u, v), w);
+        }
+    }
+
+    if foliage_mode && n > 1 {
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut centers = Vec::with_capacity(n);
+        for &meshlet_id in simplification_queue {
+            let c = Vec3::from(meshlet_cull_data[meshlet_id as usize].aabb.center());
+            cmin = cmin.min(c);
+            cmax = cmax.max(c);
+            centers.push(c);
+        }
+        let extent = (cmax - cmin).max(Vec3::splat(1e-5));
+        let inv_extent = Vec3::ONE / extent;
+        let mut sorted: Vec<(u32, usize)> = centers
+            .iter()
+            .enumerate()
+            .map(|(idx, &c)| (morton3d(c, cmin, inv_extent), idx))
+            .collect();
+        sorted.sort_unstable();
+
+        for i in 0..sorted.len() {
+            let u = sorted[i].1;
+            let end = (i + 5).min(sorted.len());
+            for j in (i + 1)..end {
+                let v = sorted[j].1;
+                if u == v {
+                    continue;
+                }
+                let dist = j - i;
+                let w = (5 - dist as i32).max(1);
+                edge_weights
+                    .entry((u.min(v), u.max(v)))
+                    .and_modify(|e| *e = (*e).saturating_add(w))
+                    .or_insert(w);
+            }
+        }
+    }
+
+    let mut combined_adj = vec![Vec::new(); n];
+    for ((u, v), w) in edge_weights {
+        combined_adj[u].push((v, w));
+        combined_adj[v].push((u, w));
+    }
+    for list in combined_adj.iter_mut() {
+        list.sort_unstable();
+    }
+
+    let mut xadj = Vec::with_capacity(n + 1);
     let mut adjncy = Vec::new();
     let mut adjwgt = Vec::new();
-    for connected_meshlets in connected_meshlets_per_meshlet {
+    for connected_meshlets in combined_adj {
         xadj.push(adjncy.len() as i32);
-        for (connected_meshlet_id, shared_vertex_count) in connected_meshlets {
-            adjncy.push(*connected_meshlet_id as i32);
-            adjwgt.push(*shared_vertex_count as i32);
-            // TODO: Additional weight based on meshlet spatial proximity
+        for (connected_meshlet_id, weight) in connected_meshlets {
+            adjncy.push(connected_meshlet_id as i32);
+            adjwgt.push(weight.max(1));
         }
     }
     xadj.push(adjncy.len() as i32);
@@ -483,27 +651,32 @@ fn group_meshlets(
     options[metis::option::Seed::INDEX] = 17;
     options[metis::option::UFactor::INDEX] = 200;
 
-    let mut group_per_meshlet = vec![0; simplification_queue.len()];
-    let partition_count = simplification_queue
-        .len()
-        .div_ceil(TARGET_MESHLETS_PER_GROUP); // TODO: Nanite uses groups of 8-32, probably based on some kind of heuristic
-    Graph::new(1, partition_count as i32, &xadj, &adjncy)
-        .unwrap()
-        .set_options(&options)
-        .set_adjwgt(&adjwgt)
-        .part_recursive(&mut group_per_meshlet)
-        .unwrap();
+    let mut group_per_meshlet = vec![0; n];
+    let partition_count = n.div_ceil(TARGET_MESHLETS_PER_GROUP).max(1); // TODO: Nanite uses groups of 8-32, probably based on some kind of heuristic
+    if partition_count > 1 && n > 1 {
+        Graph::new(1, partition_count as i32, &xadj, &adjncy)
+            .unwrap()
+            .set_options(&options)
+            .set_adjwgt(&adjwgt)
+            .part_recursive(&mut group_per_meshlet)
+            .unwrap();
+    }
 
     let mut groups = vec![TempMeshletGroup::default(); partition_count];
     for (i, meshlet_group) in group_per_meshlet.into_iter().enumerate() {
         let group = &mut groups[meshlet_group as usize];
         let meshlet_id = simplification_queue[i];
 
-        group.meshlets.push(meshlet_id);
         let data = &meshlet_cull_data[meshlet_id as usize];
         group.aabb = group.aabb.merge(&data.aabb);
-        group.lod_bounds = merge_spheres(group.lod_bounds, data.lod_group_sphere);
+        group.lod_bounds = if group.meshlets.is_empty() {
+            data.lod_group_sphere
+        } else {
+            merge_spheres(group.lod_bounds, data.lod_group_sphere)
+        };
+        group.meshlets.push(meshlet_id);
     }
+    groups.retain(|g| !g.meshlets.is_empty());
     groups
 }
 
@@ -549,6 +722,9 @@ fn simplify_meshlet_group(
     vertex_normals: &[f32],
     vertex_stride: usize,
     vertex_locks: &[bool],
+    foliage_mode: bool,
+    lod_level: u32,
+    mesh_error_scale: f32,
 ) -> Option<(Vec<u32>, f32)> {
     // Build a new index buffer into the mesh vertex data by combining all meshlet data in the group
     let group_indices = group
@@ -563,7 +739,65 @@ fn simplify_meshlet_group(
         })
         .collect::<Vec<_>>();
 
-    // Simplify the group to ~50% triangle count
+    if group_indices.len() < 3 {
+        return None;
+    }
+
+    if !foliage_mode {
+        // Simplify the group to ~50% triangle count
+        let mut error = 0.0;
+        let simplified_group_indices = simplify_with_attributes_and_locks(
+            &group_indices,
+            vertices,
+            vertex_normals,
+            &[0.5; 3],
+            vertex_stride,
+            vertex_locks,
+            group_indices.len() / 2,
+            f32::MAX,
+            SimplifyOptions::Sparse | SimplifyOptions::ErrorAbsolute,
+            Some(&mut error),
+        );
+
+        // Check if we were able to simplify
+        if simplified_group_indices.len() as f32 / group_indices.len() as f32
+            > SIMPLIFICATION_FAILURE_PERCENTAGE
+        {
+            return None;
+        }
+
+        return Some((simplified_group_indices, error));
+    }
+
+    let pruned_error_floor = (group.aabb.half_size().length() * 0.04).max(0.004);
+    let target_index_count = ((group_indices.len() / 6).max(1)) * 3;
+
+    // Preserve branch/leaf topology at LOD 0 -> LOD 1 before resorting to island pruning.
+    if lod_level == 0 {
+        let mut topo_error = 0.0;
+        let topo_indices = simplify_with_attributes_and_locks(
+            &group_indices,
+            vertices,
+            vertex_normals,
+            &[0.5; 3],
+            vertex_stride,
+            vertex_locks,
+            target_index_count,
+            f32::MAX,
+            SimplifyOptions::Sparse
+                | SimplifyOptions::ErrorAbsolute
+                | SimplifyOptions::Permissive,
+            Some(&mut topo_error),
+        );
+        if topo_indices.len() >= 3
+            && topo_indices.len() < group_indices.len()
+            && (topo_indices.len() as f32 / group_indices.len() as f32)
+                <= FOLIAGE_SIMPLIFICATION_FAILURE_PERCENTAGE
+        {
+            return Some((topo_indices, topo_error));
+        }
+    }
+
     let mut error = 0.0;
     let simplified_group_indices = simplify_with_attributes_and_locks(
         &group_indices,
@@ -572,20 +806,46 @@ fn simplify_meshlet_group(
         &[0.5; 3],
         vertex_stride,
         vertex_locks,
-        group_indices.len() / 2,
+        target_index_count,
         f32::MAX,
-        SimplifyOptions::Sparse | SimplifyOptions::ErrorAbsolute,
+        SimplifyOptions::Sparse
+            | SimplifyOptions::ErrorAbsolute
+            | SimplifyOptions::Prune
+            | SimplifyOptions::Permissive,
         Some(&mut error),
     );
-
-    // Check if we were able to simplify
-    if simplified_group_indices.len() as f32 / group_indices.len() as f32
-        > SIMPLIFICATION_FAILURE_PERCENTAGE
+    if simplified_group_indices.len() >= 3
+        && simplified_group_indices.len() < group_indices.len()
+        && (simplified_group_indices.len() as f32 / group_indices.len() as f32)
+            <= FOLIAGE_SIMPLIFICATION_FAILURE_PERCENTAGE
     {
-        return None;
+        return Some((simplified_group_indices, error.max(pruned_error_floor)));
     }
 
-    Some((simplified_group_indices, error))
+    // Disconnected leaf islands rarely simplify well under strict topology rules: fall back to
+    // sloppy spatial collapse and convert relative error into absolute local-space units.
+    let mut sloppy_rel_error = 0.0;
+    let sloppy_indices = simplify_sloppy_with_locks(
+        &group_indices,
+        vertices,
+        vertex_locks,
+        target_index_count,
+        1.0,
+        Some(&mut sloppy_rel_error),
+    );
+    if sloppy_indices.len() >= 3
+        && sloppy_indices.len() < group_indices.len()
+        && (sloppy_indices.len() as f32 / group_indices.len() as f32)
+            <= FOLIAGE_SIMPLIFICATION_FAILURE_PERCENTAGE
+    {
+        let mut abs_error = sloppy_rel_error * mesh_error_scale;
+        if !abs_error.is_finite() || abs_error <= 0.0 {
+            abs_error = group.aabb.half_size().length().max(1e-4);
+        }
+        return Some((sloppy_indices, abs_error.max(pruned_error_floor)));
+    }
+
+    None
 }
 
 fn merge_meshlets(meshlets: &mut Meshlets, merge: Meshlets) {
@@ -732,8 +992,7 @@ impl Default for TempMeshletGroup {
     fn default() -> Self {
         Self {
             aabb: aabb_default(), // Default AABB to merge into
-            // Use negative radius as uninitialized sentinel so valid zero-radius spheres still merge properly
-            lod_bounds: BoundingSphere::new(Vec3A::ZERO, -1.0),
+            lod_bounds: BoundingSphere::new(Vec3A::ZERO, 0.0),
             parent_error: f32::MAX,
             meshlets: SmallVec::new(),
         }
@@ -919,7 +1178,7 @@ impl BvhBuilder {
                 let child = &out[child_id as usize];
                 let mut aabb = aabb_default();
                 let mut parent_error = 0.0f32;
-                let mut lod_bounds = BoundingSphere::new(Vec3A::ZERO, -1.0);
+                let mut lod_bounds: Option<BoundingSphere> = None;
                 for i in 0..8 {
                     if child.child_counts[i] == 0 {
                         break;
@@ -929,15 +1188,16 @@ impl BvhBuilder {
                         child.aabbs[i].center,
                         child.aabbs[i].half_extent,
                     ));
-                    lod_bounds = merge_spheres(
-                        lod_bounds,
-                        BoundingSphere::new(child.lod_bounds[i].center, child.lod_bounds[i].radius),
-                    );
+                    let child_sphere =
+                        BoundingSphere::new(child.lod_bounds[i].center, child.lod_bounds[i].radius);
+                    lod_bounds = Some(match lod_bounds {
+                        Some(prev) => merge_spheres(prev, child_sphere),
+                        None => child_sphere,
+                    });
                     parent_error = parent_error.max(child.aabbs[i].error);
                 }
-                if lod_bounds.radius() < 0.0 {
-                    lod_bounds = BoundingSphere::new(Vec3A::ZERO, 0.0);
-                }
+                let lod_bounds =
+                    lod_bounds.unwrap_or_else(|| BoundingSphere::new(Vec3A::ZERO, 0.0));
 
                 let out = &mut out[onode];
                 out.aabbs[i] = aabb_to_meshlet(aabb, parent_error, child_id);
@@ -1140,6 +1400,8 @@ pub enum MeshToMeshletMeshConversionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_asset::RenderAssetUsages;
+    use bevy_tasks::TaskPool;
 
     #[test]
     fn test_pack_normal_and_ao_roundtrip() {
@@ -1162,6 +1424,165 @@ mod tests {
             assert!((oct_x - oct.x).abs() <= 1e-3);
             assert!((oct_y - oct.y).abs() <= 1e-3);
             assert!((decoded_ao - ao).abs() <= 1.0 / 255.0 + 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_foliage_mode_simplifies_disconnected_leaves() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+
+        // 2500 disconnected 2-triangle leaf quads (~5000 tris, ~40 LOD0 meshlets) scattered inside a 3m x 3m x 3m canopy volume
+        const LEAF_COUNT: usize = 2500;
+        let mut positions = Vec::with_capacity(LEAF_COUNT * 4);
+        let mut normals = Vec::with_capacity(LEAF_COUNT * 4);
+        let mut uvs = Vec::with_capacity(LEAF_COUNT * 4);
+        let mut indices = Vec::with_capacity(LEAF_COUNT * 6);
+
+        let mut seed: u32 = 1234567;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / ((1u32 << 24) as f32)
+        };
+
+        for i in 0..LEAF_COUNT {
+            let cx = (next_f32() - 0.5) * 3.0;
+            let cy = next_f32() * 3.0;
+            let cz = (next_f32() - 0.5) * 3.0;
+            let half = 0.08;
+            let base = (i * 4) as u32;
+            positions.push([cx - half, cy, cz - half]);
+            positions.push([cx + half, cy + 0.02, cz - half]);
+            positions.push([cx + half, cy + 0.04, cz + half]);
+            positions.push([cx - half, cy + 0.02, cz + half]);
+
+            let n = [0.0, 1.0, 0.0];
+            normals.extend_from_slice(&[n, n, n, n]);
+            uvs.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_indices(Indices::U32(indices));
+
+        let standard = MeshletMesh::from_mesh_with_options(
+            &mesh,
+            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+            None,
+            MeshletMeshBuildOptions {
+                foliage_mode: false,
+            },
+        )
+        .expect("standard meshlet build should not panic");
+
+        let foliage = MeshletMesh::from_mesh_with_options(
+            &mesh,
+            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+            None,
+            MeshletMeshBuildOptions { foliage_mode: true },
+        )
+        .expect("foliage meshlet build should succeed");
+
+        let lod0_est = (LEAF_COUNT * 2).div_ceil(126);
+        assert!(
+            foliage.meshlets.len() > lod0_est,
+            "foliage_mode should generate LOD meshlets beyond LOD 0 ({} <= {})",
+            foliage.meshlets.len(),
+            lod0_est
+        );
+        assert!(
+            foliage
+                .meshlet_cull_data
+                .iter()
+                .any(|c| c.aabb.error > 0.0 && c.aabb.error.is_finite()),
+            "foliage_mode should produce simplified parent meshlets with positive finite error"
+        );
+        assert!(
+            foliage.bvh_depth >= 2,
+            "foliage_mode should produce multi-level BVH (depth={})",
+            foliage.bvh_depth
+        );
+        let avg_aabb_radius = |m: &MeshletMesh| -> f32 {
+            let sum: f32 = m
+                .meshlet_cull_data
+                .iter()
+                .map(|c| Vec3::from(c.aabb.half_extent).length())
+                .sum();
+            sum / m.meshlet_cull_data.len().max(1) as f32
+        };
+        let foliage_avg_r = avg_aabb_radius(&foliage);
+        let standard_avg_r = avg_aabb_radius(&standard);
+        assert!(
+            foliage_avg_r < standard_avg_r * 0.75,
+            "foliage_mode spatial clustering should produce much tighter meshlet AABBs (foliage avg_r={foliage_avg_r:.3} vs standard avg_r={standard_avg_r:.3})"
+        );
+    }
+
+    #[test]
+    fn test_foliage_mode_protects_near_lod_from_tiny_prune_error() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+
+        const LEAF_COUNT: usize = 2000;
+        let mut positions = Vec::with_capacity(LEAF_COUNT * 4);
+        let mut normals = Vec::with_capacity(LEAF_COUNT * 4);
+        let mut uvs = Vec::with_capacity(LEAF_COUNT * 4);
+        let mut indices = Vec::with_capacity(LEAF_COUNT * 6);
+
+        let mut seed: u32 = 987654321;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / ((1u32 << 24) as f32)
+        };
+
+        for i in 0..LEAF_COUNT {
+            let cx = (next_f32() - 0.5) * 3.0;
+            let cy = next_f32() * 3.0;
+            let cz = (next_f32() - 0.5) * 3.0;
+            let half = 0.06;
+            let base = (i * 4) as u32;
+            // Flat leaf blades tend to yield tiny planar QEM errors when pruned.
+            positions.push([cx - half, cy, cz - half]);
+            positions.push([cx + half, cy, cz - half]);
+            positions.push([cx + half, cy, cz + half]);
+            positions.push([cx - half, cy, cz + half]);
+
+            let n = [0.0, 1.0, 0.0];
+            normals.extend_from_slice(&[n, n, n, n]);
+            uvs.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_indices(Indices::U32(indices));
+
+        let foliage = MeshletMesh::from_mesh_with_options(
+            &mesh,
+            MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+            None,
+            MeshletMeshBuildOptions { foliage_mode: true },
+        )
+        .expect("foliage meshlet build should succeed");
+
+        let parent_errors: Vec<f32> = foliage
+            .meshlet_cull_data
+            .iter()
+            .filter(|c| c.aabb.error > 0.0)
+            .map(|c| c.aabb.error)
+            .collect();
+        assert!(
+            !parent_errors.is_empty(),
+            "foliage_mode should generate parent LOD meshlets with positive error"
+        );
+        for err in parent_errors {
+            assert!(
+                err.is_finite() && err >= 0.004,
+                "pruned/sloppy foliage parent LOD error {err} should be >= 0.004 to prevent premature close-range LOD switching"
+            );
         }
     }
 }

@@ -224,20 +224,20 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     static_realtime_shadows: bool,
 
-    /// Meshlet 屏幕空间 LOD 误差阈值（渲染像素，推荐 1.0~3.0；越小精度越高、越大簇数越少，可用 , / . 键实时调节）
-    #[arg(long, default_value_t = 1.0)]
+    /// Meshlet 屏幕空间 LOD 误差阈值（渲染像素，默认 0.50 兼顾近景枝条细节；可用 , / . 键实时调节）
+    #[arg(long, default_value_t = 0.5)]
     meshlet_lod_error: f32,
 
-    /// 可选远景 Meshlet 屏幕 LOD 误差阈值（渲染像素，需 >= --meshlet-lod-error；未指定则全距离统一阈值）
-    #[arg(long)]
-    meshlet_lod_far_error: Option<f32>,
+    /// 远景 Meshlet 屏幕 LOD 误差阈值（渲染像素，默认 2.0；<= --meshlet-lod-error 或 <= 0 表示全距离统一阈值）
+    #[arg(long, default_value_t = 2.0)]
+    meshlet_lod_far_error: f32,
 
     /// Meshlet 远景 LOD 放宽起始距离（米，实例包围球距相机距离）
-    #[arg(long, default_value_t = 10.0)]
+    #[arg(long, default_value_t = 5.0)]
     meshlet_lod_near_dist: f32,
 
     /// Meshlet 远景 LOD 达到最大阈值的距离（米）
-    #[arg(long, default_value_t = 40.0)]
+    #[arg(long, default_value_t = 30.0)]
     meshlet_lod_far_dist: f32,
 
     /// Meshlet 阴影视图 LOD 误差阈值（阴影纹素，默认 2.0）
@@ -453,23 +453,26 @@ fn main() {
     let initial_internal_size = compute_scaled_size(initial_output_size, render_scale);
 
     let lod_near_error = if cli.meshlet_lod_error.is_finite() {
-        cli.meshlet_lod_error.clamp(0.25, 8.0)
+        cli.meshlet_lod_error.clamp(0.1, 8.0)
     } else {
-        1.0
+        0.5
     };
-    let lod_far_error = cli
-        .meshlet_lod_far_error
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(lod_near_error, 8.0));
+    let lod_far_error = if cli.meshlet_lod_far_error.is_finite()
+        && cli.meshlet_lod_far_error > lod_near_error + 0.001
+    {
+        Some(cli.meshlet_lod_far_error.clamp(lod_near_error, 8.0))
+    } else {
+        None
+    };
     let lod_near_dist = if cli.meshlet_lod_near_dist.is_finite() {
         cli.meshlet_lod_near_dist.max(0.0)
     } else {
-        10.0
+        5.0
     };
     let lod_far_dist = if cli.meshlet_lod_far_dist.is_finite() {
         cli.meshlet_lod_far_dist.max(lod_near_dist + 1.0)
     } else {
-        lod_near_dist + 30.0
+        lod_near_dist + 25.0
     };
     let lod_shadow_error = if cli.meshlet_shadow_lod_error.is_finite() {
         cli.meshlet_shadow_lod_error.clamp(0.5, 8.0)

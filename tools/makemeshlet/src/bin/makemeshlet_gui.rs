@@ -65,6 +65,7 @@ struct GuiConfig {
     max_batch_tris: usize,
     auto_instance_min: usize,
     lod_keep_blend: bool,
+    foliage_meshlet: bool,
 
     // Static per-vertex AO options
     no_ao: bool,
@@ -113,6 +114,7 @@ impl Default for GuiConfig {
             max_batch_tris: 250_000,
             auto_instance_min: 3,
             lod_keep_blend: false,
+            foliage_meshlet: false,
 
             no_ao: false,
             ao_samples: 32,
@@ -217,6 +219,9 @@ impl GuiConfig {
         if self.quantization != 4 && self.mode != BakeMode::VlmOnly {
             args.push("-q".to_string());
             args.push(self.quantization.to_string());
+        }
+        if self.foliage_meshlet && self.mode != BakeMode::VlmOnly {
+            args.push("--foliage-meshlet".to_string());
         }
 
         if self.mode == BakeMode::FullScene {
@@ -1071,6 +1076,13 @@ impl MakemeshletGuiApp {
                                     let precision_cm = 1.0_f32 / (1u32 << self.config.quantization.min(12)) as f32;
                                     ui.label(RichText::new(format!("({precision_cm:.4} cm)")).small().weak());
                                 });
+                                ui.checkbox(
+                                    &mut self.config.foliage_meshlet,
+                                    "植被离散叶片 Meshlet 模式 (--foliage-meshlet)",
+                                )
+                                .on_hover_text(
+                                    "启用空间邻近聚类与 sloppy 远景兜底简化（场景模式下也可通过节点 bevy_foliage=true 逐物体启用）",
+                                );
                             });
                             if !enabled {
                                 ui.label(RichText::new("当前 --vlm-only 模式会跳过网格构建").small().weak());

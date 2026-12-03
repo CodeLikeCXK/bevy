@@ -173,9 +173,9 @@ fn adjust_meshlet_lod_error(
         return;
     }
 
-    let delta = if up { 0.25 } else { -0.25 };
     let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     if shift_held {
+        let delta = if up { 0.25 } else { -0.25 };
         let base_far = lod_settings
             .far_error_threshold
             .unwrap_or(lod_settings.error_threshold);
@@ -186,7 +186,11 @@ fn adjust_meshlet_lod_error(
             Some(next_far)
         };
     } else {
-        let next_near = ((lod_settings.error_threshold + delta).clamp(0.5, 4.0) * 100.0).round() / 100.0;
+        let fine_step = (down && lod_settings.error_threshold <= 0.501)
+            || (up && lod_settings.error_threshold < 0.499);
+        let step = if fine_step { 0.1 } else { 0.25 };
+        let delta = if up { step } else { -step };
+        let next_near = ((lod_settings.error_threshold + delta).clamp(0.15, 4.0) * 100.0).round() / 100.0;
         lod_settings.error_threshold = next_near;
         if let Some(far) = lod_settings.far_error_threshold {
             lod_settings.far_error_threshold = if far <= next_near + 0.001 {

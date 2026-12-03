@@ -35,7 +35,7 @@ from collections import defaultdict, deque
 import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 
 # ==============================================================================
@@ -274,6 +274,34 @@ class BevyPipelineSettings(bpy.types.PropertyGroup):
     mat_merge_ignore_vertex_color: BoolProperty(
         name="合并忽略顶点色混合",
         description="Meshlet 管线暂不保留顶点色，勾选可将仅顶点色节点有差异的同贴图材质合并",
+        default=True,
+    )
+    scene_rescale_factor: FloatProperty(
+        name="整场景缩放倍率",
+        description="将微缩场景（如 1.36m 沙盘比例）整体放大回真实米制尺寸（只缩放顶层根节点，保留全部父子层级与坐标关系）",
+        default=50.0,
+        min=0.01,
+        max=1000.0,
+        precision=2,
+    )
+    gn_tree_target_tris: IntProperty(
+        name="Meshlet 树目标面数",
+        description="将 POINTCLOUD / 几何节点植物安全抽稀并实体化为单棵 Meshlet 网格的三角面预算上限（防止数亿面 Realize 爆内存）",
+        default=300000,
+        min=10000,
+        max=2000000,
+    )
+    gn_tree_scale_boost: FloatProperty(
+        name="GN抽稀体积补偿",
+        description="按面数预算抽稀节点实例后，适度放大保留枝叶簇尺寸以维持树冠饱满剪影",
+        default=1.35,
+        min=1.0,
+        max=3.0,
+        precision=2,
+    )
+    gn_tree_force_opaque: BoolProperty(
+        name="强制不透明材质 (走Meshlet)",
+        description="将转换后的植物材质设为纯不透明（断开 Alpha 输入），使 makemeshlet 将其编入静态 Meshlet 簇而非 AlphaMask Mesh3d",
         default=True,
     )
     audit_summary: StringProperty(default="")
@@ -543,6 +571,62 @@ class BEVY_OT_set_vlm_shadow(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BEVY_OT_set_vlm_occluder_only(bpy.types.Operator):
+    """设置选中物体仅向地面/建筑投射 VLM 阴影而不为其自身表面分配 VLM 砖块（适合纯几何 Meshlet 树冠）"""
+    bl_idname = "bevy.set_vlm_occluder_only"
+    bl_label = "设置 VLM 只投影不铺砖"
+    bl_options = {"REGISTER", "UNDO"}
+
+    occluder_only: BoolProperty(default=True)
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
+        if not targets:
+            self.report({"WARNING"}, "未选中任何物体或激活集合为空")
+            return {"CANCELLED"}
+        count = 0
+        for obj in targets:
+            if obj.type != "MESH":
+                continue
+            if self.occluder_only:
+                obj["bevy_vlm_occluder_only"] = True
+            elif "bevy_vlm_occluder_only" in obj:
+                del obj["bevy_vlm_occluder_only"]
+            count += 1
+        state = "仅投影不铺砖 (occluder_only)" if self.occluder_only else "正常铺砖烘焙"
+        self.report({"INFO"}, f"已为 {count} 个网格设置 VLM 模式: {state}")
+        return {"FINISHED"}
+
+
+class BEVY_OT_set_foliage_meshlet(bpy.types.Operator):
+    """标记选中物体启用植被离散叶片 Meshlet 构建模式（空间邻近聚类 + sloppy 远景 LOD）"""
+    bl_idname = "bevy.set_foliage_meshlet"
+    bl_label = "设置植物 Meshlet 简化模式"
+    bl_options = {"REGISTER", "UNDO"}
+
+    enable_foliage: BoolProperty(default=True)
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
+        if not targets:
+            self.report({"WARNING"}, "未选中任何物体或激活集合为空")
+            return {"CANCELLED"}
+        count = 0
+        for obj in targets:
+            if obj.type != "MESH":
+                continue
+            if self.enable_foliage:
+                obj["bevy_foliage"] = True
+            elif "bevy_foliage" in obj:
+                del obj["bevy_foliage"]
+            count += 1
+        state = "启用 (离散叶片简化)" if self.enable_foliage else "关闭 (标准拓扑)"
+        self.report({"INFO"}, f"已为 {count} 个网格设置植物 Meshlet 模式: {state}")
+        return {"FINISHED"}
+
+
 class BEVY_OT_disable_foliage_shadows(bpy.types.Operator):
     """自动为所有 MESH3D_LOD 或植物关键词物体关闭实时阴影投射，大幅降低 Meshlet 阴影 Pass 耗时"""
     bl_idname = "bevy.disable_foliage_shadows"
@@ -638,6 +722,8 @@ def _obj_has_bad_scale(obj) -> bool:
 
 def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
     """扫描当前场景并返回体检统计与按问题分类的物体集合。"""
+    from mathutils import Vector
+
     issues = {
         "HEAVY_SUBSURF": [],
         "BAD_MATERIAL": [],
@@ -647,6 +733,7 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
         "ZERO_OR_AREA_LIGHT": [],
         "ALPHA_BLEND": [],
         "HIGH_POLY_FOLIAGE": [],
+        "POINTCLOUD_GN": [],
     }
     mesh_deg_cache = {}
     mat_risk_cache = {}
@@ -655,11 +742,21 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
     hidden_skipped = 0
     total_est_tris = 0
     export_mesh_count = 0
+    bbox_min = Vector((1e9, 1e9, 1e9))
+    bbox_max = Vector((-1e9, -1e9, -1e9))
+    has_bbox = False
 
     for obj in context.scene.objects:
         if not _is_object_exportable(obj, visible_only):
             hidden_skipped += 1
             continue
+
+        if obj.type == "POINTCLOUD" or (
+            obj.type == "MESH"
+            and obj.modifiers
+            and any(m.type == "NODES" and (m.show_viewport or m.show_render) for m in obj.modifiers)
+        ):
+            issues["POINTCLOUD_GN"].append(obj)
 
         if obj.type == "LIGHT" and obj.data:
             if obj.data.type == "AREA" or obj.data.energy <= 0.01:
@@ -671,6 +768,17 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
 
         export_mesh_count += 1
         mesh = obj.data
+        if len(mesh.vertices) > 0:
+            has_bbox = True
+            mw = obj.matrix_world
+            for corner in obj.bound_box:
+                wc = mw @ Vector(corner)
+                bbox_min.x = min(bbox_min.x, wc.x)
+                bbox_min.y = min(bbox_min.y, wc.y)
+                bbox_min.z = min(bbox_min.z, wc.z)
+                bbox_max.x = max(bbox_max.x, wc.x)
+                bbox_max.y = max(bbox_max.y, wc.y)
+                bbox_max.z = max(bbox_max.z, wc.z)
         est_tris = _estimate_obj_tris(obj)
         total_est_tris += est_tris
         heavy_list.append((est_tris, obj.name))
@@ -727,11 +835,21 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
             issues["HIGH_POLY_FOLIAGE"].append(obj)
 
     heavy_list.sort(key=lambda item: item[0], reverse=True)
+    world_extent = (
+        (
+            max(0.0, bbox_max.x - bbox_min.x),
+            max(0.0, bbox_max.y - bbox_min.y),
+            max(0.0, bbox_max.z - bbox_min.z),
+        )
+        if has_bbox
+        else (0.0, 0.0, 0.0)
+    )
     return {
         "export_mesh_count": export_mesh_count,
         "hidden_skipped": hidden_skipped,
         "total_est_tris": total_est_tris,
         "unique_mats": len(unique_export_mats),
+        "world_extent": world_extent,
         "heavy_top5": heavy_list[:5],
         "issues": issues,
     }
@@ -748,10 +866,17 @@ class BEVY_OT_audit_scene(bpy.types.Operator):
             context, settings.export_visible_only, settings.max_subsurf_level
         )
         issues = report["issues"]
+        ex, ey, ez = report["world_extent"]
+        max_dim = max(ex, ey, ez)
+        scale_warn = (
+            f" | [!] 微缩警告: 场景总跨度仅 {max_dim:.2f}m"
+            if report["export_mesh_count"] > 0 and 0.0 < max_dim < 3.0
+            else f" | 世界尺寸: {ex:.1f}x{ey:.1f}x{ez:.1f}m"
+        )
         lines = [
-            f"网格: {report['export_mesh_count']} (过滤隐藏 {report['hidden_skipped']}) | 估算面数: {report['total_est_tris']:,} | 材质: {report['unique_mats']}",
-            f"高细分(>L{settings.max_subsurf_level}): {len(issues['HEAVY_SUBSURF'])} | 材质丢失风险: {len(issues['BAD_MATERIAL'])} | AlphaBlend: {len(issues['ALPHA_BLEND'])}",
-            f"缺UV: {len(issues['MISSING_UV'])} | 退化面Mesh: {len(issues['DEGENERATE_MESH'])} | 高面植物(>10万): {len(issues['HIGH_POLY_FOLIAGE'])} | 异常缩放: {len(issues['BAD_SCALE'])} | 问题灯: {len(issues['ZERO_OR_AREA_LIGHT'])}",
+            f"网格: {report['export_mesh_count']} (过滤隐藏 {report['hidden_skipped']}) | 面数: {report['total_est_tris']:,} | 材质: {report['unique_mats']}{scale_warn}",
+            f"高细分(>L{settings.max_subsurf_level}): {len(issues['HEAVY_SUBSURF'])} | 材质风险: {len(issues['BAD_MATERIAL'])} | AlphaBlend: {len(issues['ALPHA_BLEND'])} | 点云/GN: {len(issues['POINTCLOUD_GN'])}",
+            f"缺UV: {len(issues['MISSING_UV'])} | 退化面: {len(issues['DEGENERATE_MESH'])} | 高面植物: {len(issues['HIGH_POLY_FOLIAGE'])} | 异常缩放: {len(issues['BAD_SCALE'])} | 问题灯: {len(issues['ZERO_OR_AREA_LIGHT'])}",
         ]
         settings.audit_summary = "\n".join(lines)
         if report["heavy_top5"]:
@@ -1242,6 +1367,270 @@ class BEVY_OT_decimate_discrete_leaves(bpy.types.Operator):
         self.report(
             {"INFO"},
             f"叶片抽稀完成 ({mesh_count} 个 Mesh): 面数 {total_before_polys:,} -> {total_after_polys:,} (减少 {reduced_pct:.1f}%) | 保留叶片 {total_kept_islands:,}, 剔除 {total_dropped_islands:,}, 跳过连续枝干 {total_large_preserved}",
+        )
+        return {"FINISHED"}
+
+
+def _make_meshlet_opaque_material(mat, opaque_cache):
+    """复制并强制将材质设为纯不透明（用于将 AlphaMask 树转为纯几何 Meshlet 树）。"""
+    if not mat:
+        return None
+    ptr = mat.as_pointer()
+    if ptr in opaque_cache:
+        return opaque_cache[ptr]
+
+    has_alpha = _mat_is_alpha_blend(mat)
+    if not has_alpha and getattr(mat, "blend_method", "OPAQUE") in {"CLIP", "HASHED", "BLEND"}:
+        has_alpha = True
+    if not has_alpha and mat.use_nodes and mat.node_tree:
+        for node in mat.node_tree.nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                alpha_in = node.inputs.get("Alpha")
+                if alpha_in and (alpha_in.is_linked or alpha_in.default_value < 0.99):
+                    has_alpha = True
+                    break
+
+    if not has_alpha:
+        opaque_cache[ptr] = mat
+        return mat
+
+    target_name = f"{mat.name}_MeshletOpaque"
+    opaque_mat = bpy.data.materials.get(target_name)
+    if opaque_mat is None:
+        opaque_mat = mat.copy()
+        opaque_mat.name = target_name
+        if hasattr(opaque_mat, "blend_method"):
+            opaque_mat.blend_method = "OPAQUE"
+        if opaque_mat.use_nodes and opaque_mat.node_tree:
+            nt = opaque_mat.node_tree
+            for node in nt.nodes:
+                if node.type == "BSDF_PRINCIPLED":
+                    alpha_in = node.inputs.get("Alpha")
+                    if alpha_in:
+                        for lk in list(alpha_in.links):
+                            nt.links.remove(lk)
+                        alpha_in.default_value = 1.0
+    opaque_cache[ptr] = opaque_mat
+    return opaque_mat
+
+
+class BEVY_OT_rescale_scene(bpy.types.Operator):
+    """按指定倍率整体缩放场景顶层根节点（修复 0.02x 微缩沙盘导致 makemeshlet 退化清洗删光网格的问题）"""
+    bl_idname = "bevy.rescale_scene"
+    bl_label = "整场景米制缩放 (防退化清空)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        factor = float(settings.scene_rescale_factor)
+        if abs(factor - 1.0) < 1e-4:
+            self.report({"WARNING"}, "缩放倍率为 1.0，无需修改")
+            return {"CANCELLED"}
+
+        roots = [o for o in context.scene.objects if o.parent is None]
+        for obj in roots:
+            obj.location = obj.location * factor
+            obj.scale = obj.scale * factor
+
+        context.view_layer.update()
+        self.report(
+            {"INFO"},
+            f"已将 {len(roots)} 个顶层根节点整体缩放 {factor:.2f}x（父子关系保持不变，如需归 1 可继续点‘一键应用缩放’）",
+        )
+        return {"FINISHED"}
+
+
+class BEVY_OT_bake_gn_meshlet_tree(bpy.types.Operator):
+    """安全将 POINTCLOUD / GeometryNodes 植物抽稀并实体化为可导出、走 Meshlet 的静态网格（绝不直接爆内存 Realize）"""
+    bl_idname = "bevy.bake_gn_meshlet_tree"
+    bl_label = "点云/GN树安全抽稀转 Meshlet 网格"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        import bmesh
+        import random
+        from mathutils import Matrix, Vector
+
+        settings = context.scene.bevy_pipeline_settings
+        target_tris = max(10_000, int(settings.gn_tree_target_tris))
+        scale_boost = max(1.0, float(settings.gn_tree_scale_boost))
+        force_opaque = bool(settings.gn_tree_force_opaque)
+
+        selected_gn = [
+            o
+            for o in context.selected_objects
+            if o.type == "POINTCLOUD"
+            or (o.type == "MESH" and any(m.type == "NODES" for m in o.modifiers))
+        ]
+        if selected_gn:
+            target_names = {o.name for o in selected_gn}
+        else:
+            target_names = {
+                o.name
+                for o in context.scene.objects
+                if o.type == "POINTCLOUD" and _is_object_exportable(o, True)
+            }
+
+        if not target_names:
+            self.report({"WARNING"}, "未找到可见的 POINTCLOUD 或几何节点植物载体")
+            return {"CANCELLED"}
+
+        depsgraph = context.evaluated_depsgraph_get()
+        proto_cache = {}
+        grouped_instances = {n: [] for n in target_names}
+
+        for inst in depsgraph.object_instances:
+            if not inst.is_instance or not inst.parent:
+                continue
+            pname = inst.parent.name
+            if pname not in grouped_instances:
+                continue
+            obj_eval = inst.object
+            if obj_eval.type != "MESH" or not obj_eval.data:
+                continue
+            mesh_eval = obj_eval.data
+            if len(mesh_eval.polygons) == 0:
+                continue
+            m_ptr = mesh_eval.as_pointer()
+            if m_ptr not in proto_cache:
+                verts = [v.co.copy() for v in mesh_eval.vertices]
+                uv_layer = mesh_eval.uv_layers.active
+                uv_data = uv_layer.data if uv_layer else None
+                faces = []
+                est_tris = 0
+                for poly in mesh_eval.polygons:
+                    v_indices = list(poly.vertices)
+                    if len(v_indices) < 3:
+                        continue
+                    uvs = (
+                        [tuple(uv_data[li].uv) for li in poly.loop_indices]
+                        if uv_data is not None
+                        else [(0.0, 0.0)] * len(v_indices)
+                    )
+                    faces.append((v_indices, poly.material_index, uvs))
+                    est_tris += len(v_indices) - 2
+                mats = [s.material for s in obj_eval.material_slots]
+                if not mats and hasattr(mesh_eval, "materials"):
+                    mats = list(mesh_eval.materials)
+                proto_cache[m_ptr] = {
+                    "verts": verts,
+                    "faces": faces,
+                    "mats": mats,
+                    "tris": est_tris,
+                }
+            proto = proto_cache[m_ptr]
+            if proto["tris"] <= 0:
+                continue
+            grouped_instances[pname].append((m_ptr, Matrix(inst.matrix_world), proto["tris"]))
+
+        created_count = 0
+        opaque_mat_cache = {}
+        rng = random.Random(settings.leaf_random_seed)
+
+        for pname in sorted(target_names):
+            inst_list = grouped_instances.get(pname, [])
+            parent_obj = bpy.data.objects.get(pname)
+            if not parent_obj or not inst_list:
+                continue
+
+            total_src_tris = sum(item[2] for item in inst_list)
+            keep_ratio = min(1.0, float(target_tris) / max(1, total_src_tris))
+
+            if keep_ratio < 0.999:
+                indices = list(range(len(inst_list)))
+                rng.shuffle(indices)
+                kept = []
+                accum_tris = 0
+                for idx in indices:
+                    item = inst_list[idx]
+                    if accum_tris + item[2] > target_tris and kept:
+                        continue
+                    kept.append(item)
+                    accum_tris += item[2]
+                    if accum_tris >= target_tris:
+                        break
+            else:
+                kept = inst_list
+                accum_tris = total_src_tris
+
+            parent_loc = parent_obj.matrix_world.translation.copy()
+            inv_anchor = Matrix.Translation(-parent_loc)
+            boost_mat = Matrix.Scale(scale_boost, 4) if keep_ratio < 0.999 and scale_boost > 1.001 else Matrix.Identity(4)
+
+            bm = bmesh.new()
+            uv_lay = bm.loops.layers.uv.new("UVMap")
+            out_materials = []
+            mat_ptr_to_slot = {}
+
+            def resolve_out_mat_idx(src_mats, src_mat_idx):
+                mat = src_mats[src_mat_idx] if 0 <= src_mat_idx < len(src_mats) else None
+                if force_opaque and mat is not None:
+                    mat = _make_meshlet_opaque_material(mat, opaque_mat_cache)
+                key = mat.as_pointer() if mat is not None else 0
+                if key not in mat_ptr_to_slot:
+                    mat_ptr_to_slot[key] = len(out_materials)
+                    out_materials.append(mat)
+                return mat_ptr_to_slot[key]
+
+            try:
+                for m_ptr, inst_mw, _ in kept:
+                    proto = proto_cache[m_ptr]
+                    xform = inv_anchor @ (inst_mw @ boost_mat)
+                    bverts = [bm.verts.new(xform @ v_co) for v_co in proto["verts"]]
+                    slot_map = [
+                        resolve_out_mat_idx(proto["mats"], si)
+                        for si in range(max(1, len(proto["mats"])))
+                    ]
+                    for v_indices, src_mi, uvs in proto["faces"]:
+                        f_verts = [bverts[vi] for vi in v_indices]
+                        try:
+                            face = bm.faces.new(f_verts)
+                        except ValueError:
+                            continue
+                        face.material_index = slot_map[src_mi] if src_mi < len(slot_map) else slot_map[0]
+                        for loop, uv in zip(face.loops, uvs):
+                            loop[uv_lay].uv = uv
+
+                bmesh.ops.triangulate(bm, faces=bm.faces)
+                mesh_name = f"{pname}_Meshlet"
+                new_mesh = bpy.data.meshes.new(mesh_name)
+                bm.to_mesh(new_mesh)
+                for mat in out_materials:
+                    new_mesh.materials.append(mat)
+                new_mesh.update()
+            finally:
+                bm.free()
+
+            new_obj = bpy.data.objects.new(mesh_name, new_mesh)
+            new_obj.location = parent_loc
+            new_obj.scale = (1.0, 1.0, 1.0)
+            new_obj["bevy_tag"] = "MESHLET_STATIC"
+            new_obj["bevy_chunk"] = settings.chunk_name
+            new_obj["bevy_foliage"] = True
+            new_obj["bevy_vlm_occluder_only"] = True
+
+            if parent_obj.users_collection:
+                for col in parent_obj.users_collection:
+                    col.objects.link(new_obj)
+            else:
+                context.scene.collection.objects.link(new_obj)
+
+            # 非破坏式隐藏原始 POINTCLOUD，保留完整节点图备份
+            parent_obj.hide_viewport = True
+            parent_obj.hide_render = True
+            created_count += 1
+            print(
+                f"[BevyPipeline] GN/点云转 Meshlet 网格 '{new_obj.name}': 实例 {len(inst_list):,} -> {len(kept):,}, 面数 {total_src_tris:,} -> {len(new_mesh.polygons):,} tris (opaque={force_opaque})",
+                flush=True,
+            )
+
+        if created_count == 0:
+            self.report({"WARNING"}, "选中的点云/GN 节点没有产生可实例化的网格（或原型集合为空）")
+            return {"CANCELLED"}
+
+        self.report(
+            {"INFO"},
+            f"已成功转换 {created_count} 棵点云/GN 植物为 Meshlet 网格（原节点已隐藏备份）",
         )
         return {"FINISHED"}
 
@@ -1882,9 +2271,10 @@ class BEVY_OT_export_glb(bpy.types.Operator):
         if out_dir and not os.path.exists(out_dir):
             os.makedirs(out_dir, exist_ok=True)
 
-        # 导出前快速检查零强度灯、未应用修改器提醒，并统计预计导出规模（供 CMD 进度百分比使用）
+        # 导出前快速检查零强度灯、未应用修改器与未实体化 POINTCLOUD 提醒，并统计预计导出规模
         zero_lights = 0
         unapplied_mod_objs = 0
+        pointcloud_gn_count = 0
         export_node_count = 0
         unique_mesh_ptrs = set()
         unique_mat_ptrs = set()
@@ -1893,6 +2283,8 @@ class BEVY_OT_export_glb(bpy.types.Operator):
             if not _is_object_exportable(obj, settings.export_visible_only):
                 continue
             export_node_count += 1
+            if obj.type == "POINTCLOUD":
+                pointcloud_gn_count += 1
             if (
                 obj.type == "LIGHT"
                 and obj.data
@@ -2060,10 +2452,17 @@ class BEVY_OT_export_glb(bpy.types.Operator):
             if unapplied_mod_objs > 0
             else ""
         )
-        if zero_lights > 0:
+        pc_note = (
+            f"；警告: 场景仍有 {pointcloud_gn_count} 个 POINTCLOUD 几何节点对象无法直接导出（请先转换）"
+            if pointcloud_gn_count > 0
+            else ""
+        )
+        if pointcloud_gn_count > 0:
+            print(f"[BevyPipeline] [警告] {pc_note.lstrip('；')}", flush=True)
+        if zero_lights > 0 or pointcloud_gn_count > 0:
             self.report(
                 {"WARNING"},
-                f"导出完成 ({t_total:.2f}s, {size_mb:.1f}MB): {filepath}{hdri_note}（仍有 {zero_lights} 盏灯强度为 0{mod_note}）",
+                f"导出完成 ({t_total:.2f}s, {size_mb:.1f}MB): {filepath}{hdri_note}（零光 {zero_lights}{mod_note}{pc_note}）",
             )
         else:
             self.report(
@@ -2108,10 +2507,13 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
             cur_tag = active.get("bevy_tag", "未打标 (默认 MESHLET_STATIC)")
             cur_shadow = "开启" if active.get("bevy_cast_shadow", True) else "关闭 (NotShadowCaster)"
             cur_vlm_shadow = "参与 (静态)" if active.get("bevy_vlm_shadow", True) else "跳过 (动态植被)"
+            cur_vlm_occ = "仅投影不铺砖" if active.get("bevy_vlm_occluder_only", False) else "正常铺砖"
+            cur_foliage = "启用" if active.get("bevy_foliage", False) else "关闭"
             status_box.label(text=f"当前物体: {active.name}", icon="OBJECT_DATA")
             status_box.label(text=f"当前角标: {cur_tag}", icon="BOOKMARKS")
             status_box.label(text=f"实时阴影: {cur_shadow}", icon="LIGHT_SUN")
-            status_box.label(text=f"VLM 烘焙阴影: {cur_vlm_shadow}", icon="SHADERFX")
+            status_box.label(text=f"VLM 烘焙阴影: {cur_vlm_shadow} | {cur_vlm_occ}", icon="SHADERFX")
+            status_box.label(text=f"植物 Meshlet 简化: {cur_foliage}", icon="OUTLINER_OB_GREASEPENCIL")
             if "bevy_chunk" in active:
                 status_box.label(text=f"Chunk: {active['bevy_chunk']}")
         else:
@@ -2147,6 +2549,16 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
         op_vlm_on.enable_vlm_shadow = True
         op_vlm_off = vlm_shadow_row.operator("bevy.set_vlm_shadow", text="动态跳过VLM影")
         op_vlm_off.enable_vlm_shadow = False
+        vlm_occ_row = tag_box.row(align=True)
+        op_occ_on = vlm_occ_row.operator("bevy.set_vlm_occluder_only", text="VLM仅投射阴影")
+        op_occ_on.occluder_only = True
+        op_occ_off = vlm_occ_row.operator("bevy.set_vlm_occluder_only", text="VLM正常烘焙")
+        op_occ_off.occluder_only = False
+        fol_row = tag_box.row(align=True)
+        op_fol_on = fol_row.operator("bevy.set_foliage_meshlet", text="标记植物Meshlet")
+        op_fol_on.enable_foliage = True
+        op_fol_off = fol_row.operator("bevy.set_foliage_meshlet", text="取消植物Meshlet")
+        op_fol_off.enable_foliage = False
         tag_box.operator("bevy.disable_foliage_shadows", icon="OUTLINER_OB_FORCE_FIELD")
         tag_box.operator("bevy.clear_tag", icon="X")
 
@@ -2178,22 +2590,32 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
             op.issue_kind = "ALPHA_BLEND"
             op = sel_row3.operator("bevy.select_audit_issue", text="高面植物")
             op.issue_kind = "HIGH_POLY_FOLIAGE"
+            op = sel_row3.operator("bevy.select_audit_issue", text="点云/GN")
+            op.issue_kind = "POINTCLOUD_GN"
 
         audit_box.prop(settings, "max_subsurf_level")
         audit_box.operator("bevy.clamp_subsurf", icon="MOD_SUBSURF")
         audit_box.prop(settings, "merge_dist")
         audit_box.prop(settings, "auto_create_uv")
         audit_box.operator("bevy.clean_topology", icon="MESH_DATA")
+        rescale_row = audit_box.row(align=True)
+        rescale_row.prop(settings, "scene_rescale_factor")
+        rescale_row.operator("bevy.rescale_scene", text="整场景缩放", icon="OBJECT_ORIGIN")
         audit_box.operator("bevy.apply_scale", icon="FULLSCREEN_EXIT")
 
-        # 植物离散叶片抽稀区（专治千万面独立叶片无法被 meshopt 简化的场景）
+        # 植物离散叶片抽稀与点云/GN 植物转换区
         leaf_box = layout.box()
-        leaf_box.label(text="植物离散叶片抽稀 (保外形减面)", icon="OUTLINER_OB_POINTCLOUD")
+        leaf_box.label(text="植物离散叶片抽稀 / Meshlet 化", icon="OUTLINER_OB_POINTCLOUD")
         leaf_box.prop(settings, "leaf_remove_ratio")
         leaf_box.prop(settings, "leaf_keep_scale")
         leaf_box.prop(settings, "leaf_max_island_faces")
         leaf_box.prop(settings, "leaf_random_seed")
         leaf_box.operator("bevy.decimate_discrete_leaves", icon="MOD_DECIM")
+        leaf_box.separator()
+        leaf_box.prop(settings, "gn_tree_target_tris")
+        leaf_box.prop(settings, "gn_tree_scale_boost")
+        leaf_box.prop(settings, "gn_tree_force_opaque")
+        leaf_box.operator("bevy.bake_gn_meshlet_tree", icon="MOD_BUILD")
 
         # FBX 清洗与 GLB 导出区
         util_box = layout.box()
@@ -2228,11 +2650,15 @@ CLASSES = (
     BEVY_OT_clamp_subsurf,
     BEVY_OT_clean_topology,
     BEVY_OT_apply_scale,
+    BEVY_OT_rescale_scene,
     BEVY_OT_decimate_discrete_leaves,
+    BEVY_OT_bake_gn_meshlet_tree,
     BEVY_OT_merge_similar_materials,
     BEVY_OT_fix_fbx_materials,
     BEVY_OT_set_cast_shadow,
     BEVY_OT_set_vlm_shadow,
+    BEVY_OT_set_vlm_occluder_only,
+    BEVY_OT_set_foliage_meshlet,
     BEVY_OT_disable_foliage_shadows,
     BEVY_OT_fix_zero_lights,
     BEVY_OT_export_glb,

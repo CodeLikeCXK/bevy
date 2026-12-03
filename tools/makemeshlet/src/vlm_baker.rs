@@ -3756,4 +3756,79 @@ mod tests {
             "不透明纹素区域应当投射阴影"
         );
     }
+
+    #[test]
+    fn test_opaque_occluder_only_casts_shadow_with_zero_tiles() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+
+        // 1. 不透明地面 (y=0, [-2, 2]^2)
+        let floor_pos = [
+            [-2.0, 0.0, -2.0],
+            [2.0, 0.0, -2.0],
+            [2.0, 0.0, 2.0],
+            [-2.0, 0.0, 2.0],
+        ];
+        let floor_n = [[0.0, 1.0, 0.0]; 4];
+        let floor_idx = [0, 2, 1, 0, 3, 2];
+
+        // 2. 不透明几何树冠遮挡板 (y=1.6, [-0.8, 0.8]^2)，开启 occluder_only
+        let canopy_pos = [
+            [-0.8, 1.6, -0.8],
+            [0.8, 1.6, -0.8],
+            [0.8, 1.6, 0.8],
+            [-0.8, 1.6, 0.8],
+        ];
+        let canopy_n = [[0.0, 1.0, 0.0]; 4];
+        let canopy_idx = [0, 2, 1, 0, 3, 2];
+
+        let mut collector = VlmSceneCollector::default();
+        collector.push_indexed_mesh(
+            &floor_pos,
+            &floor_n,
+            &floor_idx,
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.6, 0.6, 0.6],
+                emissive: [0.0, 0.0, 0.0],
+                double_sided: false,
+            },
+        );
+        let floor_area = collector.total_surface_area();
+
+        collector.push_indexed_mesh_ex(
+            &canopy_pos,
+            &canopy_n,
+            None,
+            &canopy_idx,
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.15, 0.4, 0.15],
+                emissive: [0.0, 0.0, 0.0],
+                double_sided: true,
+            },
+            None,
+            u32::MAX,
+            0.5,
+            true,
+        );
+        assert!(
+            (collector.total_surface_area() - floor_area).abs() < 1e-6,
+            "occluder_only 不透明植物不应计入 VLM 表面积"
+        );
+
+        let bvh = collector.build();
+        let (_, tile_list) = build_surface_tiles(&bvh.tris, 0.25, 1);
+        assert!(
+            !tile_list.is_empty() && tile_list.iter().all(|t| t.coord.w_slice < 2),
+            "occluder_only 不透明植物不应在 y=1.6 高度分配任何 VLM 砖块"
+        );
+        assert!(
+            bvh.is_occluded(Vec3::new(0.0, 0.02, 0.0), Vec3::Y, 0.01, 10.0, 0.05, false),
+            "occluder_only 不透明树冠中心下方应被遮挡投射阴影"
+        );
+        assert!(
+            !bvh.is_occluded(Vec3::new(1.5, 0.02, 1.5), Vec3::Y, 0.01, 10.0, 0.05, false),
+            "树冠外侧地面应保持受光"
+        );
+    }
 }

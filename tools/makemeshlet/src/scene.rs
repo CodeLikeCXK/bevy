@@ -20,7 +20,7 @@ use bevy_asset::saver::{AssetSaver, SavedAsset};
 use bevy_asset::{AssetPath, RenderAssetUsages};
 use bevy_math::{Mat3, Mat4, Vec3};
 use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
-use bevy_pbr::experimental::meshlet::{MeshletMesh, MeshletMeshSaver};
+use bevy_pbr::experimental::meshlet::{MeshletMesh, MeshletMeshBuildOptions, MeshletMeshSaver};
 use serde::{Deserialize, Serialize};
 
 use crate::ao_baker::{bake_vertex_ao, AoBakeConfig, AoBvh, AoOccluderCollector};
@@ -241,6 +241,8 @@ struct InheritedNodeTags {
     spawn_group: String,
     cast_shadows: bool,
     vlm_shadow: Option<bool>,
+    vlm_occluder_only: bool,
+    meshlet_foliage: bool,
 }
 
 impl Default for InheritedNodeTags {
@@ -253,8 +255,17 @@ impl Default for InheritedNodeTags {
             spawn_group: "default".to_string(),
             cast_shadows: true,
             vlm_shadow: None,
+            vlm_occluder_only: false,
+            meshlet_foliage: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum StaticBatchVlmMode {
+    Normal,
+    OccluderOnly,
+    Excluded,
 }
 
 /// 材质去重哈希键
@@ -327,7 +338,12 @@ pub struct SceneExportOptions<'a> {
     pub lod_keep_blend: bool,
     /// 仅离线烘焙静态表面虚拟光照贴图 (.vlm.bin)，跳过贴图导出、逐顶点 AO 与 Meshlet/LOD 网格构建
     pub vlm_only: bool,
+    /// 全局启用植被/离散叶片 Meshlet 构建模式（也可由节点 extras bevy_foliage=true 逐物体触发）
+    pub foliage_meshlet: bool,
 }
+
+type StaticBatchGroupKey = (String, u32, bool, StaticBatchVlmMode, bool);
+type StaticBatchKey = (String, u32, bool, StaticBatchVlmMode, bool, usize);
 
 struct SceneContext<'a> {
     buffers: &'a [gltf::buffer::Data],
@@ -340,16 +356,16 @@ struct SceneContext<'a> {
     materials: Vec<SceneMaterial>,
     vlm_materials: Vec<VlmMaterialInfo>,
     alpha_mask_cache: HashMap<(usize, u8, u8), Option<u32>>,
-    /// 当前活跃静态批次序号：Key = (chunk_id, material_id, cast_shadows)
-    active_batch_seq: HashMap<(String, u32, bool), usize>,
-    /// 静态 Meshlet 合并池：Key = (chunk_id, material_id, cast_shadows, batch_seq)
-    static_batches: HashMap<(String, u32, bool, usize), StaticBatch>,
+    /// 当前活跃静态批次序号：Key = (chunk_id, material_id, cast_shadows, vlm_mode, foliage_mode)
+    active_batch_seq: HashMap<StaticBatchGroupKey, usize>,
+    /// 静态 Meshlet 合并池：Key = (chunk_id, material_id, cast_shadows, vlm_mode, foliage_mode, batch_seq)
+    static_batches: HashMap<StaticBatchKey, StaticBatch>,
     /// 除 static_batches 外参与全局静态遮蔽的几何（如自动实例化静态件与不透明 Mesh3d_LOD）
     ao_occluders: AoOccluderCollector,
     /// 参与静态 VLM 烘焙的全场景静态三角形（带反照率/自发光）
     vlm_collector: VlmSceneCollector,
-    /// 独立/动态 Meshlet 资产去重缓存：Key = (mesh_index, prim_index)
-    dynamic_assets_cache: HashMap<(usize, usize), (String, [f32; 3], [f32; 3])>,
+    /// 独立/动态 Meshlet 资产去重缓存：Key = (mesh_index, prim_index, foliage_mode)
+    dynamic_assets_cache: HashMap<(usize, usize, bool), (String, [f32; 3], [f32; 3])>,
     dynamic_instances: Vec<SceneMeshletInstance>,
     /// 标准 Mesh3d LOD 资产去重缓存：Key = (mesh_index, prim_index, ratios_signature)，Value = (rel_path, aabb_min, aabb_max, local_center)
     mesh3d_assets_cache: HashMap<(usize, usize, String), (String, [f32; 3], [f32; 3], [f32; 3])>,
@@ -364,7 +380,9 @@ struct SceneContext<'a> {
     degenerate_tris_removed: usize,
     degenerate_prims_skipped: usize,
     vlm_alpha_mask_prims: usize,
+    vlm_opaque_occluder_prims: usize,
     vlm_excluded_foliage_prims: usize,
+    foliage_meshlet_assets: usize,
 }
 
 pub fn run_scene_export(
@@ -455,7 +473,9 @@ pub fn run_scene_export(
         degenerate_tris_removed: 0,
         degenerate_prims_skipped: 0,
         vlm_alpha_mask_prims: 0,
+        vlm_opaque_occluder_prims: 0,
         vlm_excluded_foliage_prims: 0,
+        foliage_meshlet_assets: 0,
     };
 
     // 2. 遍历场景树：继承角标 Flag、按角标与材质分流几何体、提取灯光与 Gameplay 点
@@ -496,11 +516,15 @@ pub fn run_scene_export(
             ctx.tex_exporter.orm_packed_count
         );
     }
-    if options.vlm.enabled && (ctx.vlm_alpha_mask_prims > 0 || ctx.vlm_excluded_foliage_prims > 0)
+    if options.vlm.enabled
+        && (ctx.vlm_alpha_mask_prims > 0
+            || ctx.vlm_opaque_occluder_prims > 0
+            || ctx.vlm_excluded_foliage_prims > 0)
     {
         println!(
-            "      VLM 阴影分流: 静态 AlphaMask 透射遮挡图元 {} ({} 面，0 表面砖块) | 动态跳过图元 {}",
+            "      VLM 阴影分流: AlphaMask 透射遮挡 {} | Opaque 只投影不铺砖 {} (合计 0 砖块面 {}) | 动态跳过图元 {}",
             ctx.vlm_alpha_mask_prims,
+            ctx.vlm_opaque_occluder_prims,
             ctx.vlm_collector.occluder_only_triangle_count(),
             ctx.vlm_excluded_foliage_prims
         );
@@ -508,11 +532,14 @@ pub fn run_scene_export(
 
     // 3. 构建全局静态遮蔽 BVH（并同步收集静态批次到 VLM 烘焙收集器）
     let mut final_meshlet_instances = Vec::new();
-    let mut sorted_keys: Vec<(String, u32, bool, usize)> = ctx.static_batches.keys().cloned().collect();
+    let mut sorted_keys: Vec<StaticBatchKey> = ctx.static_batches.keys().cloned().collect();
     sorted_keys.sort();
 
     if options.vlm.enabled {
         for key in &sorted_keys {
+            if key.3 == StaticBatchVlmMode::Excluded {
+                continue;
+            }
             if let Some(batch) = ctx.static_batches.get(key) {
                 let mat_info = ctx
                     .vlm_materials
@@ -523,13 +550,28 @@ pub fn run_scene_export(
                         emissive: [0.0, 0.0, 0.0],
                         double_sided: false,
                     });
-                ctx.vlm_collector.push_indexed_mesh(
-                    &batch.positions,
-                    &batch.normals,
-                    &batch.indices,
-                    None,
-                    mat_info,
-                );
+                if key.3 == StaticBatchVlmMode::OccluderOnly {
+                    ctx.vlm_collector.push_indexed_mesh_ex(
+                        &batch.positions,
+                        &batch.normals,
+                        None,
+                        &batch.indices,
+                        None,
+                        mat_info,
+                        None,
+                        u32::MAX,
+                        0.5,
+                        true,
+                    );
+                } else {
+                    ctx.vlm_collector.push_indexed_mesh(
+                        &batch.positions,
+                        &batch.normals,
+                        &batch.indices,
+                        None,
+                        mat_info,
+                    );
+                }
             }
         }
     }
@@ -558,18 +600,22 @@ pub fn run_scene_export(
 
         for (idx, key) in sorted_keys.iter().enumerate() {
             let mut batch = ctx.static_batches.remove(key).unwrap();
-            let (chunk, mat_id, cast_shadows, batch_seq) = key;
+            let (chunk, mat_id, cast_shadows, vlm_mode, foliage_mode, batch_seq) = key;
             let tri_count = batch.indices.len() / 3;
             if tri_count == 0 {
                 continue;
             }
+            if *foliage_mode {
+                ctx.foliage_meshlet_assets += 1;
+            }
             println!(
-                "  -> Meshlet 批次 [{}/{}] chunk='{}' mat_id={} shadow={} b={} (顶点: {}, 三角形: {})",
+                "  -> Meshlet 批次 [{}/{}] chunk='{}' mat_id={} shadow={} foliage={} b={} (顶点: {}, 三角形: {})",
                 idx + 1,
                 sorted_keys.len(),
                 chunk,
                 mat_id,
                 cast_shadows,
+                foliage_mode,
                 batch_seq,
                 batch.positions.len(),
                 tri_count
@@ -616,11 +662,19 @@ pub fn run_scene_export(
             bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, batch.uvs);
             bevy_mesh.insert_indices(Indices::U32(batch.indices));
 
+            let quant = if *foliage_mode {
+                options.quantization.max(5)
+            } else {
+                options.quantization
+            };
             let t0 = Instant::now();
-            let meshlet_mesh = MeshletMesh::from_mesh_with_ao(
+            let meshlet_mesh = MeshletMesh::from_mesh_with_options(
                 &bevy_mesh,
-                options.quantization,
+                quant,
                 vertex_ao.as_deref(),
+                MeshletMeshBuildOptions {
+                    foliage_mode: *foliage_mode,
+                },
             )
             .map_err(|e| {
                 format!(
@@ -631,9 +685,15 @@ pub fn run_scene_export(
 
             let safe_chunk = sanitize_filename(chunk);
             let shadow_tag = if *cast_shadows { "" } else { "_noshadow" };
+            let vlm_tag = match vlm_mode {
+                StaticBatchVlmMode::Normal => "",
+                StaticBatchVlmMode::OccluderOnly => "_occ",
+                StaticBatchVlmMode::Excluded => "_novlm",
+            };
+            let foliage_tag = if *foliage_mode { "_foliage" } else { "" };
             let rel_mesh_path = format!(
-                "meshes/{}_chunk_{}_mat_{}{}_b{}.meshlet_mesh",
-                options.input_stem, safe_chunk, mat_id, shadow_tag, batch_seq
+                "meshes/{}_chunk_{}_mat_{}{}{}{}_b{}.meshlet_mesh",
+                options.input_stem, safe_chunk, mat_id, shadow_tag, vlm_tag, foliage_tag, batch_seq
             );
             let abs_mesh_path = options.out_dir.join(&rel_mesh_path);
             save_meshlet_mesh(&meshlet_mesh, &abs_mesh_path)?;
@@ -644,7 +704,10 @@ pub fn run_scene_export(
             );
 
             final_meshlet_instances.push(SceneMeshletInstance {
-                name: format!("static_{}_mat_{}{}_b{}", safe_chunk, mat_id, shadow_tag, batch_seq),
+                name: format!(
+                    "static_{}_mat_{}{}{}{}_b{}",
+                    safe_chunk, mat_id, shadow_tag, vlm_tag, foliage_tag, batch_seq
+                ),
                 chunk: chunk.clone(),
                 mesh: rel_mesh_path,
                 material_id: *mat_id,
@@ -656,6 +719,13 @@ pub fn run_scene_export(
                 dynamic: false,
                 cast_shadows: *cast_shadows,
             });
+        }
+
+        if ctx.foliage_meshlet_assets > 0 {
+            println!(
+                "      植被 Meshlet 构建模式 (foliage_mode): 共生成 {} 个树叶/植物 Meshlet 资产",
+                ctx.foliage_meshlet_assets
+            );
         }
 
         final_meshlet_instances.extend(ctx.dynamic_instances);
@@ -815,6 +885,16 @@ fn resolve_node_tags(node: &gltf::Node, parent: &InheritedNodeTags) -> Inherited
     if let Some(vlm_shadow) = val.get("bevy_vlm_shadow").and_then(|v| v.as_bool()) {
         out.vlm_shadow = Some(vlm_shadow);
     }
+    if let Some(occ_only) = val.get("bevy_vlm_occluder_only").and_then(|v| v.as_bool()) {
+        out.vlm_occluder_only = occ_only;
+    }
+    if let Some(foliage) = val
+        .get("bevy_foliage")
+        .or_else(|| val.get("bevy_meshlet_foliage"))
+        .and_then(|v| v.as_bool())
+    {
+        out.meshlet_foliage = foliage;
+    }
     out
 }
 
@@ -863,6 +943,7 @@ fn sanitize_primitive_geometry(
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
     world: &Mat4,
+    is_foliage: bool,
 ) -> (Vec<[f32; 3]>, Option<Vec<[f32; 3]>>, Vec<[f32; 2]>, Vec<u32>, usize) {
     let linear = Mat3::from_mat4(*world);
     let max_scale = linear
@@ -871,7 +952,8 @@ fn sanitize_primitive_geometry(
         .max(linear.y_axis.length())
         .max(linear.z_axis.length())
         .max(1e-6);
-    let area_sq_eps = 1e-12 / (max_scale * max_scale * max_scale * max_scale).max(1e-12);
+    let base_area_sq_eps = if is_foliage { 1e-16 } else { 1e-12 };
+    let area_sq_eps = base_area_sq_eps / (max_scale * max_scale * max_scale * max_scale).max(1e-12);
 
     let mut clean_indices_raw = Vec::with_capacity(indices.len());
     let mut removed = 0usize;
@@ -1063,10 +1145,26 @@ fn visit_node(
                 .map(|i| i.into_f32().collect())
                 .unwrap_or_else(|| vec![[0.0, 0.0]; vert_count]);
 
+            let is_foliage = tags.meshlet_foliage || ctx.options.foliage_meshlet;
+
             // 清洗退化零面积三角形、非法索引及 NaN，防止 Meshlet BVH 构建崩溃
+            let orig_tris = indices.len() / 3;
             let (positions, normals, uvs, indices, removed_deg) =
-                sanitize_primitive_geometry(positions, raw_normals, raw_uvs, indices, &world);
+                sanitize_primitive_geometry(positions, raw_normals, raw_uvs, indices, &world, is_foliage);
             ctx.degenerate_tris_removed += removed_deg;
+            let kept_tris = indices.len() / 3;
+            if orig_tris > 0 && (kept_tris == 0 || removed_deg * 2 >= orig_tris) {
+                let linear = Mat3::from_mat4(world);
+                let max_scale = linear
+                    .x_axis
+                    .length()
+                    .max(linear.y_axis.length())
+                    .max(linear.z_axis.length());
+                println!(
+                    "  [警告] 节点 '{}' 原有 {} 个三角面，经退化面清洗后仅剩 {} 面 (world_scale={:.4})；若物体消失，请检查场景是否被缩小成微缩比例（如 0.02x）！",
+                    node_name, orig_tris, kept_tris, max_scale
+                );
+            }
             if indices.len() < 3 {
                 ctx.degenerate_prims_skipped += 1;
                 continue;
@@ -1161,13 +1259,29 @@ fn visit_node(
                                 emissive: [0.0, 0.0, 0.0],
                                 double_sided: false,
                             });
-                        ctx.vlm_collector.push_indexed_mesh(
-                            &positions,
-                            &local_n,
-                            &indices,
-                            Some(&world),
-                            mat_info,
-                        );
+                        if tags.vlm_occluder_only {
+                            ctx.vlm_collector.push_indexed_mesh_ex(
+                                &positions,
+                                &local_n,
+                                None,
+                                &indices,
+                                Some(&world),
+                                mat_info,
+                                None,
+                                u32::MAX,
+                                0.5,
+                                true,
+                            );
+                            ctx.vlm_opaque_occluder_prims += 1;
+                        } else {
+                            ctx.vlm_collector.push_indexed_mesh(
+                                &positions,
+                                &local_n,
+                                &indices,
+                                Some(&world),
+                                mat_info,
+                            );
+                        }
                     }
                 } else if ctx.options.vlm.enabled
                     && ctx.options.vlm.alpha_mask_shadows
@@ -1318,14 +1432,34 @@ fn visit_node(
                 && tags.bevy_tag != "MESHLET_DYN"
                 && !auto_instanced
             {
-                // 合并到按 (effective_chunk, material_id, cast_shadows, batch_seq) 分组并控制面数上限的静态 Meshlet 批次中
+                // 合并到按 (effective_chunk, material_id, cast_shadows, vlm_mode, foliage_mode, batch_seq) 分组并控制面数上限的静态 Meshlet 批次中
                 let prim_tris = indices.len() / 3;
-                let seq_entry = ctx
-                    .active_batch_seq
-                    .entry((effective_chunk.clone(), mat_id, tags.cast_shadows))
-                    .or_insert(0);
+                let batch_vlm_mode = if tags.vlm_shadow == Some(false) {
+                    ctx.vlm_excluded_foliage_prims += 1;
+                    StaticBatchVlmMode::Excluded
+                } else if tags.vlm_occluder_only {
+                    ctx.vlm_opaque_occluder_prims += 1;
+                    StaticBatchVlmMode::OccluderOnly
+                } else {
+                    StaticBatchVlmMode::Normal
+                };
+                let group_key = (
+                    effective_chunk.clone(),
+                    mat_id,
+                    tags.cast_shadows,
+                    batch_vlm_mode,
+                    is_foliage,
+                );
+                let seq_entry = ctx.active_batch_seq.entry(group_key).or_insert(0);
                 if ctx.options.max_batch_tris > 0 {
-                    let cur_key = (effective_chunk.clone(), mat_id, tags.cast_shadows, *seq_entry);
+                    let cur_key = (
+                        effective_chunk.clone(),
+                        mat_id,
+                        tags.cast_shadows,
+                        batch_vlm_mode,
+                        is_foliage,
+                        *seq_entry,
+                    );
                     if let Some(existing) = ctx.static_batches.get(&cur_key) {
                         let existing_tris = existing.indices.len() / 3;
                         if existing_tris > 0 && existing_tris + prim_tris > ctx.options.max_batch_tris
@@ -1334,7 +1468,14 @@ fn visit_node(
                         }
                     }
                 }
-                let batch_key = (effective_chunk, mat_id, tags.cast_shadows, *seq_entry);
+                let batch_key = (
+                    effective_chunk,
+                    mat_id,
+                    tags.cast_shadows,
+                    batch_vlm_mode,
+                    is_foliage,
+                    *seq_entry,
+                );
                 append_to_static_batch(
                     ctx.static_batches.entry(batch_key).or_default(),
                     world,
@@ -1345,7 +1486,7 @@ fn visit_node(
                 );
                 ctx.total_primitives_merged += 1;
             } else {
-                // 独立/动态/自动实例化 Meshlet 节点：按 (mesh.index(), prim_idx) 去重构建局部空间 MeshletMesh
+                // 独立/动态/自动实例化 Meshlet 节点：按 (mesh.index(), prim_idx, is_foliage) 去重构建局部空间 MeshletMesh
                 if auto_instanced {
                     ctx.auto_instanced_count += 1;
                 }
@@ -1358,36 +1499,62 @@ fn visit_node(
                         ctx.ao_occluders
                             .push_indexed_mesh(&positions, &indices, Some(&world));
                     }
-                    if ctx.options.vlm.enabled && tags.vlm_shadow != Some(false) {
-                        let local_n = ensure_local_normals(&positions, normals.as_deref(), &indices);
-                        let mat_info = ctx
-                            .vlm_materials
-                            .get(mat_id as usize)
-                            .copied()
-                            .unwrap_or(VlmMaterialInfo {
-                                diffuse_albedo: [0.5, 0.5, 0.5],
-                                emissive: [0.0, 0.0, 0.0],
-                                double_sided: false,
-                            });
-                        ctx.vlm_collector.push_indexed_mesh(
-                            &positions,
-                            &local_n,
-                            &indices,
-                            Some(&world),
-                            mat_info,
-                        );
+                    if ctx.options.vlm.enabled {
+                        if tags.vlm_shadow == Some(false) {
+                            ctx.vlm_excluded_foliage_prims += 1;
+                        } else {
+                            let local_n =
+                                ensure_local_normals(&positions, normals.as_deref(), &indices);
+                            let mat_info = ctx
+                                .vlm_materials
+                                .get(mat_id as usize)
+                                .copied()
+                                .unwrap_or(VlmMaterialInfo {
+                                    diffuse_albedo: [0.5, 0.5, 0.5],
+                                    emissive: [0.0, 0.0, 0.0],
+                                    double_sided: false,
+                                });
+                            if tags.vlm_occluder_only {
+                                ctx.vlm_collector.push_indexed_mesh_ex(
+                                    &positions,
+                                    &local_n,
+                                    None,
+                                    &indices,
+                                    Some(&world),
+                                    mat_info,
+                                    None,
+                                    u32::MAX,
+                                    0.5,
+                                    true,
+                                );
+                                ctx.vlm_opaque_occluder_prims += 1;
+                            } else {
+                                ctx.vlm_collector.push_indexed_mesh(
+                                    &positions,
+                                    &local_n,
+                                    &indices,
+                                    Some(&world),
+                                    mat_info,
+                                );
+                            }
+                        }
                     }
+                } else if ctx.options.vlm.enabled && tags.vlm_shadow == Some(false) {
+                    ctx.vlm_excluded_foliage_prims += 1;
                 }
 
                 if ctx.options.vlm_only {
                     continue;
                 }
 
-                let key = (mesh.index(), prim_idx);
+                let key = (mesh.index(), prim_idx, is_foliage);
                 let (rel_mesh_path, aabb_min, aabb_max) =
                     if let Some(cached) = ctx.dynamic_assets_cache.get(&key) {
                         cached.clone()
                     } else {
+                        if is_foliage {
+                            ctx.foliage_meshlet_assets += 1;
+                        }
                         let (aabb_min, aabb_max) = compute_local_aabb(&positions);
                         let local_normals =
                             ensure_local_normals(&positions, normals.as_deref(), &indices);
@@ -1412,10 +1579,18 @@ fn visit_node(
                         bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
                         bevy_mesh.insert_indices(Indices::U32(indices));
 
-                        let meshlet_mesh = MeshletMesh::from_mesh_with_ao(
+                        let quant = if is_foliage {
+                            ctx.options.quantization.max(5)
+                        } else {
+                            ctx.options.quantization
+                        };
+                        let meshlet_mesh = MeshletMesh::from_mesh_with_options(
                             &bevy_mesh,
-                            ctx.options.quantization,
+                            quant,
                             local_ao.as_deref(),
+                            MeshletMeshBuildOptions {
+                                foliage_mode: is_foliage,
+                            },
                         )
                         .map_err(|e| {
                             format!(
@@ -1424,11 +1599,13 @@ fn visit_node(
                             )
                         })?;
 
+                        let foliage_tag = if is_foliage { "_foliage" } else { "" };
                         let rel_path = format!(
-                            "meshes/{}_mesh_{}_prim_{}.meshlet_mesh",
+                            "meshes/{}_mesh_{}_prim_{}{}.meshlet_mesh",
                             ctx.options.input_stem,
                             mesh.index(),
-                            prim_idx
+                            prim_idx,
+                            foliage_tag
                         );
                         let abs_path = ctx.options.out_dir.join(&rel_path);
                         save_meshlet_mesh(&meshlet_mesh, &abs_path)?;
