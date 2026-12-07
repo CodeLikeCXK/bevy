@@ -61,3 +61,5 @@ assets/irradiance_volumes/lego_technic_bugatti_chiron_lighted_Irradiance_Info.me
 assets/irradiance_volumes/Sponza_Full_ForLight.irradiance.vxgi.ktx2
 assets/irradiance_volumes/Sponza_Full_ForLight.irradiance.vxgi.meta.json
 assets/models/IrradianceVolumeExample/Sponza_Full_ForLight.glb
+
+assets/zorah_baked/**
