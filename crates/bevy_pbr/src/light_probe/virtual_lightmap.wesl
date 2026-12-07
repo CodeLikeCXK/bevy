@@ -166,8 +166,8 @@ fn vlm_lookup_tile_and_uv(
     );
 
     var tile_index = VLM_TILE_NONE;
-    for (var attempt = 0u; attempt < 3u; attempt = attempt + 1u) {
-        let dw = select(select(first_delta, -first_delta, attempt == 2u), 0, attempt == 0u);
+    for (var attempt = 0u; attempt < 2u; attempt = attempt + 1u) {
+        let dw = select(first_delta, 0, attempt == 0u);
         tile_index = vlm_find_tile_in_table(
             tile_u,
             tile_v,
@@ -209,9 +209,8 @@ fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> vec4<f
     let atlas_uv = atlas_px * vlm_params.inv_atlas_size;
 
     let sample = textureSampleLevel(vlm_atlas_texture, vlm_atlas_sampler, atlas_uv, 0.0);
-    // Guard against unpopulated/truncated all-zero texels [0, 0, 0, 0] so they fall back to
-    // coarser VLM levels or runtime IBL/IrradianceVolume instead of rendering black holes.
-    if (max(max(sample.r, sample.g), max(sample.b, sample.a)) <= 1e-5) {
+    // Guard against unpopulated/truncated all-zero Level-0 texels [0, 0, 0, 0] when coarser levels exist.
+    if (level == 0u && vlm_params.level_count > 1u && max(max(sample.r, sample.g), max(sample.b, sample.a)) <= 1e-5) {
         return vec4<f32>(0.0, 0.0, 0.0, -1.0);
     }
     return sample;
@@ -237,8 +236,12 @@ fn vlm_sample_shadow_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) ->
     let in_layer = lookup.tile_index % vlm_params.shadow_tiles_per_layer;
     let tile_col = in_layer % vlm_params.shadow_tiles_per_row;
     let tile_row = in_layer / vlm_params.shadow_tiles_per_row;
+    // C1-continuous smooth-bilinear sub-texel curve (zero extra texture fetches, seamless across 1px tile borders)
     let atlas_px = vec2<f32>(f32(tile_col * 10u + 1u), f32(tile_row * 10u + 1u)) + lookup.local_uv;
-    let atlas_uv = atlas_px * vlm_params.shadow_inv_atlas_size;
+    let u = atlas_px - 0.5;
+    let uf = fract(u);
+    let smooth_px = (u - uf) + uf * uf * (3.0 - 2.0 * uf) + 0.5;
+    let atlas_uv = smooth_px * vlm_params.shadow_inv_atlas_size;
     // Note: 0.0 is valid full shadow in the dedicated R8Unorm layer; only VLM_TILE_NONE returns -1.0.
     return textureSampleLevel(vlm_shadow_atlas_texture, vlm_atlas_sampler, atlas_uv, i32(layer), 0.0).r;
 }
@@ -254,12 +257,6 @@ fn vlm_sample_shadow_direction(world_pos: vec3<f32>, dir_id: u32, preferred_leve
     }
     if (preferred_level + 1u < vlm_params.shadow_level_count) {
         val = vlm_sample_shadow_dir_level(world_pos, dir_id, preferred_level + 1u);
-        if (val >= 0.0) {
-            return val;
-        }
-    }
-    if (preferred_level > 0u) {
-        val = vlm_sample_shadow_dir_level(world_pos, dir_id, preferred_level - 1u);
     }
     return val;
 }
@@ -272,12 +269,6 @@ fn vlm_sample_direction(world_pos: vec3<f32>, dir_id: u32, preferred_level: u32)
     }
     if (preferred_level + 1u < vlm_params.level_count) {
         val = vlm_sample_dir_level(world_pos, dir_id, preferred_level + 1u);
-        if (val.a >= 0.0) {
-            return val;
-        }
-    }
-    if (preferred_level > 0u) {
-        val = vlm_sample_dir_level(world_pos, dir_id, preferred_level - 1u);
     }
     return val;
 }
@@ -293,24 +284,27 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -
     let dir0 = vlm_dir_id_from_normal(N);
     let s0 = vlm_sample_direction(world_pos, dir0, preferred_level);
 
-    // Optional smooth dual-axis blend on ~45-degree slopes and curved surfaces.
-    let dir0_vec = vlm_dir_vec(dir0);
-    let rem_n = N * (vec3<f32>(1.0) - abs(dir0_vec));
-    let dir1 = vlm_dir_id_from_normal(rem_n);
-    let dir1_vec = vlm_dir_vec(dir1);
-    let primary_c = max(dot(abs(N), abs(dir0_vec)), 1e-4);
-    let secondary_c = dot(abs(N), abs(dir1_vec));
-    let ratio = secondary_c / primary_c;
-    let w = 0.5 * smoothstep(vlm_params.direction_blend, 1.0, ratio);
-
+    // Near-field smooth dual-axis blend on ~45-degree slopes; skip beyond 14m to avoid wave-divergent fetches.
     var final_val = s0;
-    if (w > 0.001) {
-        let s1 = vlm_sample_direction(world_pos, dir1, preferred_level);
-        if (s1.a >= 0.0) {
-            if (s0.a >= 0.0) {
-                final_val = mix(s0, s1, w);
-            } else {
-                final_val = s1;
+    var dir1 = dir0;
+    var dual_w = 0.0;
+    if (view_dist < 14.0) {
+        let dir0_vec = vlm_dir_vec(dir0);
+        let rem_n = N * (vec3<f32>(1.0) - abs(dir0_vec));
+        dir1 = vlm_dir_id_from_normal(rem_n);
+        let dir1_vec = vlm_dir_vec(dir1);
+        let primary_c = max(dot(abs(N), abs(dir0_vec)), 1e-4);
+        let secondary_c = dot(abs(N), abs(dir1_vec));
+        let ratio = secondary_c / primary_c;
+        dual_w = 0.5 * smoothstep(clamp(vlm_params.direction_blend, 0.65, 0.92), 1.0, ratio);
+        if (dual_w > 0.001) {
+            let s1 = vlm_sample_direction(world_pos, dir1, preferred_level);
+            if (s1.a >= 0.0) {
+                if (s0.a >= 0.0) {
+                    final_val = mix(s0, s1, dual_w);
+                } else {
+                    final_val = s1;
+                }
             }
         }
     }
@@ -323,17 +317,28 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -
     if (vlm_params.sun_dir_and_has_shadow.w > 0.5) {
         if (dot(N, vlm_params.sun_dir_and_has_shadow.xyz) <= -0.01) {
             raw_sun_vis = 0.0;
-        } else if (final_val.a > 0.005) {
-            // Query dedicated 4cm sun shadow along primary axis dir0 only (prevents 90-degree corner
-            // light-bleed and halves shadow hash lookups), and skip deep-shadow interiors where GI alpha <= 0.005.
+        } else if (view_dist < 22.0) {
+            // Query dedicated 3.5cm sun shadow in near/mid-field (< 22m), blending dual-axis normals smoothly.
             let shadow_pref_level = select(
                 0u,
                 min(1u, vlm_params.shadow_level_count - 1u),
                 vlm_params.shadow_level_count > 1u && view_dist > vlm_params.level0_max_distance,
             );
-            let dedicated_shadow = vlm_sample_shadow_direction(world_pos, dir0, shadow_pref_level);
+            let sh0 = vlm_sample_shadow_direction(world_pos, dir0, shadow_pref_level);
+            var dedicated_shadow = sh0;
+            if (dual_w > 0.001) {
+                let sh1 = vlm_sample_shadow_direction(world_pos, dir1, shadow_pref_level);
+                if (sh1 >= 0.0) {
+                    if (sh0 >= 0.0) {
+                        dedicated_shadow = mix(sh0, sh1, dual_w);
+                    } else {
+                        dedicated_shadow = sh1;
+                    }
+                }
+            }
             if (dedicated_shadow >= 0.0) {
-                raw_sun_vis = dedicated_shadow;
+                let sh_fade = 1.0 - smoothstep(17.0, 22.0, view_dist);
+                raw_sun_vis = mix(raw_sun_vis, dedicated_shadow, sh_fade);
             }
         }
     }

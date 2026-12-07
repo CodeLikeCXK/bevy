@@ -266,4 +266,5 @@ struct VirtualLightmapParams {
     shadow_level_count: u32,
     shadow_inv_atlas_size: vec2<f32>,
     sun_dir_and_has_shadow: vec4<f32>,
+    near_rt_shadow_fade: vec4<f32>,
 }

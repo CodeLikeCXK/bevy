@@ -104,6 +104,13 @@ struct RayHit {
     normal: vec3<f32>,
     albedo: vec3<f32>,
     emissive: vec3<f32>,
+    backface: bool,
+};
+
+struct GpuProbeJob {
+    pos: vec3<f32>,
+    axis_id: u32,
+    out_rgb_and_backface: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
@@ -120,7 +127,7 @@ struct RayHit {
 @group(0) @binding(7) var<storage, read> tile_table: array<vec2<u32>>;
 @group(0) @binding(8) var<storage, read> tile_cache_read: array<vec4<f32>>;
 
-// Both Pass 1 & Pass 2 (overflow slice beyond TRIS_PER_BUFFER)
+// Overflow triangle buffers beyond TRIS_PER_BUFFER (supports up to 4 * 6.29M ≈ 25.1M tris on GPU)
 @group(0) @binding(9) var<storage, read> tris_1: array<GpuTri>;
 
 // Shadow-only streaming pass
@@ -129,11 +136,23 @@ struct RayHit {
 // AlphaMask packed table (Pass 1, Pass 2, and Shadow-only)
 @group(0) @binding(11) var<storage, read> alpha_data: array<u32>;
 
+// Probe bake jobs
+@group(0) @binding(12) var<storage, read_write> probe_jobs: array<GpuProbeJob>;
+
+@group(0) @binding(13) var<storage, read> tris_2: array<GpuTri>;
+@group(0) @binding(14) var<storage, read> tris_3: array<GpuTri>;
+
 fn load_tri(tri_idx: u32) -> GpuTri {
     if (tri_idx < TRIS_PER_BUFFER) {
         return tris_0[tri_idx];
     }
-    return tris_1[tri_idx - TRIS_PER_BUFFER];
+    if (tri_idx < TRIS_PER_BUFFER * 2u) {
+        return tris_1[tri_idx - TRIS_PER_BUFFER];
+    }
+    if (tri_idx < TRIS_PER_BUFFER * 3u) {
+        return tris_2[tri_idx - TRIS_PER_BUFFER * 2u];
+    }
+    return tris_3[tri_idx - TRIS_PER_BUFFER * 3u];
 }
 
 // ============================================================================
@@ -585,6 +604,8 @@ fn trace_closest(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, max_dist: f32, b
     var n = select(unpack_oct_normal(tri.tri_meta.x), raw_n * inverseSqrt(raw_n_len_sq), raw_n_len_sq > 1e-10);
 
     let alb_ds = unpack4x8unorm(tri.tri_meta.y);
+    let geom_n = unpack_oct_normal(tri.tri_meta.x);
+    let is_backface = (alb_ds.w <= 0.5) && (dot(geom_n, dir) > 0.0);
     if (alb_ds.w > 0.5 && dot(n, dir) > 0.0) {
         n = -n;
     }
@@ -597,6 +618,7 @@ fn trace_closest(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, max_dist: f32, b
     result.normal = n;
     result.albedo = alb_ds.xyz;
     result.emissive = vec3<f32>(em_rg.x, em_rg.y, em_b0.x);
+    result.backface = is_backface;
     return result;
 }
 
@@ -828,4 +850,56 @@ fn bake_shadow_only_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     shadow_texels[idx].vis_out = sun_vis;
+}
+
+// ============================================================================
+// Irradiance Probe 1-Bounce Final Gather (reuses denoised VLM SpatialHash cache)
+// ============================================================================
+
+@compute @workgroup_size(64, 1, 1)
+fn bake_probes_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let local_i = gid.x;
+    if (local_i >= params.active_count) {
+        return;
+    }
+    let idx = params.active_offset + local_i;
+    let job = probe_jobs[idx];
+
+    let origin = job.pos;
+    let axis = dir_vec_from_id(job.axis_id);
+    let basis = build_orthonormal_basis(axis);
+    let seed = hash_pos_seed(origin, 0x51A7BEEFu ^ job.axis_id);
+
+    let spp = max(params.total_samples, 1u);
+    let inv_spp = 1.0 / f32(spp);
+    var sum = vec3<f32>(0.0);
+    var backface_hits = 0u;
+
+    for (var s = 0u; s < spp; s = s + 1u) {
+        let u1 = fract((f32(s) + 0.5) * inv_spp + seed.x);
+        let u2 = fract(radical_inverse_base2(s) + seed.y) * 0.992;
+        let phi = TAU * u1;
+        let r = sqrt(u2);
+        let z = sqrt(max(1.0 - u2, 0.0));
+        let rd = normalize(basis[0] * (r * cos(phi)) + basis[1] * (r * sin(phi)) + axis * z);
+
+        let hit = trace_closest(origin, rd, 0.02, 1e5, 0.0);
+        if (hit.hit) {
+            if (hit.backface) {
+                backface_hits = backface_hits + 1u;
+            } else {
+                let cached_irr = lookup_cached_irradiance(hit.pos, hit.normal);
+                sum = sum + cached_irr * hit.albedo + hit.emissive;
+            }
+        } else {
+            sum = sum + sample_sky(rd);
+        }
+    }
+
+    let valid_samples = f32(max(spp - backface_hits, 1u));
+    var avg = vec3<f32>(0.0);
+    if (backface_hits < spp) {
+        avg = clamp(sum / valid_samples, vec3<f32>(0.0), vec3<f32>(60000.0));
+    }
+    probe_jobs[idx].out_rgb_and_backface = vec4<f32>(avg, f32(backface_hits) * inv_spp);
 }

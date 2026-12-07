@@ -93,6 +93,9 @@ pub struct VirtualLightmap {
     pub shadow_atlas_image: Handle<Image>,
     /// Monotonic revision bumped whenever `tile_table` changes.
     pub revision: u64,
+    /// Camera distance `[fade_start, fade_end]` (meters) for fading from near-field real-time
+    /// directional sun shadows into VLM static shadows. Zero disables fading (`min(rt, vlm)`).
+    pub near_rt_shadow_fade: Vec2,
 }
 
 impl VirtualLightmap {
@@ -143,6 +146,7 @@ pub struct GpuVirtualLightmapParams {
     pub shadow_level_count: u32,
     pub shadow_inv_atlas_size: Vec2,
     pub sun_dir_and_has_shadow: Vec4,
+    pub near_rt_shadow_fade: Vec4,
 }
 
 #[derive(Resource, Default)]
@@ -305,6 +309,12 @@ fn extract_virtual_lightmap(
             sun_dir.y,
             sun_dir.z,
             if has_shadow { 1.0 } else { 0.0 },
+        ),
+        near_rt_shadow_fade: Vec4::new(
+            vlm.near_rt_shadow_fade.x.max(0.0),
+            vlm.near_rt_shadow_fade.y.max(0.0),
+            0.0,
+            0.0,
         ),
     };
     extracted.atlas_image_id = Some(vlm.atlas_image.id());

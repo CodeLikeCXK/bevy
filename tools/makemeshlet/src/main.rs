@@ -1,5 +1,8 @@
 mod ao_baker;
+mod gltf_stream;
+mod ktx2_writer;
 mod lod_mesh;
+mod probe_baker;
 mod scene;
 mod texture_export;
 mod vlm_baker;
@@ -9,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ao_baker::{bake_vertex_ao, AoBakeConfig, AoBvh};
+use gltf_stream::{MeshViewCache, StreamingGltf};
+use probe_baker::ProbeBakeConfig;
+use regex::Regex;
 use vlm_baker::VlmBakeConfig;
 
 use bevy_asset::saver::{AssetSaver, SavedAsset};
@@ -179,6 +185,137 @@ struct Args {
     /// 启用植被/离散叶片 Meshlet 构建模式（空间邻近聚类 + sloppy 远景兜底简化；场景模式下也可由节点 extras bevy_foliage=true 逐物体触发）
     #[arg(long, default_value_t = false)]
     foliage_meshlet: bool,
+
+    /// 世界空间 AABB 裁剪盒，格式: min_x,min_y,min_z,max_x,max_y,max_z（零 IO 访问器包围盒过滤）
+    #[arg(long, allow_hyphen_values = true)]
+    crop_aabb: Option<String>,
+
+    /// 仅保留名称或祖先名称匹配正则的节点子树（可多次指定）
+    #[arg(long = "filter-node")]
+    filter_nodes: Vec<String>,
+
+    /// 跳过名称匹配正则的节点及其全部子树（可多次指定）
+    #[arg(long = "skip-node")]
+    skip_nodes: Vec<String>,
+
+    /// 跳过网格名或材质名匹配正则的图元（可多次指定）
+    #[arg(long = "skip-mesh")]
+    skip_meshes: Vec<String>,
+
+    /// 全局预简化比例 (0.05..=1.0)，在构建 Meshlet/VLM 前用 meshopt 减面
+    #[arg(long)]
+    presimplify_ratio: Option<f32>,
+
+    /// 按正则规则指定预简化比例，格式: REGEX=RATIO（可多次指定，按顺序命中第一条）
+    #[arg(long = "presimplify-rule")]
+    presimplify_rules: Vec<String>,
+
+    /// 单图元三角面数硬上限（超出时自动 meshopt 简化至此上限；0 表示不限制）
+    #[arg(long, default_value_t = 0)]
+    max_prim_tris: usize,
+
+    /// 断点续传：跳过输出目录中已存在且非空的 .meshlet_mesh/.mesh3d_lod/.ktx2/.dds/VLM 文件
+    #[arg(long, default_value_t = false)]
+    resume: bool,
+
+    /// 多 Zone 光照分区 XZ 网格尺寸（米，0 表示全局单一 VLM + 探针，>0 启用分区热切换）
+    #[arg(long, default_value_t = 0.0)]
+    zone_size: f32,
+
+    /// 多 Zone 烘焙时边界向外扩充的静态遮挡外缘宽度（米，默认 6.0，防止边界反弹看到虚空）
+    #[arg(long, default_value_t = 6.0)]
+    zone_overlap: f32,
+
+    /// VLM 离线烘焙几何总面数上限（超出时用 meshopt 自动生成粗糙代理几何进行光线追踪，0 表示不限制）
+    #[arg(long, default_value_t = 0)]
+    vlm_max_tris: usize,
+
+    /// 全局静态逐顶点 AO BVH 代理面数上限（默认 4000000，避免百亿面级场景实时展开 OOM；0 表示不限制）
+    #[arg(long, default_value_t = 4_000_000)]
+    ao_max_tris: usize,
+
+    /// 禁用随 VLM 同步烘焙的 3D Irradiance Volume 探针 (.irradiance.ktx2)
+    #[arg(long, default_value_t = false)]
+    no_probes: bool,
+
+    /// 3D Irradiance Volume 探针体素分辨率，格式: Rx,Ry,Rz（默认 24,8,24）
+    #[arg(long)]
+    probe_res: Option<String>,
+
+    /// 探针每个轴向余弦半球采样数（默认 64）
+    #[arg(long, default_value_t = 64)]
+    probe_spp: u32,
+
+    /// 可选探针垂直活动高度带裁剪，格式: min_y,max_y（适用于有限高低差关卡）
+    #[arg(long, allow_hyphen_values = true)]
+    probe_height_band: Option<String>,
+
+    /// 显式指定 World HDRI 环境贴图路径（覆盖 glTF extras / 旁路 JSON）
+    #[arg(long)]
+    hdri: Option<PathBuf>,
+
+    /// CLI HDRI 强度倍率（默认 1.0）
+    #[arg(long, default_value_t = 1.0)]
+    hdri_strength: f32,
+
+    /// CLI HDRI 偏航旋转角（度，默认 0.0）
+    #[arg(long, default_value_t = 0.0)]
+    hdri_yaw: f32,
+
+    /// 显式注入/覆盖主平行光朝向光源的单位向量，格式: x,y,z（如 0.6,0.7,0.36）
+    #[arg(long, allow_hyphen_values = true)]
+    sun_dir: Option<String>,
+
+    /// 显式主平行光线性 RGB 颜色，格式: r,g,b（默认 1.0,1.0,1.0）
+    #[arg(long)]
+    sun_color: Option<String>,
+
+    /// 显式主平行光照度（lux，未指定 --sun-color/--sun-dir 时默认沿用场景灯光，注入太阳默认 22000 lux）
+    #[arg(long)]
+    sun_illuminance: Option<f32>,
+
+    /// 覆盖植被 MESH3D_LOD 默认切换与剔除距离，格式: d0,d1,d2（如 18,45,90）
+    #[arg(long)]
+    foliage_lod_dists: Option<String>,
+
+    /// 双层流送 Layer 0 保拓扑代理 Meshlet 面数上限（>0 时为高模生成伴随 `*_proxy.meshlet_mesh`）
+    #[arg(long, default_value_t = 0)]
+    proxy_max_tris: usize,
+}
+
+fn parse_csv_f32<const N: usize>(raw: &str, name: &str) -> Result<[f32; N], Box<dyn std::error::Error>> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析 --{name} 失败 ('{raw}'): {e}"))?;
+    if parts.len() != N {
+        return Err(format!("--{name} 需要 {N} 个逗号分隔数值，实际收到 {}: '{raw}'", parts.len()).into());
+    }
+    let mut out = [0.0f32; N];
+    out.copy_from_slice(&parts);
+    Ok(out)
+}
+
+fn parse_csv_u32<const N: usize>(raw: &str, name: &str) -> Result<[u32; N], Box<dyn std::error::Error>> {
+    let parts: Vec<u32> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<u32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析 --{name} 失败 ('{raw}'): {e}"))?;
+    if parts.len() != N {
+        return Err(format!("--{name} 需要 {N} 个逗号分隔正整数，实际收到 {}: '{raw}'", parts.len()).into());
+    }
+    let mut out = [0u32; N];
+    out.copy_from_slice(&parts);
+    Ok(out)
+}
+
+fn compile_regex_list(patterns: &[String], flag_name: &str) -> Result<Vec<Regex>, Box<dyn std::error::Error>> {
+    patterns
+        .iter()
+        .map(|p| Regex::new(p).map_err(|e| format!("--{flag_name} 正则 '{p}' 无效: {e}").into()))
+        .collect()
 }
 
 use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
@@ -221,6 +358,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
+    let crop_aabb = match args.crop_aabb.as_deref() {
+        Some(s) => {
+            let v = parse_csv_f32::<6>(s, "crop-aabb")?;
+            Some((
+                [v[0].min(v[3]), v[1].min(v[4]), v[2].min(v[5])],
+                [v[0].max(v[3]), v[1].max(v[4]), v[2].max(v[5])],
+            ))
+        }
+        None => None,
+    };
+    let filter_node_regexes = compile_regex_list(&args.filter_nodes, "filter-node")?;
+    let skip_node_regexes = compile_regex_list(&args.skip_nodes, "skip-node")?;
+    let skip_mesh_regexes = compile_regex_list(&args.skip_meshes, "skip-mesh")?;
+    let presimplify_rules: Vec<(Regex, f32)> = args
+        .presimplify_rules
+        .iter()
+        .map(|raw| -> Result<(Regex, f32), Box<dyn std::error::Error>> {
+            let (pat, ratio_str) = raw
+                .rsplit_once('=')
+                .ok_or_else(|| format!("--presimplify-rule 格式应为 REGEX=RATIO，实际为 '{raw}'"))?;
+            let re = Regex::new(pat.trim())
+                .map_err(|e| format!("--presimplify-rule 正则 '{pat}' 无效: {e}"))?;
+            let ratio: f32 = ratio_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("--presimplify-rule 比例 '{ratio_str}' 无效: {e}"))?;
+            Ok((re, ratio.clamp(0.01, 1.0)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let probe_res = match args.probe_res.as_deref() {
+        Some(s) => parse_csv_u32::<3>(s, "probe-res")?,
+        None => [24, 8, 24],
+    };
+    let probe_height_band = match args.probe_height_band.as_deref() {
+        Some(s) => Some(parse_csv_f32::<2>(s, "probe-height-band")?),
+        None => None,
+    };
+    let probe_config = ProbeBakeConfig {
+        enabled: vlm_config.enabled && !args.no_probes,
+        resolution: [probe_res[0].max(1), probe_res[1].max(1), probe_res[2].max(1)],
+        spp: args.probe_spp.max(8),
+        height_band: probe_height_band,
+        ..Default::default()
+    };
+
+    let sun_dir = match args.sun_dir.as_deref() {
+        Some(s) => Some(parse_csv_f32::<3>(s, "sun-dir")?),
+        None => None,
+    };
+    let sun_color = match args.sun_color.as_deref() {
+        Some(s) => Some(parse_csv_f32::<3>(s, "sun-color")?),
+        None => None,
+    };
+    let foliage_lod_dists = args.foliage_lod_dists.as_deref().map(|s| {
+        s.split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .collect::<Vec<_>>()
+    }).filter(|v| !v.is_empty());
+
     println!("=======================================================");
     println!("           Bevy Meshlet 离线预处理工具: makemeshlet     ");
     println!("=======================================================");
@@ -228,6 +426,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("量化因子: {} (精度: 1/2^{} cm)", args.quantization, args.quantization);
     if args.vlm_only {
         println!("模式: 仅烘焙 Virtual Lightmap (--vlm-only，跳过 Meshlet/LOD/AO/贴图导出)");
+    }
+    if let Some((cmin, cmax)) = crop_aabb {
+        println!(
+            "空间裁剪 --crop-aabb: [{:.1}, {:.1}, {:.1}] .. [{:.1}, {:.1}, {:.1}]",
+            cmin[0], cmin[1], cmin[2], cmax[0], cmax[1], cmax[2]
+        );
+    }
+    if args.resume {
+        println!("断点续传 --resume: ON (跳过已存在非空导出资产)");
     }
     if ao_config.is_active() {
         println!(
@@ -240,10 +447,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("静态顶点 AO: OFF");
     }
+    if args.max_prim_tris > 0 || args.proxy_max_tris > 0 {
+        println!(
+            "Meshlet 精度预算: detail max_prim_tris={}, proxy_max_tris={}",
+            args.max_prim_tris, args.proxy_max_tris
+        );
+    }
     if scene_mode {
         if vlm_config.enabled {
             println!(
-                "静态 Virtual Lightmap: ON (backend={}, GI={:.3}m/L{}/max={}, Shadow={:.3}m/L{}/max={}, samples={}, bounces={}, sun_angle={:.2}°/{}rays, sky_scale={:.2})",
+                "静态 Virtual Lightmap: ON (backend={}, GI={:.3}m/L{}/max={}, Shadow={:.3}m/L{}/max={}, samples={}, bounces={}, sun_angle={:.2}°/{}rays, sky_scale={:.2}, zone_size={:.1}m, vlm_max_tris={})",
                 if vlm_config.use_gpu {
                     "GPU 优先 (自动回退 CPU)"
                 } else {
@@ -259,8 +472,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 vlm_config.bounces,
                 vlm_config.sun_angle_deg,
                 vlm_config.sun_shadow_rays,
-                vlm_config.sky_scale
+                vlm_config.sky_scale,
+                args.zone_size,
+                args.vlm_max_tris,
             );
+            if probe_config.enabled {
+                println!(
+                    "一体化 3D Irradiance 探针: ON (res={:?}, spp={}, height_band={:?})",
+                    probe_config.resolution, probe_config.spp, probe_config.height_band
+                );
+            } else {
+                println!("一体化 3D Irradiance 探针: OFF (--no-probes)");
+            }
         } else {
             println!("静态 Virtual Lightmap: OFF (--no-vlm)");
         }
@@ -270,11 +493,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("输入文件不存在: {}", args.input.display()).into());
     }
 
-    // 1. 加载 glTF 文档与缓冲区
-    println!("\n[1/4] 正在解析 GLTF 文件...");
+    // 1. 流式解析 glTF JSON（严禁整包 gltf::import，按需切片解压 .bin / EXT_meshopt_compression）
+    println!("\n[1/4] 正在流式解析 GLTF JSON 结构...");
     let start_load = Instant::now();
-    let (document, buffers, images) = gltf::import(&args.input)?;
-    println!("      解析完成，耗时 {:.2}ms", start_load.elapsed().as_secs_f64() * 1000.0);
+    let streaming_gltf = StreamingGltf::open(&args.input)?;
+    println!("      JSON 解析完成，耗时 {:.2}ms", start_load.elapsed().as_secs_f64() * 1000.0);
 
     let input_dir = args.input.parent().unwrap_or_else(|| Path::new("."));
     let input_stem = args
@@ -283,6 +506,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.to_str())
         .unwrap_or("output");
 
+    if args.max_prim_tris > 0 || args.proxy_max_tris > 0 {
+        println!(
+            "Meshlet 精度预算: detail max_prim_tris={}, proxy_max_tris={}",
+            args.max_prim_tris, args.proxy_max_tris
+        );
+    }
     if scene_mode {
         let out_dir = args.output.clone().unwrap_or_else(|| input_dir.to_path_buf());
         let options = SceneExportOptions {
@@ -299,15 +528,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_batch_tris: args.max_batch_tris,
             auto_instance_min: args.auto_instance_min,
             ao: ao_config,
+            ao_max_tris: args.ao_max_tris,
             vlm: vlm_config,
+            probes: probe_config,
             lod_keep_blend: args.lod_keep_blend,
             vlm_only: args.vlm_only,
             foliage_meshlet: args.foliage_meshlet,
+            crop_aabb,
+            filter_node_regexes: &filter_node_regexes,
+            skip_node_regexes: &skip_node_regexes,
+            skip_mesh_regexes: &skip_mesh_regexes,
+            presimplify_ratio: args.presimplify_ratio.map(|r| r.clamp(0.01, 1.0)),
+            presimplify_rules: &presimplify_rules,
+            max_prim_tris: args.max_prim_tris,
+            proxy_max_tris: args.proxy_max_tris,
+            resume: args.resume,
+            zone_size: args.zone_size.max(0.0),
+            zone_overlap: args.zone_overlap.max(0.0),
+            vlm_max_tris: args.vlm_max_tris,
+            hdri_override: args.hdri.as_deref(),
+            hdri_strength: args.hdri_strength,
+            hdri_yaw: args.hdri_yaw,
+            sun_dir,
+            sun_color,
+            sun_illuminance: args.sun_illuminance,
+            foliage_lod_dists: foliage_lod_dists.as_deref(),
         };
-        return scene::run_scene_export(&document, &buffers, &images, &options);
+        return scene::run_scene_export(&streaming_gltf, &options);
     }
 
     // 计算总网格与图元数量
+    let document = &streaming_gltf.document;
     let total_meshes = document.meshes().count();
     let mut total_primitives = 0;
     for mesh in document.meshes() {
@@ -316,9 +567,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("      场景包含 {} 个 Mesh, 共 {} 个 Primitive", total_meshes, total_primitives);
 
     let mut processed_count = 0;
+    let mut mesh_cache = MeshViewCache::default();
 
     // 2. 遍历网格并预处理各个 Primitive
     for mesh in document.meshes() {
+        mesh_cache.clear();
         let mesh_name = mesh.name().unwrap_or("mesh");
         for (prim_idx, primitive) in mesh.primitives().enumerate() {
             println!("\n-------------------------------------------------------");
@@ -339,17 +592,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
-            let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
-
-            // 读取顶点坐标
-            let positions: Vec<[f32; 3]> = match reader.read_positions() {
-                Some(iter) => iter.collect(),
-                None => {
+            let raw = match streaming_gltf.read_primitive_geometry(&primitive, &mut mesh_cache) {
+                Ok(Some(geom)) => geom,
+                Ok(None) => {
                     eprintln!("  [跳过] 图元缺少 POSITION 坐标！");
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!("  [跳过] 流式解码图元失败: {err}");
                     continue;
                 }
             };
 
+            let positions = raw.positions;
             let vert_count = positions.len();
 
             // 计算包围盒尺寸
@@ -368,26 +623,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 size[0], size[1], size[2], min[0], min[1], min[2], max[0], max[1], max[2]
             );
 
-            // 读取法线
-            let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|iter| iter.collect());
-
-            // 读取 UV0（纹理贴图坐标）
-            let uvs: Vec<[f32; 2]> = reader
-                .read_tex_coords(0)
-                .map(|iter| iter.into_f32().collect())
-                .unwrap_or_else(|| {
-                    println!("  [警告] 图元未找到 TEXCOORD_0，自动填充默认 UV [0.0, 0.0]...");
-                    vec![[0.0, 0.0]; vert_count]
-                });
-
-            // 读取三角形索引
-            let indices: Vec<u32> = reader
-                .read_indices()
-                .map(|iter| iter.into_u32().collect())
-                .unwrap_or_else(|| {
-                    println!("  [警告] 图元未找到索引缓冲，自动生成顺序索引...");
-                    (0..vert_count as u32).collect()
-                });
+            let normals = raw.normals;
+            let uvs = raw.uvs;
+            let indices = raw.indices;
 
             let tri_count = indices.len() / 3;
             println!("  三角形数: {}", tri_count);

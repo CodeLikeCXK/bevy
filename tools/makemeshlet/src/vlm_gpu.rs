@@ -20,6 +20,8 @@ const BVH_LEAF_BIT: u32 = 0x8000_0000;
 const WORKGROUP_SIZE: u32 = 64;
 const DIRECT_CHUNK_TEXELS: u32 = 8192;
 const SHADOW_CHUNK_TEXELS: u32 = 16384;
+const PROBE_CHUNK_JOBS: u32 = 2048;
+const MAX_PROBE_SLICE_JOBS: usize = 65_536;
 const BOUNCE_CHUNK_TEXELS: u32 = 4096;
 const BOUNCE_SAMPLE_BATCH: u32 = 16;
 /// DX12 单 Storage Buffer (`ByteAddressBuffer`) 真实硬件描述符上限:
@@ -304,6 +306,8 @@ pub(crate) struct VlmGpuContext {
     bvh_buf: wgpu::Buffer,
     tris_0_buf: wgpu::Buffer,
     tris_1_buf: wgpu::Buffer,
+    tris_2_buf: wgpu::Buffer,
+    tris_3_buf: wgpu::Buffer,
     alpha_data_buf: wgpu::Buffer,
     direct_bgl: wgpu::BindGroupLayout,
     direct_pipeline: wgpu::ComputePipeline,
@@ -311,6 +315,8 @@ pub(crate) struct VlmGpuContext {
     bounce_pipeline: wgpu::ComputePipeline,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_pipeline: wgpu::ComputePipeline,
+    probe_bgl: wgpu::BindGroupLayout,
+    probe_pipeline: wgpu::ComputePipeline,
 }
 
 impl VlmGpuContext {
@@ -350,10 +356,17 @@ impl VlmGpuContext {
         }
 
         let adapter_limits = adapter.limits();
-        if adapter_limits.max_storage_buffers_per_shader_stage < 9 {
+        if adapter_limits.max_storage_buffers_per_shader_stage < 11 {
             return Err(format!(
-                "GPU `{}` 的 max_storage_buffers_per_shader_stage={} < 9，回退 CPU",
+                "GPU `{}` 的 max_storage_buffers_per_shader_stage={} < 11，回退 CPU",
                 adapter_info.name, adapter_limits.max_storage_buffers_per_shader_stage
+            ));
+        }
+        if bvh.tris.len() > TRIS_PER_BUFFER * 4 {
+            return Err(format!(
+                "场景 VLM 三角面数 ({}) 超出 4-Buffer GPU 上限 ({})",
+                bvh.tris.len(),
+                TRIS_PER_BUFFER * 4
             ));
         }
 
@@ -434,17 +447,20 @@ impl VlmGpuContext {
             true,
             &limits,
         )?;
-        let tris_0_slice = &gpu_tris[..gpu_tris.len().min(TRIS_PER_BUFFER)];
         let dummy_tri = [GpuTri::zeroed()];
-        let tris_1_slice = if gpu_tris.len() > TRIS_PER_BUFFER {
-            &gpu_tris[TRIS_PER_BUFFER..]
-        } else {
-            &dummy_tri
+        let tri_chunk = |slot: usize| -> &[GpuTri] {
+            let start = slot * TRIS_PER_BUFFER;
+            if gpu_tris.len() > start {
+                let end = (start + TRIS_PER_BUFFER).min(gpu_tris.len());
+                &gpu_tris[start..end]
+            } else {
+                &dummy_tri
+            }
         };
         let tris_0_buf = create_buffer_with_bytes(
             &device,
             "vlm_tris_0",
-            bytemuck::cast_slice(tris_0_slice),
+            bytemuck::cast_slice(tri_chunk(0)),
             wgpu::BufferUsages::STORAGE,
             true,
             &limits,
@@ -452,7 +468,23 @@ impl VlmGpuContext {
         let tris_1_buf = create_buffer_with_bytes(
             &device,
             "vlm_tris_1",
-            bytemuck::cast_slice(tris_1_slice),
+            bytemuck::cast_slice(tri_chunk(1)),
+            wgpu::BufferUsages::STORAGE,
+            true,
+            &limits,
+        )?;
+        let tris_2_buf = create_buffer_with_bytes(
+            &device,
+            "vlm_tris_2",
+            bytemuck::cast_slice(tri_chunk(2)),
+            wgpu::BufferUsages::STORAGE,
+            true,
+            &limits,
+        )?;
+        let tris_3_buf = create_buffer_with_bytes(
+            &device,
+            "vlm_tris_3",
+            bytemuck::cast_slice(tri_chunk(3)),
             wgpu::BufferUsages::STORAGE,
             true,
             &limits,
@@ -543,6 +575,8 @@ impl VlmGpuContext {
                 storage_entry(5, true),
                 storage_entry(9, true),
                 storage_entry(11, true),
+                storage_entry(13, true),
+                storage_entry(14, true),
             ],
         });
         let direct_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -572,6 +606,8 @@ impl VlmGpuContext {
                 storage_entry(8, true),
                 storage_entry(9, true),
                 storage_entry(11, true),
+                storage_entry(13, true),
+                storage_entry(14, true),
             ],
         });
         let bounce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -597,6 +633,8 @@ impl VlmGpuContext {
                 storage_entry(9, true),
                 storage_entry(10, false),
                 storage_entry(11, true),
+                storage_entry(13, true),
+                storage_entry(14, true),
             ],
         });
         let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -609,6 +647,36 @@ impl VlmGpuContext {
             layout: Some(&shadow_pl),
             module: &shader,
             entry_point: Some("bake_shadow_only_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let probe_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vlm_probe_bgl"),
+            entries: &[
+                uniform_entry,
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(6, true),
+                storage_entry(7, true),
+                storage_entry(8, true),
+                storage_entry(9, true),
+                storage_entry(11, true),
+                storage_entry(12, false),
+                storage_entry(13, true),
+                storage_entry(14, true),
+            ],
+        });
+        let probe_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vlm_probe_pl"),
+            bind_group_layouts: &[Some(&probe_bgl)],
+            immediate_size: 0,
+        });
+        let probe_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("vlm_probe_pipeline"),
+            layout: Some(&probe_pl),
+            module: &shader,
+            entry_point: Some("bake_probes_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -636,6 +704,8 @@ impl VlmGpuContext {
             bvh_buf,
             tris_0_buf,
             tris_1_buf,
+            tris_2_buf,
+            tris_3_buf,
             alpha_data_buf,
             direct_bgl,
             direct_pipeline,
@@ -643,6 +713,8 @@ impl VlmGpuContext {
             bounce_pipeline,
             shadow_bgl,
             shadow_pipeline,
+            probe_bgl,
+            probe_pipeline,
         })
     }
 
@@ -815,6 +887,14 @@ impl VlmGpuContext {
                     binding: 11,
                     resource: self.alpha_data_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: self.tris_2_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: self.tris_3_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -862,6 +942,14 @@ impl VlmGpuContext {
                     wgpu::BindGroupEntry {
                         binding: 11,
                         resource: self.alpha_data_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: self.tris_2_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: self.tris_3_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -1134,6 +1222,14 @@ impl VlmGpuContext {
                     binding: 11,
                     resource: self.alpha_data_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: self.tris_2_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: self.tris_3_buf.as_entire_binding(),
+                },
             ],
         });
         pop_error_scopes(validation_scope, oom_scope, "Shadow 流式缓冲初始化")?;
@@ -1278,5 +1374,222 @@ impl VlmGpuContext {
             t_shadow.elapsed().as_secs_f64()
         );
         Ok(total_active)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bake_irradiance_probes(
+        &self,
+        sky: &SkySampler,
+        tile_table: &[[u32; 2]],
+        table_mask: u32,
+        search_count: u32,
+        tile_list: &[TileData],
+        effective_texel_size: f32,
+        levels: u32,
+        spp: u32,
+        jobs: &mut [crate::probe_baker::GpuProbeJob],
+    ) -> Result<(), String> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+
+        let gpu_sky: Vec<[f32; 4]> = if sky.pixels.is_empty() {
+            vec![[0.0; 4]]
+        } else {
+            sky.pixels.iter().map(|p| [p[0], p[1], p[2], 0.0]).collect()
+        };
+
+        let tile_cache_host: Vec<[f32; 4]> = if tile_list.is_empty() {
+            vec![[0.0; 4]]
+        } else {
+            let mut out = Vec::with_capacity(tile_list.len() * 64);
+            for tile in tile_list {
+                for tx in tile.texels.iter() {
+                    if tx.filled || tx.weight > 0.0 {
+                        out.push([
+                            tx.sun_direct_over_pi[0] + tx.final_rgba[0],
+                            tx.sun_direct_over_pi[1] + tx.final_rgba[1],
+                            tx.sun_direct_over_pi[2] + tx.final_rgba[2],
+                            1.0,
+                        ]);
+                    } else {
+                        out.push([0.0; 4]);
+                    }
+                }
+            }
+            out
+        };
+
+        let table_slice: &[[u32; 2]] = if tile_table.is_empty() {
+            &[[0, 0]]
+        } else {
+            tile_table
+        };
+
+        let validation_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+
+        let sky_buf = create_buffer_with_bytes(
+            &self.device,
+            "vlm_probe_sky",
+            bytemuck::cast_slice(&gpu_sky),
+            wgpu::BufferUsages::STORAGE,
+            true,
+            &self.limits,
+        )?;
+        let table_buf = create_buffer_with_bytes(
+            &self.device,
+            "vlm_probe_tile_table",
+            bytemuck::cast_slice(table_slice),
+            wgpu::BufferUsages::STORAGE,
+            true,
+            &self.limits,
+        )?;
+        let tile_cache_buf = create_buffer_with_bytes(
+            &self.device,
+            "vlm_probe_tile_cache",
+            bytemuck::cast_slice(&tile_cache_host),
+            wgpu::BufferUsages::STORAGE,
+            true,
+            &self.limits,
+        )?;
+
+        let slice_cap = jobs.len().min(MAX_PROBE_SLICE_JOBS);
+        let slice_bytes = (slice_cap * std::mem::size_of::<crate::probe_baker::GpuProbeJob>()) as u64;
+        let probe_buf = create_zeroed_buffer(
+            &self.device,
+            "vlm_probe_jobs",
+            slice_bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            true,
+            &self.limits,
+        )?;
+        let readback_buf = create_zeroed_buffer(
+            &self.device,
+            "vlm_probe_readback",
+            slice_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            false,
+            &self.limits,
+        )?;
+
+        let probe_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vlm_probe_bg"),
+            layout: &self.probe_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.tris_0_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: sky_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: tile_cache_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: self.tris_1_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: self.alpha_data_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: probe_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: self.tris_2_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: self.tris_3_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut base_params = GpuBakeParams {
+            active_offset: 0,
+            active_count: 0,
+            sample_start: 0,
+            sample_batch_count: spp,
+            total_samples: spp,
+            bounce_salt: 0x51A7_BEEF,
+            sun_shadow_rays: 1,
+            local_light_count: 0,
+            table_mask,
+            search_count,
+            level_count: levels,
+            sky_width: sky.width,
+            sky_height: sky.height,
+            node_count: self.node_count,
+            local_light_clearance: 0.35,
+            local_light_radius: 0.15,
+            sun_dir_and_cos_cone: [0.0, 1.0, 0.0, 1.0],
+            sun_color_and_illuminance: [1.0, 1.0, 1.0, 0.0],
+            base_texel_size: effective_texel_size,
+            gi_scale: 1.0,
+            sky_yaw_rad: sky.yaw_rad,
+            sky_scale: sky.scale,
+            has_alpha_masks: u32::from(self.has_alpha_masks),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+
+        for job_slice in jobs.chunks_mut(slice_cap) {
+            self.queue
+                .write_buffer(&probe_buf, 0, bytemuck::cast_slice(job_slice));
+            let slice_len = job_slice.len() as u32;
+            let mut offset = 0u32;
+            while offset < slice_len {
+                let count = (slice_len - offset).min(PROBE_CHUNK_JOBS);
+                base_params.active_offset = offset;
+                base_params.active_count = count;
+                self.queue
+                    .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
+
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("vlm_probe_enc"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("vlm_probe_pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.probe_pipeline);
+                    pass.set_bind_group(0, &probe_bg, &[]);
+                    pass.dispatch_workgroups(count.div_ceil(WORKGROUP_SIZE), 1, 1);
+                }
+                self.queue.submit(Some(encoder.finish()));
+                self.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| format!("GPU 探针烘焙 Pass 同步失败: {e:?}"))?;
+                offset += count;
+            }
+
+            readback_gpu_slice(&self.device, &self.queue, &probe_buf, &readback_buf, job_slice)?;
+        }
+
+        pop_error_scopes(validation_scope, oom_scope, "Irradiance Probe Compute 与回读")?;
+        Ok(())
     }
 }

@@ -24,16 +24,18 @@ bevy_mesh = { path = "../../crates/bevy_mesh" }
 bevy_pbr = { path = "../../crates/bevy_pbr", features = ["meshlet", "meshlet_processor"] }
 bevy_asset = { path = "../../crates/bevy_asset" }
 bevy_math = { path = "../../crates/bevy_math" }
-bevy_tasks = { path = "../../crates/bevy_tasks" }
-gltf = { version = "1.4.0", default-features = false, features = ["names", "utils", "import", "KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_materials_ior", "KHR_materials_specular", "KHR_texture_transform", "extras"] }
+bevy_tasks = { path = "../../crates/bevy_tasks", features = ["multi_threaded"] }
+gltf = { version = "1.4.0", default-features = false, features = ["names", "utils", "import", "KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_materials_ior", "KHR_materials_specular", "KHR_texture_transform", "extras", "extensions"] }
 clap = { version = "4.0", features = ["derive"] }
 futures-io = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
-image = { version = "0.25.2", default-features = false, features = ["png", "hdr"] }
+image = { version = "0.25.2", default-features = false, features = ["png", "hdr", "jpeg"] }
 meshopt = "0.6.2"
 lz4_flex = { version = "0.13", default-features = false, features = ["frame"] }
 bytemuck = { version = "1", features = ["derive"] }
+ktx2 = "0.5.0"
+regex = "1"
 wgpu = { version = "30", default-features = false, features = ["wgsl", "dx12", "metal", "vulkan"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
 rfd = { version = "0.15", optional = true }

@@ -639,9 +639,19 @@ fn apply_pbr_lighting(
 
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u) {
+            var vlm_shadow_blend = 1.0f;
+            @if(VIRTUAL_LIGHTMAP) {
+                if (i == 0u && view_bindings::vlm_params.near_rt_shadow_fade.y > 0.0) {
+                    vlm_shadow_blend = smoothstep(
+                        view_bindings::vlm_params.near_rt_shadow_fade.x,
+                        view_bindings::vlm_params.near_rt_shadow_fade.y,
+                        -view_z,
+                    );
+                }
+            }
             var skip_rt_sun_shadow = false;
             @if(VIRTUAL_LIGHTMAP && !AO_DEBUG_VLM_SUN_SHADOW) {
-                if (i == 0u && vlm_coverage > 0.5 && vlm_sun_shadow <= 0.001) {
+                if (i == 0u && vlm_coverage > 0.5 && vlm_shadow_blend >= 0.999 && vlm_sun_shadow <= 0.001) {
                     shadow = 0.0;
                     skip_rt_sun_shadow = true;
                 }
@@ -655,7 +665,7 @@ fn apply_pbr_lighting(
             }
             @if(VIRTUAL_LIGHTMAP) {
                 if (i == 0u && vlm_coverage > 0.5) {
-                    shadow = min(shadow, vlm_sun_shadow);
+                    shadow = mix(shadow, min(shadow, vlm_sun_shadow), vlm_shadow_blend);
                 }
             }
         }

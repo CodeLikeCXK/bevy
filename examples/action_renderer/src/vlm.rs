@@ -7,13 +7,15 @@
 //!    - `[V]`：一键开关 Virtual Lightmap（实时对比画质与帧率）
 //!    - `[;]` / `[']`：实时微调 VLM 静态漫反射强度
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bevy::{
     asset::{io::Reader, AssetLoader, LoadContext, RenderAssetUsages},
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
+    light::{IrradianceVolume, LightProbe},
     pbr::VirtualLightmap,
     prelude::*,
     render::render_resource::{
@@ -22,6 +24,8 @@ use bevy::{
 };
 use lz4_flex::frame::FrameDecoder;
 use thiserror::Error;
+
+use crate::irradiance::IrradianceConfig;
 
 const VLM_FILE_MAGIC: &[u8; 8] = b"BVVLM001";
 const VLM_V1_HEADER_BYTES: usize = 48;
@@ -49,8 +53,10 @@ pub struct VirtualLightmapAsset {
     pub shadow_atlas_layers: u32,
     pub sun_dir_to_light: Vec3,
     pub tile_table: Arc<[[u32; 2]]>,
-    pub atlas_image: Handle<Image>,
-    pub shadow_atlas_image: Handle<Image>,
+    pub pending_atlas_image: Arc<Mutex<Option<Image>>>,
+    pub pending_shadow_atlas_image: Arc<Mutex<Option<Image>>>,
+    pub atlas_image: Arc<Mutex<Option<Handle<Image>>>>,
+    pub shadow_atlas_image: Arc<Mutex<Option<Handle<Image>>>>,
 }
 
 #[derive(Default, TypePath)]
@@ -77,7 +83,7 @@ impl AssetLoader for VirtualLightmapLoader {
         &self,
         reader: &mut dyn Reader,
         _settings: &(),
-        load_context: &mut LoadContext<'_>,
+        _load_context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
@@ -221,7 +227,6 @@ impl AssetLoader for VirtualLightmapLoader {
             RenderAssetUsages::RENDER_WORLD,
         );
         atlas_img.sampler = ImageSampler::Descriptor(sampler_desc.clone());
-        let atlas_handle = load_context.add_labeled_asset("atlas".to_string(), atlas_img);
 
         let mut shadow_img = Image::new(
             Extent3d {
@@ -239,8 +244,6 @@ impl AssetLoader for VirtualLightmapLoader {
             ..Default::default()
         });
         shadow_img.sampler = ImageSampler::Descriptor(sampler_desc);
-        let shadow_atlas_handle =
-            load_context.add_labeled_asset("shadow_atlas".to_string(), shadow_img);
 
         Ok(VirtualLightmapAsset {
             texel_size_min,
@@ -263,8 +266,10 @@ impl AssetLoader for VirtualLightmapLoader {
             shadow_atlas_layers,
             sun_dir_to_light,
             tile_table: tile_table_vec.into(),
-            atlas_image: atlas_handle,
-            shadow_atlas_image: shadow_atlas_handle,
+            pending_atlas_image: Arc::new(Mutex::new(Some(atlas_img))),
+            pending_shadow_atlas_image: Arc::new(Mutex::new(Some(shadow_img))),
+            atlas_image: Arc::new(Mutex::new(None)),
+            shadow_atlas_image: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -287,25 +292,40 @@ pub fn find_vlm_file_in_dir(scene_dir: &Path) -> Option<String> {
     None
 }
 
+#[derive(Clone, Debug)]
+pub struct ResolvedLightingZone {
+    pub id: String,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    pub vlm_asset_path: String,
+    pub irradiance_asset_path: Option<String>,
+    pub irradiance_bounds_min: Option<Vec3>,
+    pub irradiance_bounds_max: Option<Vec3>,
+}
+
 #[derive(Resource, Clone)]
 pub struct VlmConfig {
     pub asset_path: Option<String>,
+    pub zones: Vec<ResolvedLightingZone>,
     pub enabled: bool,
     pub intensity: f32,
     pub sun_shadow_strength: f32,
     pub direction_blend: f32,
     pub level0_max_distance: f32,
+    pub near_rt_shadow_fade: Vec2,
 }
 
 impl Default for VlmConfig {
     fn default() -> Self {
         Self {
             asset_path: None,
+            zones: Vec::new(),
             enabled: true,
             intensity: 1.0,
             sun_shadow_strength: 1.0,
-            direction_blend: 0.80,
-            level0_max_distance: 18.0,
+            direction_blend: 0.72,
+            level0_max_distance: 15.0,
+            near_rt_shadow_fade: Vec2::ZERO,
         }
     }
 }
@@ -313,6 +333,7 @@ impl Default for VlmConfig {
 #[derive(Resource, Clone, Default)]
 pub struct VlmStatus {
     pub loaded: bool,
+    pub uploading: bool,
     pub enabled: bool,
     pub used_tiles: u32,
     pub atlas_size: UVec2,
@@ -321,11 +342,39 @@ pub struct VlmStatus {
     pub shadow_texel_size_cm: f32,
     pub shadow_atlas_layers: u32,
     pub intensity: f32,
+    pub active_zone_id: Option<String>,
+    pub zone_count: usize,
+}
+
+#[derive(Default)]
+enum VlmUploadStage {
+    #[default]
+    Idle,
+    PrepareDrain {
+        handle: Handle<VirtualLightmapAsset>,
+        wait_frames: u8,
+    },
+    GiUploaded {
+        handle: Handle<VirtualLightmapAsset>,
+        atlas_handle: Handle<Image>,
+        wait_frames: u8,
+    },
+    ShadowUploaded {
+        handle: Handle<VirtualLightmapAsset>,
+        atlas_handle: Handle<Image>,
+        shadow_atlas_handle: Handle<Image>,
+        wait_frames: u8,
+    },
 }
 
 #[derive(Resource, Default)]
 struct VlmRuntime {
     handle: Option<Handle<VirtualLightmapAsset>>,
+    pending_handle: Option<Handle<VirtualLightmapAsset>>,
+    pending_zone_id: Option<String>,
+    active_zone_idx: Option<usize>,
+    spawned_probe_zones: HashMap<usize, Entity>,
+    upload_stage: VlmUploadStage,
     applied: bool,
     revision: u64,
 }
@@ -341,7 +390,13 @@ impl Plugin for VlmScenePlugin {
             .add_systems(Startup, load_vlm_asset)
             .add_systems(
                 Update,
-                (activate_vlm_when_ready, toggle_vlm, adjust_vlm_intensity),
+                (
+                    update_zone_lighting,
+                    activate_vlm_when_ready,
+                    toggle_vlm,
+                    adjust_vlm_intensity,
+                )
+                    .chain(),
             );
     }
 }
@@ -352,11 +407,149 @@ fn load_vlm_asset(
     mut runtime: ResMut<VlmRuntime>,
     mut status: ResMut<VlmStatus>,
 ) {
-    status.enabled = config.enabled && config.asset_path.is_some();
+    status.zone_count = config.zones.len();
+    status.enabled = config.enabled && (config.asset_path.is_some() || !config.zones.is_empty());
     status.intensity = config.intensity;
-    if let Some(ref path) = config.asset_path {
+    if config.zones.is_empty()
+        && let Some(ref path) = config.asset_path
+    {
         info!("正在异步加载预构建 Virtual Lightmap: {path}");
-        runtime.handle = Some(asset_server.load(path));
+        let h = asset_server.load(path);
+        runtime.handle = Some(h.clone());
+        runtime.pending_handle = Some(h);
+        runtime.pending_zone_id = None;
+        runtime.applied = false;
+    }
+}
+
+#[inline]
+fn zone_xz_distance(cam: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
+    let cx = cam.x.clamp(bmin.x, bmax.x);
+    let cz = cam.z.clamp(bmin.z, bmax.z);
+    let dx = cam.x - cx;
+    let dz = cam.z - cz;
+    (dx * dx + dz * dz).sqrt()
+}
+
+fn update_zone_lighting(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    config: Res<VlmConfig>,
+    irradiance_config: Res<IrradianceConfig>,
+    mut runtime: ResMut<VlmRuntime>,
+    camera_query: Query<&GlobalTransform, With<Camera3d>>,
+) {
+    if config.zones.is_empty() || !config.enabled {
+        return;
+    }
+
+    let cam_pos = camera_query
+        .iter()
+        .next()
+        .map(|tf| tf.translation())
+        .unwrap_or(Vec3::ZERO);
+
+    const ZONE_HYSTERESIS_M: f32 = 3.0;
+    let mut target_idx = None;
+    if let Some(cur_idx) = runtime.active_zone_idx
+        && let Some(cur) = config.zones.get(cur_idx)
+        && cam_pos.x >= cur.bounds_min.x - ZONE_HYSTERESIS_M
+        && cam_pos.x <= cur.bounds_max.x + ZONE_HYSTERESIS_M
+        && cam_pos.z >= cur.bounds_min.z - ZONE_HYSTERESIS_M
+        && cam_pos.z <= cur.bounds_max.z + ZONE_HYSTERESIS_M
+    {
+        target_idx = Some(cur_idx);
+    }
+
+    let chosen_idx = target_idx.unwrap_or_else(|| {
+        config
+            .zones
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                zone_xz_distance(cam_pos, a.bounds_min, a.bounds_max)
+                    .total_cmp(&zone_xz_distance(cam_pos, b.bounds_min, b.bounds_max))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    });
+
+    if Some(chosen_idx) == runtime.active_zone_idx {
+        return;
+    }
+
+    let zone = &config.zones[chosen_idx];
+    info!("切换光照分区 Zone -> '{}' ({})", zone.id, zone.vlm_asset_path);
+    runtime.active_zone_idx = Some(chosen_idx);
+    runtime.pending_handle = Some(asset_server.load(&zone.vlm_asset_path));
+    runtime.pending_zone_id = Some(zone.id.clone());
+    runtime.upload_stage = VlmUploadStage::Idle;
+    runtime.applied = false;
+
+    // 保留激活 Zone 与最近最多 4 个邻区（共 <= 5 个）IrradianceVolume 以平滑混合动态角色光照
+    let mut ranked: Vec<(usize, f32)> = config
+        .zones
+        .iter()
+        .enumerate()
+        .filter(|(_, z)| {
+            z.irradiance_asset_path.is_some()
+                && z.irradiance_bounds_min.is_some()
+                && z.irradiance_bounds_max.is_some()
+        })
+        .map(|(i, z)| {
+            let d = if i == chosen_idx {
+                -1.0
+            } else {
+                zone_xz_distance(cam_pos, z.bounds_min, z.bounds_max)
+            };
+            (i, d)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+    ranked.truncate(5);
+
+    let keep_indices: Vec<usize> = ranked.iter().map(|(i, _)| *i).collect();
+    runtime.spawned_probe_zones.retain(|idx, entity| {
+        if keep_indices.contains(idx) {
+            true
+        } else {
+            commands.entity(*entity).despawn();
+            false
+        }
+    });
+
+    let irr_intensity = if irradiance_config.enabled {
+        irradiance_config.intensity
+    } else {
+        0.0
+    };
+    for idx in keep_indices {
+        if runtime.spawned_probe_zones.contains_key(&idx) {
+            continue;
+        }
+        let z = &config.zones[idx];
+        let (Some(path), Some(bmin), Some(bmax)) = (
+            z.irradiance_asset_path.as_ref(),
+            z.irradiance_bounds_min,
+            z.irradiance_bounds_max,
+        ) else {
+            continue;
+        };
+        let tf = Transform::from_translation((bmin + bmax) * 0.5)
+            .with_scale((bmax - bmin).max(Vec3::splat(0.1)));
+        let entity = commands
+            .spawn((
+                Name::new(format!("ZoneProbe:{}", z.id)),
+                tf,
+                LightProbe::default(),
+                IrradianceVolume {
+                    voxels: asset_server.load(path),
+                    intensity: irr_intensity,
+                    affects_lightmapped_meshes: false,
+                },
+            ))
+            .id();
+        runtime.spawned_probe_zones.insert(idx, entity);
     }
 }
 
@@ -366,76 +559,207 @@ fn activate_vlm_when_ready(
     mut runtime: ResMut<VlmRuntime>,
     mut status: ResMut<VlmStatus>,
     vlm_assets: Res<Assets<VirtualLightmapAsset>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     if runtime.applied {
+        status.uploading = false;
         return;
     }
-    let Some(ref handle) = runtime.handle else {
+    let Some(target_handle) = runtime.pending_handle.clone().or_else(|| runtime.handle.clone()) else {
+        status.uploading = false;
         return;
     };
-    let Some(asset) = vlm_assets.get(handle) else {
-        return;
-    };
 
-    runtime.revision += 1;
-    let resource = VirtualLightmap {
-        enabled: config.enabled,
-        intensity: config.intensity,
-        sun_shadow_strength: config.sun_shadow_strength,
-        direction_blend: config.direction_blend,
-        level0_max_distance: config.level0_max_distance,
-        texel_size_min: asset.texel_size_min,
-        level_count: asset.level_count,
-        table_capacity: asset.table_capacity,
-        used_tile_count: asset.used_tile_count,
-        search_count: asset.search_count,
-        tiles_per_row: asset.tiles_per_row,
-        atlas_width: asset.atlas_width,
-        atlas_height: asset.atlas_height,
-        shadow_texel_size_min: asset.shadow_texel_size_min,
-        shadow_level_count: asset.shadow_level_count,
-        shadow_table_capacity: asset.shadow_table_capacity,
-        shadow_used_tile_count: asset.shadow_used_tile_count,
-        shadow_search_count: asset.shadow_search_count,
-        shadow_tiles_per_row: asset.shadow_tiles_per_row,
-        shadow_tiles_per_layer: asset.shadow_tiles_per_layer,
-        shadow_atlas_width: asset.shadow_atlas_width,
-        shadow_atlas_height: asset.shadow_atlas_height,
-        shadow_atlas_layers: asset.shadow_atlas_layers,
-        sun_dir_to_light: asset.sun_dir_to_light,
-        tile_table: Arc::clone(&asset.tile_table),
-        atlas_image: asset.atlas_image.clone(),
-        shadow_atlas_image: asset.shadow_atlas_image.clone(),
-        revision: runtime.revision,
-    };
+    let stage = std::mem::take(&mut runtime.upload_stage);
+    match stage {
+        VlmUploadStage::Idle => {
+            if vlm_assets.get(&target_handle).is_none() {
+                return;
+            }
+            status.uploading = true;
+            runtime.upload_stage = VlmUploadStage::PrepareDrain {
+                handle: target_handle,
+                wait_frames: 2,
+            };
+        }
+        VlmUploadStage::PrepareDrain {
+            handle,
+            wait_frames,
+        } => {
+            if handle != target_handle {
+                status.uploading = false;
+                return;
+            }
+            if wait_frames > 0 {
+                status.uploading = true;
+                runtime.upload_stage = VlmUploadStage::PrepareDrain {
+                    handle,
+                    wait_frames: wait_frames - 1,
+                };
+                return;
+            }
+            let Some(asset) = vlm_assets.get(&handle) else {
+                status.uploading = false;
+                return;
+            };
+            let atlas_handle = {
+                let mut cached = asset.atlas_image.lock().unwrap();
+                if let Some(ref h) = *cached {
+                    h.clone()
+                } else {
+                    let Some(atlas_img) = asset.pending_atlas_image.lock().unwrap().take() else {
+                        return;
+                    };
+                    let h = images.add(atlas_img);
+                    *cached = Some(h.clone());
+                    h
+                }
+            };
+            status.uploading = true;
+            runtime.upload_stage = VlmUploadStage::GiUploaded {
+                handle,
+                atlas_handle,
+                wait_frames: 4,
+            };
+        }
+        VlmUploadStage::GiUploaded {
+            handle,
+            atlas_handle,
+            wait_frames,
+        } => {
+            if handle != target_handle {
+                status.uploading = false;
+                return;
+            }
+            if wait_frames > 0 {
+                status.uploading = true;
+                runtime.upload_stage = VlmUploadStage::GiUploaded {
+                    handle,
+                    atlas_handle,
+                    wait_frames: wait_frames - 1,
+                };
+                return;
+            }
+            let Some(asset) = vlm_assets.get(&handle) else {
+                status.uploading = true;
+                runtime.upload_stage = VlmUploadStage::GiUploaded {
+                    handle,
+                    atlas_handle,
+                    wait_frames: 0,
+                };
+                return;
+            };
+            let shadow_atlas_handle = {
+                let mut cached = asset.shadow_atlas_image.lock().unwrap();
+                if let Some(ref h) = *cached {
+                    h.clone()
+                } else {
+                    let Some(shadow_img) = asset.pending_shadow_atlas_image.lock().unwrap().take() else {
+                        return;
+                    };
+                    let h = images.add(shadow_img);
+                    *cached = Some(h.clone());
+                    h
+                }
+            };
+            status.uploading = true;
+            runtime.upload_stage = VlmUploadStage::ShadowUploaded {
+                handle,
+                atlas_handle,
+                shadow_atlas_handle,
+                wait_frames: 4,
+            };
+        }
+        VlmUploadStage::ShadowUploaded {
+            handle,
+            atlas_handle,
+            shadow_atlas_handle,
+            wait_frames,
+        } => {
+            if handle != target_handle {
+                status.uploading = false;
+                return;
+            }
+            if wait_frames > 0 {
+                status.uploading = true;
+                runtime.upload_stage = VlmUploadStage::ShadowUploaded {
+                    handle,
+                    atlas_handle,
+                    shadow_atlas_handle,
+                    wait_frames: wait_frames - 1,
+                };
+                return;
+            }
+            let Some(asset) = vlm_assets.get(&handle) else {
+                return;
+            };
 
-    info!(
-        "Virtual Lightmap 就绪: GI {} 砖块 (表长={}, Atlas {}x{}, Level0={:.1}cm, levels={}) | Shadow {} 砖块 ({}x{}x{}L, Level0={:.1}cm)",
-        asset.used_tile_count,
-        asset.table_capacity,
-        asset.atlas_width,
-        asset.atlas_height,
-        asset.texel_size_min * 100.0,
-        asset.level_count,
-        asset.shadow_used_tile_count,
-        asset.shadow_atlas_width,
-        asset.shadow_atlas_height,
-        asset.shadow_atlas_layers,
-        asset.shadow_texel_size_min * 100.0,
-    );
+            runtime.handle = Some(handle);
+            runtime.revision += 1;
+            let resource = VirtualLightmap {
+                enabled: config.enabled,
+                intensity: config.intensity,
+                sun_shadow_strength: config.sun_shadow_strength,
+                direction_blend: config.direction_blend,
+                level0_max_distance: config.level0_max_distance,
+                texel_size_min: asset.texel_size_min,
+                level_count: asset.level_count,
+                table_capacity: asset.table_capacity,
+                used_tile_count: asset.used_tile_count,
+                search_count: asset.search_count,
+                tiles_per_row: asset.tiles_per_row,
+                atlas_width: asset.atlas_width,
+                atlas_height: asset.atlas_height,
+                shadow_texel_size_min: asset.shadow_texel_size_min,
+                shadow_level_count: asset.shadow_level_count,
+                shadow_table_capacity: asset.shadow_table_capacity,
+                shadow_used_tile_count: asset.shadow_used_tile_count,
+                shadow_search_count: asset.shadow_search_count,
+                shadow_tiles_per_row: asset.shadow_tiles_per_row,
+                shadow_tiles_per_layer: asset.shadow_tiles_per_layer,
+                shadow_atlas_width: asset.shadow_atlas_width,
+                shadow_atlas_height: asset.shadow_atlas_height,
+                shadow_atlas_layers: asset.shadow_atlas_layers,
+                sun_dir_to_light: asset.sun_dir_to_light,
+                tile_table: Arc::clone(&asset.tile_table),
+                atlas_image: atlas_handle,
+                shadow_atlas_image: shadow_atlas_handle,
+                revision: runtime.revision,
+                near_rt_shadow_fade: config.near_rt_shadow_fade,
+            };
 
-    status.loaded = true;
-    status.enabled = config.enabled;
-    status.used_tiles = asset.used_tile_count;
-    status.atlas_size = UVec2::new(asset.atlas_width, asset.atlas_height);
-    status.texel_size_cm = asset.texel_size_min * 100.0;
-    status.shadow_used_tiles = asset.shadow_used_tile_count;
-    status.shadow_texel_size_cm = asset.shadow_texel_size_min * 100.0;
-    status.shadow_atlas_layers = asset.shadow_atlas_layers;
-    status.intensity = config.intensity;
+            info!(
+                "Virtual Lightmap 就绪: GI {} 砖块 (表长={}, Atlas {}x{}, Level0={:.1}cm, levels={}) | Shadow {} 砖块 ({}x{}x{}L, Level0={:.1}cm)",
+                asset.used_tile_count,
+                asset.table_capacity,
+                asset.atlas_width,
+                asset.atlas_height,
+                asset.texel_size_min * 100.0,
+                asset.level_count,
+                asset.shadow_used_tile_count,
+                asset.shadow_atlas_width,
+                asset.shadow_atlas_height,
+                asset.shadow_atlas_layers,
+                asset.shadow_texel_size_min * 100.0,
+            );
 
-    commands.insert_resource(resource);
-    runtime.applied = true;
+            status.loaded = true;
+            status.uploading = false;
+            status.enabled = config.enabled;
+            status.used_tiles = asset.used_tile_count;
+            status.atlas_size = UVec2::new(asset.atlas_width, asset.atlas_height);
+            status.texel_size_cm = asset.texel_size_min * 100.0;
+            status.shadow_used_tiles = asset.shadow_used_tile_count;
+            status.shadow_texel_size_cm = asset.shadow_texel_size_min * 100.0;
+            status.shadow_atlas_layers = asset.shadow_atlas_layers;
+            status.intensity = config.intensity;
+            status.active_zone_id = runtime.pending_zone_id.clone();
+            status.zone_count = config.zones.len();
+
+            commands.insert_resource(resource);
+            runtime.applied = true;
+        }
+    }
 }
 
 fn toggle_vlm(

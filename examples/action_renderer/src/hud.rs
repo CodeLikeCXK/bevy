@@ -24,11 +24,13 @@ use bevy::{
 
 use crate::{
     irradiance::IrradianceConfig,
-    scene_loader::MeshletSceneConfig,
+    scene_loader::{ChunkMaterialPool, MeshletSceneConfig},
     skybox::{SkyboxConfig, SkyboxStatus},
-    streaming::{Mesh3dLodTris, SceneChunk},
+    streaming::{
+        CameraMotionState, DetailBudgetTracker, Mesh3dLodTris, MeshletBudgetTracker, SceneChunk,
+    },
     vlm::VlmStatus,
-    RenderResolutionConfig,
+    AutoMeshletLod, RenderResolutionConfig,
 };
 
 #[derive(Component)]
@@ -39,6 +41,9 @@ struct HudText;
 
 #[derive(Resource)]
 struct HudRefreshTimer(Timer);
+
+#[derive(Resource)]
+struct AutoLodTimer(Timer);
 
 /// 在 MeshletMesh 被 `MeshletMeshManager::queue_upload_if_needed` 从 `Assets<MeshletMesh>` 移走前，
 /// 提前缓存每份资产的 `(meshlet_count, total_triangle_count)`，供 HUD 准确统计。
@@ -54,6 +59,10 @@ impl Plugin for HudPlugin {
                 0.2,
                 TimerMode::Repeating,
             )))
+            .insert_resource(AutoLodTimer(Timer::from_seconds(
+                0.35,
+                TimerMode::Repeating,
+            )))
             .add_systems(Startup, spawn_hud)
             .add_systems(
                 Update,
@@ -61,7 +70,9 @@ impl Plugin for HudPlugin {
                     cache_meshlet_asset_stats,
                     toggle_hud_visibility,
                     cycle_ao_debug_view,
+                    toggle_auto_meshlet_lod,
                     adjust_meshlet_lod_error,
+                    update_auto_meshlet_lod,
                     update_hud_text,
                 )
                     .chain(),
@@ -112,9 +123,10 @@ fn spawn_hud(mut commands: Commands) {
             HudRoot,
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Px(10.0),
-                right: Val::Px(10.0),
-                padding: UiRect::axes(Val::Px(36.0), Val::Px(24.0)),
+                top: Val::Px(8.0),
+                left: Val::Px(8.0),
+                max_width: Val::Percent(97.0),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
                 ..default()
             },
             BackgroundColor(Color::srgba(0.05, 0.06, 0.09, 0.78)),
@@ -124,7 +136,7 @@ fn spawn_hud(mut commands: Commands) {
             parent.spawn((
                 HudText,
                 Text::new("Initializing stats..."),
-                TextFont::from_font_size(28.0),
+                TextFont::from_font_size(14.0),
                 TextColor(Color::srgb(0.92, 0.96, 1.0)),
             ));
         });
@@ -162,15 +174,47 @@ fn cycle_ao_debug_view(
     timer.0.set_elapsed(duration);
 }
 
+fn toggle_auto_meshlet_lod(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut auto_lod: ResMut<AutoMeshletLod>,
+    mut lod_settings: ResMut<MeshletLodSettings>,
+    mut hud_timer: ResMut<HudRefreshTimer>,
+) {
+    if !keys.just_pressed(KeyCode::KeyL) {
+        return;
+    }
+    auto_lod.enabled = !auto_lod.enabled;
+    if !auto_lod.enabled {
+        auto_lod.current_scale = 1.0;
+        lod_settings.error_threshold = auto_lod.base_near_error;
+        lod_settings.far_error_threshold = if auto_lod.base_far_error > auto_lod.base_near_error + 0.001 {
+            Some(auto_lod.base_far_error)
+        } else {
+            None
+        };
+    }
+    info!(
+        "自动 Meshlet LOD 精度调节: {}",
+        if auto_lod.enabled { "ON" } else { "OFF" }
+    );
+    let d = hud_timer.0.duration();
+    hud_timer.0.set_elapsed(d);
+}
+
 fn adjust_meshlet_lod_error(
     keys: Res<ButtonInput<KeyCode>>,
     mut timer: ResMut<HudRefreshTimer>,
+    mut auto_lod: ResMut<AutoMeshletLod>,
     mut lod_settings: ResMut<MeshletLodSettings>,
 ) {
     let down = keys.just_pressed(KeyCode::Comma);
     let up = keys.just_pressed(KeyCode::Period);
     if !down && !up {
         return;
+    }
+    if auto_lod.enabled {
+        auto_lod.enabled = false;
+        info!("已切换为手动调节 Meshlet LOD 阈值，AutoLOD 已关闭（按 [L] 可重新开启）");
     }
 
     let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -218,6 +262,57 @@ fn adjust_meshlet_lod_error(
     timer.0.set_elapsed(duration);
 }
 
+fn update_auto_meshlet_lod(
+    time: Res<Time>,
+    mut timer: ResMut<AutoLodTimer>,
+    diagnostics: Res<DiagnosticsStore>,
+    vlm_status: Res<VlmStatus>,
+    motion: Res<CameraMotionState>,
+    mut auto_lod: ResMut<AutoMeshletLod>,
+    mut lod_settings: ResMut<MeshletLodSettings>,
+) {
+    if !auto_lod.enabled || vlm_status.uploading {
+        return;
+    }
+
+    // 视角甩头/高速移动瞬时动态放宽，停稳 ~0.25s 内迅速收紧回近景高精阈值
+    let target_boost = 1.0
+        + ((motion.angular_vel_dps - 70.0) / 140.0).clamp(0.0, 1.0)
+        + ((motion.speed_mps - 7.0) / 14.0).clamp(0.0, 0.6);
+    let boost_rate = if target_boost > auto_lod.motion_boost {
+        12.0
+    } else {
+        4.0
+    };
+    let alpha = (time.delta_secs() * boost_rate).clamp(0.02, 1.0);
+    auto_lod.motion_boost += (target_boost - auto_lod.motion_boost) * alpha;
+
+    if timer.0.tick(time.delta()).just_finished()
+        && let Some(frame_ms_f64) = diagnostics
+            .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+            .and_then(|d| d.smoothed().or_else(|| d.value()))
+    {
+        let frame_ms = frame_ms_f64 as f32;
+        if (0.5..=250.0).contains(&frame_ms) {
+            let target_ms = 1000.0 / auto_lod.target_fps.max(24.0);
+            if frame_ms > target_ms * 1.06 {
+                auto_lod.current_scale = (auto_lod.current_scale * 1.15).min(4.0);
+            } else if frame_ms < target_ms * 0.86 {
+                auto_lod.current_scale = (auto_lod.current_scale * 0.92).max(1.0);
+            }
+        }
+    }
+
+    let effective_scale = (auto_lod.current_scale * auto_lod.motion_boost).clamp(1.0, 4.5);
+    let near_scale = 1.0 + (effective_scale - 1.0) * 0.45;
+    let near_err = (auto_lod.base_near_error * near_scale)
+        .clamp(0.25, auto_lod.max_near_error);
+    let far_err = (auto_lod.base_far_error * effective_scale)
+        .clamp(near_err + 0.4, auto_lod.max_far_error);
+    lod_settings.error_threshold = (near_err * 100.0).round() / 100.0;
+    lod_settings.far_error_threshold = Some((far_err * 100.0).round() / 100.0);
+}
+
 fn format_compact_count(count: usize) -> String {
     if count >= 1_000_000 {
         format!("{:.2}M", count as f64 / 1_000_000.0)
@@ -254,24 +349,45 @@ struct HudGeometryQueries<'w, 's> {
     >,
 }
 
+#[derive(SystemParam)]
+struct HudStatusParams<'w> {
+    resolution_cfg: Res<'w, RenderResolutionConfig>,
+    scene_config: Res<'w, MeshletSceneConfig>,
+    lod_settings: Res<'w, MeshletLodSettings>,
+    auto_lod: Res<'w, AutoMeshletLod>,
+    shadow_map: Res<'w, DirectionalLightShadowMap>,
+    irradiance_config: Res<'w, IrradianceConfig>,
+    material_pool: Res<'w, ChunkMaterialPool>,
+    budget: Res<'w, MeshletBudgetTracker>,
+    detail_budget: Res<'w, DetailBudgetTracker>,
+    vlm_status: Res<'w, VlmStatus>,
+    skybox_config: Res<'w, SkyboxConfig>,
+    skybox_status: Res<'w, SkyboxStatus>,
+}
+
 fn update_hud_text(
     time: Res<Time>,
     mut timer: ResMut<HudRefreshTimer>,
     diagnostics: Res<DiagnosticsStore>,
-    resolution_cfg: Res<RenderResolutionConfig>,
-    scene_config: Res<MeshletSceneConfig>,
-    lod_settings: Res<MeshletLodSettings>,
-    shadow_map: Res<DirectionalLightShadowMap>,
-    irradiance_config: Res<IrradianceConfig>,
-    vlm_status: Res<VlmStatus>,
-    skybox_config: Res<SkyboxConfig>,
-    skybox_status: Res<SkyboxStatus>,
+    status: HudStatusParams,
     stats_cache: Res<MeshletAssetStatsCache>,
     lights: HudLightQueries,
     geom: HudGeometryQueries,
     root_query: Query<&Visibility, With<HudRoot>>,
     mut hud_text: Query<&mut Text, With<HudText>>,
 ) {
+    let resolution_cfg = &status.resolution_cfg;
+    let scene_config = &status.scene_config;
+    let lod_settings = &status.lod_settings;
+    let auto_lod = &status.auto_lod;
+    let shadow_map = &status.shadow_map;
+    let irradiance_config = &status.irradiance_config;
+    let material_pool = &status.material_pool;
+    let budget = &status.budget;
+    let detail_budget = &status.detail_budget;
+    let vlm_status = &status.vlm_status;
+    let skybox_config = &status.skybox_config;
+    let skybox_status = &status.skybox_status;
     // 面板隐藏时跳过统计计算，零额外开销
     if root_query
         .iter()
@@ -337,9 +453,9 @@ fn update_hud_text(
         }
     }
     let gi_state = if lights.gi_volumes.is_empty() {
-        format!("OFF ({:.0})", irradiance_config.intensity)
+        format!("OFF ({:.2})", irradiance_config.intensity)
     } else {
-        format!("ON ({:.0})", irradiance_config.intensity)
+        format!("ON ({:.2}, {}v)", irradiance_config.intensity, lights.gi_volumes.iter().count())
     };
 
     // 4. Chunk 流送与 Meshlet 统计
@@ -411,10 +527,14 @@ fn update_hud_text(
         )
     };
 
+    let zone_tag = match (&vlm_status.active_zone_id, vlm_status.zone_count) {
+        (Some(id), n) if n > 0 => format!(" | Zone {id} ({n})"),
+        _ => String::new(),
+    };
     let vlm_state = if vlm_status.loaded {
         if vlm_status.shadow_used_tiles > 0 {
             format!(
-                "{} (GI {} {:.0}cm | Shd {} {:.1}cm {}L, {:.2}x)",
+                "{} (GI {} {:.0}cm | Shd {} {:.1}cm {}L, {:.2}x){zone_tag}",
                 if vlm_status.enabled { "ON" } else { "OFF" },
                 format_compact_count(vlm_status.used_tiles as usize),
                 vlm_status.texel_size_cm,
@@ -425,7 +545,7 @@ fn update_hud_text(
             )
         } else {
             format!(
-                "{} ({} tiles, {}x{}, {:.0}cm, {:.2}x)",
+                "{} ({} tiles, {}x{}, {:.0}cm, {:.2}x){zone_tag}",
                 if vlm_status.enabled { "ON" } else { "OFF" },
                 format_compact_count(vlm_status.used_tiles as usize),
                 vlm_status.atlas_size.x,
@@ -491,13 +611,39 @@ fn update_hud_text(
         format!("LOD: {:.2}px", lod_params[0])
     };
 
+    let budget_tag = if detail_budget.total_tier_entities > 0 {
+        format!(
+            " | Base: {:.0}/{:.0}MB | Detail: {}/{} ({:.0}/{:.0}MB)",
+            budget.resident_bytes as f64 / (1024.0 * 1024.0),
+            budget.budget_bytes as f64 / (1024.0 * 1024.0),
+            detail_budget.active_detail_entities,
+            detail_budget.total_tier_entities,
+            detail_budget.resident_bytes as f64 / (1024.0 * 1024.0),
+            detail_budget.budget_bytes as f64 / (1024.0 * 1024.0),
+        )
+    } else if budget.budget_bytes > 0 {
+        format!(
+            " | Budget: {:.0}/{:.0} MB",
+            budget.resident_bytes as f64 / (1024.0 * 1024.0),
+            budget.budget_bytes as f64 / (1024.0 * 1024.0),
+        )
+    } else {
+        String::new()
+    };
+
+    let auto_lod_tag = if auto_lod.enabled {
+        format!("AutoLOD: ON ({:.0}fps)", auto_lod.target_fps)
+    } else {
+        "AutoLOD: OFF".to_string()
+    };
+
     text.0 = format!(
         "FPS: {:.1} (avg {:.1}) | Frame: {:.1} ms | Res: {} | View: {}\n\
          {} | VLM: {}\n\
          Lights: Dir {} (Shadow {}) | Local {}/{} | GI: {} | Sky: {}\n\
-         Chunks: {}/{} | Meshlet: {} inst, {} clusters ({} pool tris) | {}\n\
+         Chunks: {}/{} | Mats: {}/{} ({} tex) | Meshlet: {} inst, {} clusters ({} pool tris){} | {} | {}\n\
          Mesh3d LOD: {}/{} visible ({} tris) | Total Pool Tris: {}\n\
-         [F3] HUD  [F4] View  [V] VLM  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [, / .] LOD-/+ (Shift=Far){}",
+         [F3] HUD  [F4] View  [V] VLM  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [L] AutoLOD  [, / .] LOD-/+ (Shift=Far){}",
         fps_cur,
         fps_avg,
         frame_ms,
@@ -513,10 +659,15 @@ fn update_hud_text(
         sky_state,
         chunk_loaded,
         chunk_total,
+        material_pool.active_material_count(),
+        material_pool.total_material_specs(),
+        material_pool.active_texture_count(),
         meshlet_inst_count,
         format_compact_count(total_clusters),
         format_compact_count(total_meshlet_pool_tris),
+        budget_tag,
         meshlet_lod_label,
+        auto_lod_tag,
         mesh3d_visible_entities,
         mesh3d_total_entities,
         format_compact_count(mesh3d_visible_tris),

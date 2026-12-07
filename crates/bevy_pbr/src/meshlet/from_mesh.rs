@@ -120,7 +120,11 @@ impl MeshletMesh {
         let vertex_buffer = mesh.create_packed_vertex_buffer_data();
         let vertex_stride = mesh.get_vertex_size() as usize;
         let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
-        let vertex_normals = bytemuck::cast_slice(&vertex_buffer[12..16]);
+        let vertex_attributes: &[f32] = if vertex_buffer.len() >= 12 {
+            bytemuck::cast_slice(&vertex_buffer[12..])
+        } else {
+            &[]
+        };
         let mesh_error_scale = if options.foliage_mode {
             simplify_scale(&vertices)
         } else {
@@ -192,7 +196,7 @@ impl MeshletMesh {
                     &group,
                     &meshlets,
                     &vertices,
-                    vertex_normals,
+                    vertex_attributes,
                     vertex_stride,
                     &vertex_locks,
                     options.foliage_mode,
@@ -719,7 +723,7 @@ fn simplify_meshlet_group(
     group: &TempMeshletGroup,
     meshlets: &Meshlets,
     vertices: &VertexDataAdapter<'_>,
-    vertex_normals: &[f32],
+    vertex_attributes: &[f32],
     vertex_stride: usize,
     vertex_locks: &[bool],
     foliage_mode: bool,
@@ -744,13 +748,13 @@ fn simplify_meshlet_group(
     }
 
     if !foliage_mode {
-        // Simplify the group to ~50% triangle count
+        // Simplify the group to ~50% triangle count while weighing both normals and UVs
         let mut error = 0.0;
         let simplified_group_indices = simplify_with_attributes_and_locks(
             &group_indices,
             vertices,
-            vertex_normals,
-            &[0.5; 3],
+            vertex_attributes,
+            &[0.5, 0.5, 0.5, 1.0, 1.0],
             vertex_stride,
             vertex_locks,
             group_indices.len() / 2,
@@ -760,13 +764,37 @@ fn simplify_meshlet_group(
         );
 
         // Check if we were able to simplify
-        if simplified_group_indices.len() as f32 / group_indices.len() as f32
-            > SIMPLIFICATION_FAILURE_PERCENTAGE
+        if simplified_group_indices.len() >= 3
+            && simplified_group_indices.len() as f32 / group_indices.len() as f32
+                <= SIMPLIFICATION_FAILURE_PERCENTAGE
         {
-            return None;
+            return Some((simplified_group_indices, error));
         }
 
-        return Some((simplified_group_indices, error));
+        // Retry with SimplifyOptions::Permissive while keeping inter-group borders locked
+        // so UV/normal-split Zorah meshes can build deeper watertight LOD levels.
+        let mut perm_error = 0.0;
+        let perm_indices = simplify_with_attributes_and_locks(
+            &group_indices,
+            vertices,
+            vertex_attributes,
+            &[0.5, 0.5, 0.5, 1.0, 1.0],
+            vertex_stride,
+            vertex_locks,
+            group_indices.len() / 2,
+            f32::MAX,
+            SimplifyOptions::Sparse
+                | SimplifyOptions::ErrorAbsolute
+                | SimplifyOptions::Permissive,
+            Some(&mut perm_error),
+        );
+        if perm_indices.len() >= 3
+            && (perm_indices.len() as f32 / group_indices.len() as f32) <= 0.68
+        {
+            return Some((perm_indices, perm_error));
+        }
+
+        return None;
     }
 
     let pruned_error_floor = (group.aabb.half_size().length() * 0.04).max(0.004);
@@ -778,8 +806,8 @@ fn simplify_meshlet_group(
         let topo_indices = simplify_with_attributes_and_locks(
             &group_indices,
             vertices,
-            vertex_normals,
-            &[0.5; 3],
+            vertex_attributes,
+            &[0.5, 0.5, 0.5, 0.5, 0.5],
             vertex_stride,
             vertex_locks,
             target_index_count,
@@ -802,8 +830,8 @@ fn simplify_meshlet_group(
     let simplified_group_indices = simplify_with_attributes_and_locks(
         &group_indices,
         vertices,
-        vertex_normals,
-        &[0.5; 3],
+        vertex_attributes,
+        &[0.5, 0.5, 0.5, 0.5, 0.5],
         vertex_stride,
         vertex_locks,
         target_index_count,

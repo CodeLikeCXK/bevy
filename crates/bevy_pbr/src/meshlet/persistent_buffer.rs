@@ -1,12 +1,13 @@
 use bevy_render::{
     render_resource::{
-        BindingResource, Buffer, BufferAddress, BufferDescriptor, BufferUsages,
+        BindingResource, Buffer, BufferAddress, BufferDescriptor, BufferUsages, CommandEncoder,
         CommandEncoderDescriptor, COPY_BUFFER_ALIGNMENT,
     },
     renderer::{RenderDevice, RenderQueue},
 };
 use core::{num::NonZero, ops::Range};
 use range_alloc::RangeAllocator;
+use tracing::error;
 use wgpu_types::WriteOnly;
 
 /// Wrapper for a GPU buffer holding a large amount of data that persists across frames.
@@ -15,6 +16,8 @@ pub struct PersistentGpuBuffer<T: PersistentGpuBufferable> {
     label: &'static str,
     /// Handle to the GPU buffer.
     buffer: Buffer,
+    /// Hardware single-buffer capacity ceiling (`min(max_buffer_size, max_storage_buffer_binding_size)`).
+    max_buffer_size: u64,
     /// Tracks free slices of the buffer.
     allocation_planner: RangeAllocator<BufferAddress>,
     /// Queue of pending writes, and associated metadata.
@@ -24,6 +27,11 @@ pub struct PersistentGpuBuffer<T: PersistentGpuBufferable> {
 impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     /// Create a new persistent buffer.
     pub fn new(label: &'static str, render_device: &RenderDevice) -> Self {
+        let limits = render_device.limits();
+        let max_buffer_size = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64)
+            & !(COPY_BUFFER_ALIGNMENT - 1);
         Self {
             label,
             buffer: render_device.create_buffer(&BufferDescriptor {
@@ -32,46 +40,96 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
+            max_buffer_size,
             allocation_planner: RangeAllocator::new(0..0),
             write_queue: Vec::new(),
         }
     }
 
-    /// Queue an item of type T to be added to the buffer, returning the byte range within the buffer that it will be located at.
-    pub fn queue_write(&mut self, data: T, metadata: T::Metadata) -> Range<BufferAddress> {
-        let data_size = data.size_in_bytes() as u64;
+    /// Reserve a byte range for an upcoming upload without exceeding `max_buffer_size`.
+    pub fn try_allocate(&mut self, data_size: u64) -> Option<Range<BufferAddress>> {
         debug_assert!(data_size.is_multiple_of(COPY_BUFFER_ALIGNMENT));
         if let Ok(buffer_slice) = self.allocation_planner.allocate_range(data_size) {
-            self.write_queue
-                .push((data, metadata, buffer_slice.clone()));
-            return buffer_slice;
+            return Some(buffer_slice);
         }
 
         let buffer_size = self.allocation_planner.initial_range();
-        let double_buffer_size = (buffer_size.end - buffer_size.start) * 2;
-        let new_size = double_buffer_size.max(data_size);
-        self.allocation_planner.grow_to(buffer_size.end + new_size);
-
-        let buffer_slice = self.allocation_planner.allocate_range(data_size).unwrap();
-        self.write_queue
-            .push((data, metadata, buffer_slice.clone()));
-        buffer_slice
+        let current = buffer_size.end - buffer_size.start;
+        let needed = current.checked_add(data_size)?;
+        if needed > self.max_buffer_size {
+            return None;
+        }
+        let grow_step = (current / 2)
+            .min(128 * 1024 * 1024)
+            .max(data_size)
+            .max(16 * 1024 * 1024);
+        let mut new_end = current.saturating_add(grow_step);
+        new_end = (new_end.saturating_add(COPY_BUFFER_ALIGNMENT - 1)) & !(COPY_BUFFER_ALIGNMENT - 1);
+        if new_end > self.max_buffer_size {
+            new_end = self.max_buffer_size;
+        }
+        self.allocation_planner.grow_to(new_end);
+        self.allocation_planner.allocate_range(data_size).ok()
     }
 
-    /// Upload all pending data to the GPU buffer.
-    pub fn perform_writes(&mut self, render_queue: &RenderQueue, render_device: &RenderDevice) {
-        if self.allocation_planner.initial_range().end > self.buffer.size() {
-            self.expand_buffer(render_device, render_queue);
-        }
+    /// Push data targeting a previously reserved slice.
+    pub fn push_allocated(&mut self, data: T, metadata: T::Metadata, buffer_slice: Range<BufferAddress>) {
+        self.write_queue.push((data, metadata, buffer_slice));
+    }
 
+    /// Try queueing an item to be added to the buffer, returning `None` if `max_buffer_size` would be exceeded.
+    pub fn try_queue_write(&mut self, data: T, metadata: T::Metadata) -> Option<Range<BufferAddress>> {
+        let data_size = data.size_in_bytes() as u64;
+        let buffer_slice = self.try_allocate(data_size)?;
+        self.push_allocated(data, metadata, buffer_slice.clone());
+        Some(buffer_slice)
+    }
+
+    /// Queue an item of type T to be added to the buffer, returning the byte range within the buffer that it will be located at.
+    pub fn queue_write(&mut self, data: T, metadata: T::Metadata) -> Range<BufferAddress> {
+        self.try_queue_write(data, metadata)
+            .expect("PersistentGpuBuffer capacity exceeded max_buffer_size")
+    }
+
+    /// Returns true if the planned allocation range exceeds the current GPU buffer size.
+    pub fn needs_expand(&self) -> bool {
+        self.allocation_planner.initial_range().end > self.buffer.size()
+    }
+
+    /// Record a buffer resize and old-data copy onto `encoder` when needed.
+    pub fn record_expand(&mut self, render_device: &RenderDevice, encoder: &mut CommandEncoder) {
+        if !self.needs_expand() {
+            return;
+        }
+        let size = self.allocation_planner.initial_range();
+        let new_buffer = render_device.create_buffer(&BufferDescriptor {
+            label: Some(self.label),
+            size: size.end - size.start,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        if self.buffer.size() > 0 {
+            encoder.copy_buffer_to_buffer(&self.buffer, 0, &new_buffer, 0, self.buffer.size());
+        }
+        self.buffer = new_buffer;
+    }
+
+    /// Flush all queued CPU->GPU writes after any pending buffer expansion.
+    pub fn flush_writes(&mut self, render_queue: &RenderQueue) {
         let queue_count = self.write_queue.len();
 
         for (data, metadata, buffer_slice) in self.write_queue.drain(..) {
             let buffer_slice_size =
                 NonZero::<u64>::new(buffer_slice.end - buffer_slice.start).unwrap();
-            let mut buffer_view = render_queue
-                .write_buffer_with(&self.buffer, buffer_slice.start, buffer_slice_size)
-                .unwrap();
+            let Some(mut buffer_view) =
+                render_queue.write_buffer_with(&self.buffer, buffer_slice.start, buffer_slice_size)
+            else {
+                error!(
+                    "PersistentGpuBuffer '{}' write_buffer_with failed (device lost or invalid buffer)",
+                    self.label
+                );
+                return;
+            };
             data.write_bytes_le(metadata, buffer_view.slice(..), buffer_slice.start);
         }
 
@@ -79,6 +137,14 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         if queue_saturation < 0.3 {
             self.write_queue = Vec::new();
         }
+    }
+
+    /// Upload all pending data to the GPU buffer.
+    pub fn perform_writes(&mut self, render_queue: &RenderQueue, render_device: &RenderDevice) {
+        if self.needs_expand() {
+            self.expand_buffer(render_device, render_queue);
+        }
+        self.flush_writes(render_queue);
     }
 
     /// Mark a section of the GPU buffer as no longer needed.
@@ -92,21 +158,11 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
 
     /// Expand the buffer by creating a new buffer and copying old data over.
     fn expand_buffer(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
-        let size = self.allocation_planner.initial_range();
-        let new_buffer = render_device.create_buffer(&BufferDescriptor {
-            label: Some(self.label),
-            size: size.end - size.start,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
         let mut command_encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("persistent_gpu_buffer_expand"),
         });
-        command_encoder.copy_buffer_to_buffer(&self.buffer, 0, &new_buffer, 0, self.buffer.size());
+        self.record_expand(render_device, &mut command_encoder);
         render_queue.submit([command_encoder.finish()]);
-
-        self.buffer = new_buffer;
     }
 }
 

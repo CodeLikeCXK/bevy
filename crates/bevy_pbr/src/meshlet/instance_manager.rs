@@ -1,23 +1,28 @@
-use super::{meshlet_mesh_manager::MeshletMeshManager, MeshletMesh, MeshletMesh3d};
+use super::{
+    meshlet_mesh_manager::{MeshletMeshManager, MeshletUploadResult},
+    MeshletMesh, MeshletMesh3d,
+};
 use crate::{
     meshlet::asset::MeshletAabb, MeshFlags, MeshTransforms, MeshUniform, PreviousGlobalTransform,
     RenderMaterialInstances,
 };
-use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
-use bevy_camera::visibility::RenderLayers;
+use bevy_asset::{AssetEvent, AssetId, AssetServer, Assets, UntypedAssetId};
+use bevy_camera::{visibility::RenderLayers, Camera3d};
 use bevy_ecs::{
     entity::{Entities, Entity, EntityHashMap},
     message::MessageReader,
-    query::Has,
+    query::{Has, With},
     resource::Resource,
     system::{Local, Query, Res, ResMut, SystemState},
 };
 use bevy_light::{NotShadowCaster, NotShadowReceiver};
+use bevy_math::{Vec3, Vec4, Vec4Swizzles};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     material_bind_groups::{MaterialBindingId, RenderMaterialBindings},
     render_resource::StorageBuffer,
     sync_world::MainEntity,
+    view::ExtractedView,
     MainWorld,
 };
 use bevy_transform::components::GlobalTransform;
@@ -34,6 +39,8 @@ pub struct InstanceManager {
 
     /// Per-instance [`MainEntity`], [`RenderLayers`], and [`NotShadowCaster`].
     pub instances: Vec<(MainEntity, RenderLayers, bool)>,
+    /// Per-instance world-space `(center, half_extent)` for fast CPU view-frustum material culling.
+    instance_world_bounds: Vec<(Vec3, Vec3)>,
     /// Per-instance [`MeshUniform`].
     pub instance_uniforms: StorageBuffer<Vec<MeshUniform>>,
     /// Per-instance model-space AABB.
@@ -60,6 +67,7 @@ impl InstanceManager {
             max_bvh_depth: 0,
 
             instances: Vec::new(),
+            instance_world_bounds: Vec::new(),
             instance_uniforms: {
                 let mut buffer = StorageBuffer::default();
                 buffer.set_label(Some("meshlet_instance_uniforms"));
@@ -141,12 +149,20 @@ impl InstanceManager {
             None,
         );
 
+        let world_center = transform.transform_point3(aabb.center);
+        let m = transform.matrix3;
+        let world_half_extent = m.x_axis.abs() * aabb.half_extent.x
+            + m.y_axis.abs() * aabb.half_extent.y
+            + m.z_axis.abs() * aabb.half_extent.z;
+
         // Append instance data
         self.instances.push((
             instance,
             render_layers.cloned().unwrap_or(RenderLayers::default()),
             not_shadow_caster,
         ));
+        self.instance_world_bounds
+            .push((world_center, world_half_extent.into()));
         self.instance_uniforms.get_mut().push(mesh_uniform);
         self.instance_aabbs.get_mut().push(aabb);
         self.instance_material_ids.get_mut().push(0);
@@ -176,6 +192,7 @@ impl InstanceManager {
         self.max_bvh_depth = 0;
 
         self.instances.clear();
+        self.instance_world_bounds.clear();
         self.instance_uniforms.get_mut().clear();
         self.instance_aabbs.get_mut().clear();
         self.instance_material_ids.get_mut().clear();
@@ -218,6 +235,7 @@ pub fn extract_meshlet_mesh_entities(
         >,
     >,
     render_entities: &Entities,
+    mut pending_reloads: Local<HashSet<AssetId<MeshletMesh>>>,
 ) {
     // Get instances query
     if system_state.is_none() {
@@ -230,12 +248,28 @@ pub fn extract_meshlet_mesh_entities(
     // Reset per-frame data
     instance_manager.reset(render_entities);
 
+    let active_ids: HashSet<AssetId<MeshletMesh>> =
+        instances_query.iter().map(|(_, m, ..)| m.id()).collect();
+
     // Free GPU buffer space for any modified or dropped MeshletMesh assets
     for asset_event in asset_events.read() {
-        if let AssetEvent::Unused { id } | AssetEvent::Modified { id } = asset_event {
-            meshlet_mesh_manager.remove(id);
+        match asset_event {
+            AssetEvent::Modified { id } => {
+                meshlet_mesh_manager.remove(id);
+                pending_reloads.remove(id);
+            }
+            AssetEvent::Unused { id } if !active_ids.contains(id) => {
+                meshlet_mesh_manager.remove(id);
+                pending_reloads.remove(id);
+            }
+            _ => {}
         }
     }
+
+    // Limit new MeshletMesh CPU->GPU staging writes per frame to prevent wgpu StagingBelt bloat on integrated GPUs.
+    const MAX_GPU_UPLOAD_BYTES_PER_FRAME: u64 = 12 * 1024 * 1024;
+    let mut remaining_upload_bytes = MAX_GPU_UPLOAD_BYTES_PER_FRAME;
+    let mut uploaded_any_this_frame = false;
 
     // Iterate over every instance
     // TODO: Switch to change events to not upload every instance every frame.
@@ -249,17 +283,36 @@ pub fn extract_meshlet_mesh_entities(
         not_shadow_caster,
     ) in &instances_query
     {
+        let asset_id = meshlet_mesh.id();
         // Skip instances with an unloaded MeshletMesh asset
         // TODO: This is a semi-expensive check
-        if asset_server.is_managed(meshlet_mesh.id())
-            && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
+        if asset_server.is_managed(asset_id)
+            && !asset_server.is_loaded_with_dependencies(asset_id)
         {
             continue;
         }
 
-        // Upload the instance's MeshletMesh asset data if not done already done
-        let (root_bvh_node, aabb, bvh_depth) =
-            meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets);
+        // Upload the instance's MeshletMesh asset data if not done already
+        let (root_bvh_node, aabb, bvh_depth) = match meshlet_mesh_manager
+            .queue_upload_if_needed_budgeted(
+                asset_id,
+                &mut assets,
+                &mut remaining_upload_bytes,
+                &mut uploaded_any_this_frame,
+            ) {
+            MeshletUploadResult::Ready(root, aabb, depth) => (root, aabb, depth),
+            MeshletUploadResult::Deferred | MeshletUploadResult::Overflowed => continue,
+            MeshletUploadResult::Missing => {
+                // Re-load from disk if CPU asset was stripped via remove_untracked and GPU slice was evicted.
+                if pending_reloads.insert(asset_id)
+                    && let Some(path) = asset_server.get_path(asset_id)
+                {
+                    asset_server.reload(path);
+                }
+                continue;
+            }
+        };
+        pending_reloads.remove(&asset_id);
 
         // Add the instance's data to the instance manager
         instance_manager.add_instance(
@@ -279,23 +332,59 @@ pub fn extract_meshlet_mesh_entities(
 }
 
 /// For each entity in the scene, record what material ID its material was assigned in the `prepare_material_meshlet_meshes` systems,
-/// and note that the material is used by at least one entity in the scene.
+/// and note that the material is visible in at least one active camera frustum so off-frustum materials skip fullscreen shade draws.
 pub fn queue_material_meshlet_meshes(
     mut instance_manager: ResMut<InstanceManager>,
     render_material_instances: Res<RenderMaterialInstances>,
+    views: Query<&ExtractedView, With<Camera3d>>,
 ) {
     let instance_manager = instance_manager.deref_mut();
 
+    let view_planes: Vec<[Vec4; 5]> = views
+        .iter()
+        .map(|view| {
+            let clip_from_world = view.clip_from_world.unwrap_or_else(|| {
+                view.clip_from_view * view.world_from_view.to_matrix().inverse()
+            });
+            let row_major = clip_from_world.transpose();
+            [
+                row_major.col(3) + row_major.col(0),
+                row_major.col(3) - row_major.col(0),
+                row_major.col(3) + row_major.col(1),
+                row_major.col(3) - row_major.col(1),
+                row_major.col(2),
+            ]
+        })
+        .collect();
+
     for (i, (instance, _, _)) in instance_manager.instances.iter().enumerate() {
         if let Some(material_instance) = render_material_instances.instances.get(instance)
-            && let Some(material_id) = instance_manager
+            && let Some(&material_id) = instance_manager
                 .material_id_lookup
                 .get(&material_instance.asset_id)
         {
-            instance_manager
+            instance_manager.instance_material_ids.get_mut()[i] = material_id;
+            if !instance_manager
                 .material_ids_present_in_scene
-                .insert(*material_id);
-            instance_manager.instance_material_ids.get_mut()[i] = *material_id;
+                .contains(&material_id)
+            {
+                let in_any_view = if view_planes.is_empty() {
+                    true
+                } else {
+                    let (center, half_extent) = instance_manager.instance_world_bounds[i];
+                    view_planes.iter().any(|planes| {
+                        planes.iter().all(|p| {
+                            let n = p.xyz();
+                            center.dot(n) + half_extent.dot(n.abs()) > -p.w
+                        })
+                    })
+                };
+                if in_any_view {
+                    instance_manager
+                        .material_ids_present_in_scene
+                        .insert(material_id);
+                }
+            }
         }
     }
 }

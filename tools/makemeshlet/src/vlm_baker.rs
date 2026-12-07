@@ -121,6 +121,9 @@ pub struct VlmBakeReport {
     pub shadow_atlas_layers: u32,
     pub file_bytes: usize,
     pub used_gpu: bool,
+    pub probe_bounds_min: Option<[f32; 3]>,
+    pub probe_bounds_max: Option<[f32; 3]>,
+    pub probe_resolution: Option<[u32; 3]>,
 }
 
 /// 每个去重材质用于离线反弹计算的线性漫反射与自发光摘要
@@ -508,11 +511,12 @@ pub(crate) struct BvhNode {
 }
 
 #[derive(Clone, Copy)]
-struct RayHit {
-    pos: Vec3,
-    normal: Vec3,
-    albedo: Vec3,
-    emissive: Vec3,
+pub(crate) struct RayHit {
+    pub(crate) pos: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) albedo: Vec3,
+    pub(crate) emissive: Vec3,
+    pub(crate) backface: bool,
 }
 
 #[derive(Default)]
@@ -958,8 +962,8 @@ impl VlmBvh {
         false
     }
 
-    /// 追踪最近表面交点（用于间接反弹查询）
-    fn trace_closest(
+    /// 追踪最近表面交点（用于间接反弹查询与探针采样）
+    pub(crate) fn trace_closest(
         &self,
         origin: Vec3,
         dir: Vec3,
@@ -1063,10 +1067,12 @@ impl VlmBvh {
         let tri = &self.tris[best_tri_idx];
         let (u, v) = best_uv;
         let w = 1.0 - u - v;
+        let geom_n = Vec3::from_array(tri.geom_normal);
+        let backface = !tri.double_sided && geom_n.dot(dir) > 0.0;
         let mut n = (Vec3::from_array(tri.n0) * w
             + Vec3::from_array(tri.n1) * u
             + Vec3::from_array(tri.n2) * v)
-            .normalize_or(Vec3::from_array(tri.geom_normal));
+            .normalize_or(geom_n);
         if tri.double_sided && n.dot(dir) > 0.0 {
             n = -n;
         }
@@ -1075,6 +1081,7 @@ impl VlmBvh {
             normal: n,
             albedo: Vec3::from_array(tri.albedo),
             emissive: Vec3::from_array(tri.emissive),
+            backface,
         })
     }
 }
@@ -1164,7 +1171,7 @@ impl SkySampler {
     }
 
     #[inline]
-    fn sample(&self, dir: Vec3) -> Vec3 {
+    pub(crate) fn sample(&self, dir: Vec3) -> Vec3 {
         if self.width == 0 || self.height == 0 {
             let up = (dir.y * 0.5 + 0.5).clamp(0.0, 1.0);
             let ground = Vec3::new(0.14, 0.13, 0.12);
@@ -1807,13 +1814,13 @@ fn build_shadow_surface_tiles(
 // ============================================================================
 
 #[inline]
-fn radical_inverse_base2(mut bits: u32) -> f32 {
+pub(crate) fn radical_inverse_base2(mut bits: u32) -> f32 {
     bits = bits.reverse_bits();
     bits as f32 * 2.3283064e-10
 }
 
 #[inline]
-fn hash_pos_seed(p: Vec3, salt: u32) -> (f32, f32) {
+pub(crate) fn hash_pos_seed(p: Vec3, salt: u32) -> (f32, f32) {
     let qx = (p.x * 1000.0).round() as i32 as u32;
     let qy = (p.y * 1000.0).round() as i32 as u32;
     let qz = (p.z * 1000.0).round() as i32 as u32;
@@ -1826,7 +1833,7 @@ fn hash_pos_seed(p: Vec3, salt: u32) -> (f32, f32) {
 }
 
 #[inline]
-fn build_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn build_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
     if n.z < -0.9999999 {
         (Vec3::new(0.0, -1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0))
     } else {
@@ -1850,7 +1857,7 @@ fn sample_cone_dir(axis: Vec3, cos_max_angle: f32, u1: f32, u2: f32) -> Vec3 {
 
 /// 在当前内存空间哈希中查询命中点的辐照度 / PI（Radiance Cache 自举）
 #[inline]
-fn lookup_cached_irradiance(
+pub(crate) fn lookup_cached_irradiance(
     tiles: &HashMap<TileCoord, usize>,
     tile_list: &[TileData],
     p: Vec3,
@@ -2281,6 +2288,137 @@ fn bake_sun_shadow_cpu(
 }
 
 #[inline]
+fn fetch_shadow_idx_in_neighborhood(
+    tiles: &HashMap<TileCoord, usize>,
+    shadow_filled: &[u64],
+    base_coord: TileCoord,
+    gx: i32,
+    gy: i32,
+) -> Option<(usize, usize)> {
+    let du = gx.div_euclid(8);
+    let dv = gy.div_euclid(8);
+    let lx = gx.rem_euclid(8) as usize;
+    let ly = gy.rem_euclid(8) as usize;
+    let coord = TileCoord {
+        tile_u: base_coord.tile_u + du,
+        tile_v: base_coord.tile_v + dv,
+        w_slice: base_coord.w_slice,
+        dir_id: base_coord.dir_id,
+        level: base_coord.level,
+    };
+    let idx = *tiles.get(&coord)?;
+    let k = ly * 8 + lx;
+    if (shadow_filled[idx] & (1u64 << k)) != 0 {
+        Some((idx, k))
+    } else {
+        None
+    }
+}
+
+/// 切平面 3×3 法线感知太阳阴影降噪：消除平面孤立 1 纹素椒盐噪点与斜边锯齿，同时在法线折角 (> ~25°) 处停滤保边。
+fn smooth_shadow_tiles(
+    tiles: &HashMap<TileCoord, usize>,
+    coords: &[TileCoord],
+    rasters: &[ShadowTileRaster],
+    shadow_vis: &mut [[u8; 64]],
+    shadow_filled: &[u64],
+) {
+    let n_tiles = coords.len();
+    if n_tiles == 0 {
+        return;
+    }
+    let pool = AsyncComputeTaskPool::get();
+    let indices: Vec<usize> = (0..n_tiles).collect();
+
+    let smoothed_chunks: Vec<Vec<[u8; 64]>> = indices.par_chunk_map(pool, 64, |_, chunk| {
+        let mut results = Vec::with_capacity(chunk.len());
+        for &ti in chunk {
+            let coord = coords[ti];
+            let filled = shadow_filled[ti];
+            let mut out_tile = shadow_vis[ti];
+            if filled == 0 {
+                results.push(out_tile);
+                continue;
+            }
+            for ty in 0..8usize {
+                for tx in 0..8usize {
+                    let k = ty * 8 + tx;
+                    if (filled & (1u64 << k)) == 0 {
+                        continue;
+                    }
+                    let cn = Vec3::from_array(rasters[ti].texels[k].norm_sum).normalize_or(Vec3::Y);
+                    let center_v = shadow_vis[ti][k] as f32;
+
+                    let mut nb_sum = 0.0f32;
+                    let mut nb_w = 0.0f32;
+                    let mut nb_flat_count = 0u32;
+                    let mut acc = 0.0f32;
+                    let mut w_sum = 0.0f32;
+
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let Some((nb_idx, nb_k)) = fetch_shadow_idx_in_neighborhood(
+                                tiles,
+                                shadow_filled,
+                                coord,
+                                tx as i32 + dx,
+                                ty as i32 + dy,
+                            ) else {
+                                continue;
+                            };
+                            let nn = Vec3::from_array(rasters[nb_idx].texels[nb_k].norm_sum)
+                                .normalize_or(cn);
+                            let n_dot = cn.dot(nn);
+                            if n_dot < 0.90 {
+                                continue;
+                            }
+                            let spatial_w = if dx == 0 || dy == 0 { 1.0 } else { 0.45 };
+                            let w = spatial_w * n_dot * n_dot;
+                            let nv = shadow_vis[nb_idx][nb_k] as f32;
+                            acc += nv * w;
+                            w_sum += w;
+                            if n_dot >= 0.95 {
+                                nb_sum += nv * w;
+                                nb_w += w;
+                                nb_flat_count += 1;
+                            }
+                        }
+                    }
+
+                    let center_w = if nb_flat_count >= 6 && nb_w > 0.0 {
+                        let nb_mean = nb_sum / nb_w;
+                        if (center_v - nb_mean).abs() > 150.0 {
+                            0.5
+                        } else {
+                            3.5
+                        }
+                    } else {
+                        3.5
+                    };
+                    acc += center_v * center_w;
+                    w_sum += center_w;
+                    out_tile[k] = (acc / w_sum).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            results.push(out_tile);
+        }
+        results
+    });
+
+    let mut flat_idx = 0usize;
+    for chunk in smoothed_chunks {
+        for out_tile in chunk {
+            shadow_vis[flat_idx] = out_tile;
+            flat_idx += 1;
+        }
+    }
+    debug_assert_eq!(flat_idx, n_tiles);
+}
+
+#[inline]
 fn fetch_shadow_in_neighborhood(
     tiles: &HashMap<TileCoord, usize>,
     shadow_vis: &[[u8; 64]],
@@ -2489,6 +2627,7 @@ fn pack_shadow_atlas_2d_array(
 // 主入口：执行离线烘焙并导出 `.vlm.bin` (v2)
 // ============================================================================
 
+#[allow(dead_code)]
 pub fn bake_and_save_vlm(
     collector: VlmSceneCollector,
     scene_lights: &[SceneLight],
@@ -2496,6 +2635,29 @@ pub fn bake_and_save_vlm(
     out_dir: &Path,
     out_vlm_path: &Path,
     config: VlmBakeConfig,
+) -> Result<VlmBakeReport, Box<dyn std::error::Error>> {
+    bake_and_save_vlm_with_probes(
+        collector,
+        scene_lights,
+        world_hdri,
+        out_dir,
+        out_vlm_path,
+        config,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bake_and_save_vlm_with_probes(
+    collector: VlmSceneCollector,
+    scene_lights: &[SceneLight],
+    world_hdri: Option<&SceneWorldHdri>,
+    out_dir: &Path,
+    out_vlm_path: &Path,
+    config: VlmBakeConfig,
+    probe_config: Option<crate::probe_baker::ProbeBakeConfig>,
+    out_probe_path: Option<&Path>,
 ) -> Result<VlmBakeReport, Box<dyn std::error::Error>> {
     let t_total = Instant::now();
     let tri_count = collector.triangle_count();
@@ -2866,6 +3028,34 @@ pub fn bake_and_save_vlm(
     bilateral_filter_and_dilate(&tiles_map, &mut tile_list);
 
     // ------------------------------------------------------------------------
+    // Pass 3.5: 一体化 3D Irradiance Volume 探针烘焙（复用已降噪 VLM SpatialHash 缓存）
+    // ------------------------------------------------------------------------
+    let mut probe_bounds_min = None;
+    let mut probe_bounds_max = None;
+    let mut probe_resolution = None;
+    if let (Some(pcfg), Some(probe_path)) = (probe_config, out_probe_path)
+        && pcfg.enabled
+    {
+        let probe_out = crate::probe_baker::bake_and_save_probes(
+            &bvh,
+            &sky,
+            &tiles_map,
+            &tile_list,
+            &tile_table,
+            table_mask,
+            search_count,
+            effective_texel_size,
+            levels,
+            gpu_ctx.as_ref(),
+            pcfg,
+            probe_path,
+        )?;
+        probe_bounds_min = Some(probe_out.bounds_min);
+        probe_bounds_max = Some(probe_out.bounds_max);
+        probe_resolution = Some(probe_out.resolution);
+    }
+
+    // ------------------------------------------------------------------------
     // Pass 4: 打包 GI 10×10 物理砖块到 Rgba16Float 2D Atlas，随即释放 GI 体素缓冲
     // ------------------------------------------------------------------------
     let tiles_per_row = (used_tile_count as f32).sqrt().ceil().max(1.0) as u32;
@@ -3040,7 +3230,8 @@ pub fn bake_and_save_vlm(
                 );
             }
 
-            // 尽早释放 Shadow 光栅化几何缓冲，再执行形态学膨胀与 2D Array 打包
+            // 先对已烘焙的有效阴影纹素做切平面 3×3 法线感知平滑，再释放光栅几何并执行空纹素膨胀打包
+            smooth_shadow_tiles(&s_map, &s_coords, &s_rasters, &mut shadow_vis, &shadow_filled);
             drop(s_rasters);
 
             dilate_shadow_tiles(&s_map, &s_coords, &mut shadow_vis, &mut shadow_filled);
@@ -3138,6 +3329,9 @@ pub fn bake_and_save_vlm(
         shadow_atlas_layers,
         file_bytes,
         used_gpu,
+        probe_bounds_min,
+        probe_bounds_max,
+        probe_resolution,
     })
 }
 

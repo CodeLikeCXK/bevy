@@ -5,7 +5,7 @@
 //! 2. 按 `chunk` 名称聚合同区块内的 `Meshlet` 与 `Mesh3d_LOD` 实例，计算区块合并 AABB，生成 `SceneChunk` 交由 `StreamingPlugin` 调度。
 //! 3. 提取并生成场景灯光与 `GameplayMarker` 标记点。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,22 @@ use bevy::{
 use serde::Deserialize;
 
 use crate::streaming::{ChunkMesh3dItem, ChunkMeshletItem, SceneChunk};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SceneLightingZone {
+    pub id: String,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub vlm_file: String,
+    #[serde(default)]
+    pub irradiance_file: Option<String>,
+    #[serde(default)]
+    pub irradiance_bounds_min: Option<[f32; 3]>,
+    #[serde(default)]
+    pub irradiance_bounds_max: Option<[f32; 3]>,
+    #[serde(default)]
+    pub irradiance_resolution: Option<[u32; 3]>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MeshletSceneManifest {
@@ -45,6 +61,16 @@ pub struct MeshletSceneManifest {
     pub world_hdri: Option<SceneWorldHdri>,
     #[serde(default)]
     pub vlm_file: Option<String>,
+    #[serde(default)]
+    pub irradiance_file: Option<String>,
+    #[serde(default)]
+    pub irradiance_bounds_min: Option<[f32; 3]>,
+    #[serde(default)]
+    pub irradiance_bounds_max: Option<[f32; 3]>,
+    #[serde(default)]
+    pub irradiance_resolution: Option<[u32; 3]>,
+    #[serde(default)]
+    pub lighting_zones: Vec<SceneLightingZone>,
 }
 
 fn default_hdri_strength() -> f32 {
@@ -139,6 +165,8 @@ pub struct SceneMeshletInstance {
     #[serde(default = "default_chunk")]
     pub chunk: String,
     pub mesh: String,
+    #[serde(default)]
+    pub proxy_mesh: Option<String>,
     pub material_id: u32,
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
@@ -256,17 +284,150 @@ struct ManagedLocalLight {
 
 /// 场景贴图运行时 Mipmap 生成语义：不同语义采用不同滤波规则（sRGB 线性滤波 / Normal 重归一化 / Linear 直接平均）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextureMipRole {
+pub enum TextureMipRole {
     SrgbColor,
     NormalMap,
     LinearData,
 }
 
 #[derive(Resource, Default)]
-struct PendingSceneMipmaps {
+pub struct PendingSceneMipmaps {
     /// 待补全 Mipmap 链的场景贴图（按 AssetId 去重，ORM 共用句柄只生成一次）
     pending: HashMap<AssetId<Image>, TextureMipRole>,
     generated_count: usize,
+}
+
+struct LoadedMaterialEntry {
+    handle: Handle<StandardMaterial>,
+    ref_count: usize,
+    _textures: Vec<Handle<Image>>,
+}
+
+/// 按区块引用计数延迟加载与释放的材质+贴图池，防止千张以上贴图场景启动时全部常驻显存
+#[derive(Resource, Default)]
+pub struct ChunkMaterialPool {
+    prefix: String,
+    specs: Vec<SceneMaterial>,
+    fallback: Handle<StandardMaterial>,
+    loaded: HashMap<u32, LoadedMaterialEntry>,
+}
+
+impl ChunkMaterialPool {
+    pub fn total_material_specs(&self) -> usize {
+        self.specs.len()
+    }
+
+    pub fn active_material_count(&self) -> usize {
+        self.loaded.len()
+    }
+
+    pub fn active_texture_count(&self) -> usize {
+        self.loaded.values().map(|e| e._textures.len()).sum()
+    }
+
+    pub fn fallback_handle(&self) -> Handle<StandardMaterial> {
+        self.fallback.clone()
+    }
+
+    pub fn acquire(
+        &mut self,
+        mat_id: u32,
+        asset_server: &AssetServer,
+        standard_materials: &mut Assets<StandardMaterial>,
+        pending_mips: &mut PendingSceneMipmaps,
+    ) -> Handle<StandardMaterial> {
+        if let Some(entry) = self.loaded.get_mut(&mat_id) {
+            entry.ref_count += 1;
+            return entry.handle.clone();
+        }
+        let Some(mat) = self.specs.get(mat_id as usize) else {
+            return self.fallback.clone();
+        };
+
+        let mut kept_textures = Vec::new();
+        let mut load_opt = |rel: Option<&String>, role: TextureMipRole| -> Option<Handle<Image>> {
+            let p = rel?;
+            let h = load_scene_texture(
+                asset_server,
+                pending_mips,
+                &format!("{}{p}", self.prefix),
+                role,
+                &mat.wrap_mode,
+            );
+            kept_textures.push(h.clone());
+            Some(h)
+        };
+
+        let base_color_texture = load_opt(mat.base_color_texture.as_ref(), TextureMipRole::SrgbColor);
+        let normal_map_texture = load_opt(mat.normal_texture.as_ref(), TextureMipRole::NormalMap);
+        let metallic_roughness_texture =
+            load_opt(mat.metallic_roughness_texture.as_ref(), TextureMipRole::LinearData);
+        let occlusion_texture = load_opt(mat.occlusion_texture.as_ref(), TextureMipRole::LinearData);
+        let emissive_texture = load_opt(mat.emissive_texture.as_ref(), TextureMipRole::SrgbColor);
+
+        let alpha_mode = match mat.alpha_mode.as_str() {
+            "Mask" => AlphaMode::Mask(mat.alpha_cutoff),
+            "Blend" => AlphaMode::Blend,
+            _ => AlphaMode::Opaque,
+        };
+        let uv_transform = mat.uv_transform.map_or(Affine2::IDENTITY, |t| {
+            Affine2::from_scale_angle_translation(
+                t.scale.into(),
+                -t.rotation,
+                t.offset.into(),
+            )
+        });
+
+        let handle = standard_materials.add(StandardMaterial {
+            base_color: Color::linear_rgba(
+                mat.base_color[0],
+                mat.base_color[1],
+                mat.base_color[2],
+                mat.base_color[3],
+            ),
+            metallic: mat.metallic,
+            perceptual_roughness: mat.roughness,
+            emissive: LinearRgba::rgb(mat.emissive[0], mat.emissive[1], mat.emissive[2]),
+            alpha_mode,
+            base_color_texture,
+            normal_map_texture,
+            metallic_roughness_texture,
+            occlusion_texture,
+            emissive_texture,
+            double_sided: mat.double_sided,
+            cull_mode: if mat.double_sided {
+                None
+            } else {
+                Some(bevy::render::render_resource::Face::Back)
+            },
+            unlit: mat.unlit,
+            ior: mat.ior,
+            reflectance: mat.reflectance,
+            flip_normal_map_y: mat.flip_normal_map_y,
+            uv_transform,
+            ..default()
+        });
+
+        self.loaded.insert(
+            mat_id,
+            LoadedMaterialEntry {
+                handle: handle.clone(),
+                ref_count: 1,
+                _textures: kept_textures,
+            },
+        );
+        handle
+    }
+
+    pub fn release(&mut self, mat_id: u32) {
+        if let Some(entry) = self.loaded.get_mut(&mat_id) {
+            if entry.ref_count > 1 {
+                entry.ref_count -= 1;
+                return;
+            }
+            self.loaded.remove(&mat_id);
+        }
+    }
 }
 
 pub struct MeshletScenePlugin;
@@ -274,6 +435,7 @@ pub struct MeshletScenePlugin;
 impl Plugin for MeshletScenePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PendingSceneMipmaps>()
+            .init_resource::<ChunkMaterialPool>()
             .add_systems(Startup, setup_meshlet_scene)
             .add_systems(
                 Update,
@@ -309,7 +471,8 @@ fn parse_wrap_mode(mode: &str) -> ImageAddressMode {
     }
 }
 
-/// 加载场景贴图：配置色彩空间（sRGB vs Linear）、三线性+各向异性采样器，并登记至运行时 Mipmap 生成队列
+/// 加载场景贴图：配置色彩空间（sRGB vs Linear）、三线性+各向异性采样器；
+/// 对 `.ktx2` / `.dds` 硬件压缩纹理仅保留 `RENDER_WORLD` 内存并跳过运行时 Mip 生成。
 fn load_scene_texture(
     asset_server: &AssetServer,
     pending_mips: &mut PendingSceneMipmaps,
@@ -317,6 +480,8 @@ fn load_scene_texture(
     role: TextureMipRole,
     wrap_mode: &[String; 2],
 ) -> Handle<Image> {
+    let lower = asset_uri.to_ascii_lowercase();
+    let is_gpu_compressed = lower.ends_with(".ktx2") || lower.ends_with(".dds");
     let is_srgb = matches!(role, TextureMipRole::SrgbColor);
     let wrap_u = parse_wrap_mode(&wrap_mode[0]);
     let wrap_v = parse_wrap_mode(&wrap_mode[1]);
@@ -324,7 +489,11 @@ fn load_scene_texture(
         .load_builder()
         .with_settings(move |s: &mut ImageLoaderSettings| {
             s.is_srgb = is_srgb;
-            s.asset_usage = RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD;
+            s.asset_usage = if is_gpu_compressed {
+                RenderAssetUsages::RENDER_WORLD
+            } else {
+                RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD
+            };
             let mut desc = ImageSamplerDescriptor::linear();
             desc.address_mode_u = wrap_u;
             desc.address_mode_v = wrap_v;
@@ -335,7 +504,9 @@ fn load_scene_texture(
             s.sampler = ImageSampler::Descriptor(desc);
         })
         .load(asset_uri.to_string());
-    pending_mips.pending.entry(handle.id()).or_insert(role);
+    if !is_gpu_compressed {
+        pending_mips.pending.entry(handle.id()).or_insert(role);
+    }
     handle
 }
 
@@ -379,9 +550,9 @@ impl ChunkAccumulator {
 
 fn setup_meshlet_scene(
     mut commands: Commands,
-    asset_server: Res<AssetServer>,
+    _asset_server: Res<AssetServer>,
     mut standard_materials: ResMut<Assets<StandardMaterial>>,
-    mut pending_mips: ResMut<PendingSceneMipmaps>,
+    mut material_pool: ResMut<ChunkMaterialPool>,
     config: Res<MeshletSceneConfig>,
 ) {
     let prefix = format!("{}://", config.asset_source);
@@ -405,101 +576,13 @@ fn setup_meshlet_scene(
             }
         };
 
-        // 1. 构建去重 PBR 材质表（支持 Opaque / Mask / Blend、Albedo+Normal+ORM 三贴图与 UV 变换）
-        let mut material_handles = Vec::with_capacity(manifest.materials.len());
-        for mat in &manifest.materials {
-            let base_color_texture = mat.base_color_texture.as_ref().map(|p| {
-                load_scene_texture(
-                    &asset_server,
-                    &mut pending_mips,
-                    &format!("{prefix}{p}"),
-                    TextureMipRole::SrgbColor,
-                    &mat.wrap_mode,
-                )
-            });
-            let normal_map_texture = mat.normal_texture.as_ref().map(|p| {
-                load_scene_texture(
-                    &asset_server,
-                    &mut pending_mips,
-                    &format!("{prefix}{p}"),
-                    TextureMipRole::NormalMap,
-                    &mat.wrap_mode,
-                )
-            });
-            let metallic_roughness_texture = mat.metallic_roughness_texture.as_ref().map(|p| {
-                load_scene_texture(
-                    &asset_server,
-                    &mut pending_mips,
-                    &format!("{prefix}{p}"),
-                    TextureMipRole::LinearData,
-                    &mat.wrap_mode,
-                )
-            });
-            let occlusion_texture = mat.occlusion_texture.as_ref().map(|p| {
-                load_scene_texture(
-                    &asset_server,
-                    &mut pending_mips,
-                    &format!("{prefix}{p}"),
-                    TextureMipRole::LinearData,
-                    &mat.wrap_mode,
-                )
-            });
-            let emissive_texture = mat.emissive_texture.as_ref().map(|p| {
-                load_scene_texture(
-                    &asset_server,
-                    &mut pending_mips,
-                    &format!("{prefix}{p}"),
-                    TextureMipRole::SrgbColor,
-                    &mat.wrap_mode,
-                )
-            });
-
-            let alpha_mode = match mat.alpha_mode.as_str() {
-                "Mask" => AlphaMode::Mask(mat.alpha_cutoff),
-                "Blend" => AlphaMode::Blend,
-                _ => AlphaMode::Opaque,
-            };
-            let uv_transform = mat.uv_transform.map_or(Affine2::IDENTITY, |t| {
-                Affine2::from_scale_angle_translation(
-                    t.scale.into(),
-                    -t.rotation,
-                    t.offset.into(),
-                )
-            });
-
-            let handle = standard_materials.add(StandardMaterial {
-                base_color: Color::linear_rgba(
-                    mat.base_color[0],
-                    mat.base_color[1],
-                    mat.base_color[2],
-                    mat.base_color[3],
-                ),
-                metallic: mat.metallic,
-                perceptual_roughness: mat.roughness,
-                emissive: LinearRgba::rgb(mat.emissive[0], mat.emissive[1], mat.emissive[2]),
-                alpha_mode,
-                base_color_texture,
-                normal_map_texture,
-                metallic_roughness_texture,
-                occlusion_texture,
-                emissive_texture,
-                double_sided: mat.double_sided,
-                cull_mode: if mat.double_sided {
-                    None
-                } else {
-                    Some(bevy::render::render_resource::Face::Back)
-                },
-                unlit: mat.unlit,
-                ior: mat.ior,
-                reflectance: mat.reflectance,
-                flip_normal_map_y: mat.flip_normal_map_y,
-                uv_transform,
-                ..default()
-            });
-            material_handles.push(handle);
-        }
-
+        // 1. 仅登记材质规格到 ChunkMaterialPool，待区块流送激活时再按引用计数懒加载材质与贴图
         let fallback_mat = standard_materials.add(StandardMaterial::default());
+        material_pool.prefix = prefix.clone();
+        material_pool.specs = manifest.materials.clone();
+        material_pool.fallback = fallback_mat;
+        material_pool.loaded.clear();
+
         let mut chunk_map: HashMap<String, ChunkAccumulator> = HashMap::new();
         let mut meshlet_scene_min = Vec3::splat(f32::INFINITY);
         let mut meshlet_scene_max = Vec3::splat(f32::NEG_INFINITY);
@@ -508,12 +591,9 @@ fn setup_meshlet_scene(
         let mut mesh3d_scene_max = Vec3::splat(f32::NEG_INFINITY);
         let mut has_mesh3d_bounds = false;
 
+        let mut file_size_cache: HashMap<String, u64> = HashMap::new();
         // 2. 将 Meshlet 实例按 chunk 聚合并累计世界空间包围盒
         for inst in &manifest.meshlet_instances {
-            let mat_handle = material_handles
-                .get(inst.material_id as usize)
-                .cloned()
-                .unwrap_or_else(|| fallback_mat.clone());
             let tf = Transform {
                 translation: Vec3::from_array(inst.translation),
                 rotation: Quat::from_array(inst.rotation),
@@ -532,23 +612,52 @@ fn setup_meshlet_scene(
             let cast_shadows = config.shadows_enabled
                 && inst.cast_shadows
                 && (inst.dynamic || static_casts_realtime_shadow);
+            let mut stat_size = |rel_path_raw: &str| -> u64 {
+                *file_size_cache
+                    .entry(rel_path_raw.to_string())
+                    .or_insert_with(|| {
+                        let rel = rel_path_raw.replace('\\', "/");
+                        std::fs::metadata(config.scene_dir.join(&rel))
+                            .map(|m| m.len())
+                            .unwrap_or(0)
+                    })
+            };
+            let file_size_bytes = stat_size(&inst.mesh);
+            let proxy_rel_opt = inst.proxy_mesh.as_deref().filter(|p| !p.is_empty());
+            let (proxy_asset_path, proxy_file_size_bytes) = if let Some(proxy_rel) = proxy_rel_opt {
+                let sz = stat_size(proxy_rel);
+                if sz > 0 {
+                    (Some(format!("{prefix}{proxy_rel}")), sz)
+                } else {
+                    (None, 0)
+                }
+            } else {
+                (None, 0)
+            };
+            let world_center = (wmin + wmax) * 0.5;
+            let ext = (wmax - wmin).max(Vec3::ZERO);
+            let importance_score = 2.0 * (ext.x * ext.y + ext.y * ext.z + ext.z * ext.x);
 
             let acc = chunk_map.entry(inst.chunk.clone()).or_default();
             acc.expand_bounds(wmin, wmax);
             acc.meshlets.push(ChunkMeshletItem {
                 asset_path: format!("{prefix}{}", inst.mesh),
-                material: mat_handle,
+                proxy_asset_path,
+                proxy_file_size_bytes,
+                material_id: inst.material_id,
+                material: None,
                 transform: tf,
                 cast_shadows,
+                file_size_bytes,
+                world_center,
+                world_aabb_min: wmin,
+                world_aabb_max: wmax,
+                importance_score,
             });
         }
 
         // 3. 将 Mesh3d LOD / 半透明实例按 chunk 聚合
         for inst in &manifest.mesh3d_instances {
-            let mat_handle = material_handles
-                .get(inst.material_id as usize)
-                .cloned()
-                .unwrap_or_else(|| fallback_mat.clone());
             let tf = Transform {
                 translation: Vec3::from_array(inst.translation),
                 rotation: Quat::from_array(inst.rotation),
@@ -578,7 +687,8 @@ fn setup_meshlet_scene(
             acc.mesh3ds.push(ChunkMesh3dItem {
                 name: inst.name.clone(),
                 asset_path: format!("{prefix}{}", inst.mesh),
-                material: mat_handle,
+                material_id: inst.material_id,
+                material: None,
                 transform: tf,
                 lod_distances: inst.lod_distances.clone(),
                 is_transparent,
@@ -590,7 +700,10 @@ fn setup_meshlet_scene(
 
         // 4. 生成所有 SceneChunk 实体交由 StreamingPlugin 统一流送调度
         let chunk_count = chunk_map.len();
-        for (chunk_name, acc) in chunk_map {
+        for (chunk_name, mut acc) in chunk_map {
+            // 区块内部按世界包围盒表面积降序排序：保证大墙面、地面、主柱、穹顶优先于小雕花/碎件加载
+            acc.meshlets
+                .sort_by(|a, b| b.importance_score.total_cmp(&a.importance_score));
             commands.spawn((
                 Name::new(format!("Chunk:{chunk_name}")),
                 SceneChunk {
@@ -601,6 +714,8 @@ fn setup_meshlet_scene(
                     mesh3ds: acc.mesh3ds,
                     meshlet_handles: HashMap::new(),
                     mesh3d_handles: HashMap::new(),
+                    active_material_ids: HashSet::new(),
+                    acquired_materials: HashMap::new(),
                     spawned_entities: Vec::new(),
                     loaded: false,
                     pending_meshlet_cursor: 0,
@@ -727,19 +842,29 @@ fn setup_meshlet_scene(
 
                         let (shadow_depth_bias, shadow_normal_bias, est_texel) =
                             resolve_shadow_biases(&config);
-                        // 当 VLM 静态软阴影掩码激活且静态物体免投实时阴影时，实时 CSM 仅服务动态角色，自动收缩为 1 级联近景高精阴影
+                        // 当 VLM 启用时，无论是否开启近景静态实时阴影，仅使用 1 级联高精度阴影，避免多层 CSM 开销：
+                        // - 静态近景实时阴影开启时：覆盖 first_cascade_distance (~14m) 并平滑过渡到 VLM
+                        // - 仅动态角色投射时：同样保持 1 级联服务近景动态角色
+                        let hybrid_near_rt = config.vlm_active && config.static_realtime_shadows;
                         let char_only_csm = config.vlm_active && !config.static_realtime_shadows;
-                        let num_cascades = if char_only_csm {
+                        let single_near_cascade = hybrid_near_rt || char_only_csm;
+                        let num_cascades = if single_near_cascade {
                             1
                         } else {
                             config.shadow_cascades.clamp(1, 4)
                         };
-                        let max_dist = if char_only_csm {
+                        let max_dist = if hybrid_near_rt {
+                            config.first_cascade_distance.clamp(8.0, 18.0)
+                        } else if char_only_csm {
                             config.first_cascade_distance.max(14.0).min(config.shadow_distance.max(14.0))
                         } else {
                             config.shadow_distance.max(6.0)
                         };
-                        let first_bound = config.first_cascade_distance.clamp(3.0, max_dist * 0.8);
+                        let first_bound = if single_near_cascade {
+                            max_dist
+                        } else {
+                            config.first_cascade_distance.clamp(3.0, max_dist * 0.8)
+                        };
                         if enable_shadow {
                             info!(
                                 "  [阴影配置] {}px × {} casc (近距 {:.1}m / 最远 {:.1}m, 首级纹素约 {:.3}m{}): depth_bias={:.3}, normal_bias={:.3}",
@@ -748,7 +873,13 @@ fn setup_meshlet_scene(
                                 first_bound,
                                 max_dist,
                                 est_texel,
-                                if char_only_csm { ", VLM 静态阴影减负: 仅动态角色投射实时阴影" } else { "" },
+                                if hybrid_near_rt {
+                                    ", 混合近景实时太阳阴影 -> 平滑过渡 VLM"
+                                } else if char_only_csm {
+                                    ", VLM 静态阴影减负: 仅动态角色投射实时阴影"
+                                } else {
+                                    ""
+                                },
                                 shadow_depth_bias,
                                 shadow_normal_bias
                             );
@@ -938,11 +1069,20 @@ fn setup_meshlet_scene(
                 if path.extension().and_then(|s| s.to_str()) == Some("meshlet_mesh")
                     && let Some(fname) = path.file_name().and_then(|s| s.to_str())
                 {
+                    let file_size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     items.push(ChunkMeshletItem {
                         asset_path: format!("{prefix}meshes/{fname}"),
-                        material: default_mat.clone(),
+                        proxy_asset_path: None,
+                        proxy_file_size_bytes: 0,
+                        material_id: 0,
+                        material: Some(default_mat.clone()),
                         transform: Transform::default(),
                         cast_shadows: config.shadows_enabled,
+                        file_size_bytes,
+                        world_center: Vec3::ZERO,
+                        world_aabb_min: Vec3::splat(-10.0),
+                        world_aabb_max: Vec3::splat(10.0),
+                        importance_score: file_size_bytes as f32,
                     });
                 }
             }
@@ -959,6 +1099,8 @@ fn setup_meshlet_scene(
                 mesh3ds: Vec::new(),
                 meshlet_handles: HashMap::new(),
                 mesh3d_handles: HashMap::new(),
+                active_material_ids: HashSet::new(),
+                acquired_materials: HashMap::new(),
                 spawned_entities: Vec::new(),
                 loaded: false,
                 pending_meshlet_cursor: 0,

@@ -39,11 +39,11 @@ use irradiance::{IrradianceConfig, IrradianceScenePlugin};
 use lod_loader::Mesh3dLodPlugin;
 use scene_loader::{
     find_manifest_path, MeshletSceneConfig, MeshletSceneManifest, MeshletScenePlugin,
-    SceneInitialView, SceneWorldHdri,
+    SceneInitialView, SceneLightingZone, SceneWorldHdri,
 };
 use skybox::{SkyboxConfig, SkyboxScenePlugin};
 use streaming::{StreamingConfig, StreamingPlugin};
-use vlm::{find_vlm_file_in_dir, VlmConfig, VlmScenePlugin};
+use vlm::{find_vlm_file_in_dir, ResolvedLightingZone, VlmConfig, VlmScenePlugin};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -62,23 +62,17 @@ struct Cli {
     #[arg(long)]
     manifest: Option<String>,
 
-    /// Irradiance Volume .ktx2 路径（相对于 Bevy assets 目录）
-    #[arg(
-        long,
-        default_value = "irradiance_volumes/lego_technic_bugatti_chiron_lighted_Irradiance_Info.ktx2"
-    )]
-    irradiance_ktx2: String,
+    /// 可选：外部 Irradiance Volume .ktx2 路径（覆盖清单自带集成探针）
+    #[arg(long)]
+    irradiance_ktx2: Option<String>,
 
-    /// Irradiance Volume .meta.json 路径（相对于 Bevy assets 目录）
-    #[arg(
-        long,
-        default_value = "irradiance_volumes/lego_technic_bugatti_chiron_lighted_Irradiance_Info.meta.json"
-    )]
-    irradiance_meta: String,
+    /// 可选：外部 Irradiance Volume .meta.json 路径（配合 --irradiance-ktx2 使用）
+    #[arg(long)]
+    irradiance_meta: Option<String>,
 
-    /// Irradiance Volume 间接光强度
-    #[arg(long, default_value_t = 1200.0)]
-    irradiance_intensity: f32,
+    /// Irradiance Volume 间接光强度（清单自带探针默认 1.0，外部 Mutbaker meta 默认 1200.0）
+    #[arg(long)]
+    irradiance_intensity: Option<f32>,
 
     /// 禁用按距离流送（全部实例常驻）
     #[arg(long, default_value_t = false)]
@@ -89,24 +83,44 @@ struct Cli {
     max_lights: usize,
 
     /// 区块加载时每帧最多生成的 Meshlet 实体数，避免 GPU staging/PersistentBuffer 同帧暴涨触发 TDR（0 表示不限制）
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 8)]
     max_spawns_per_frame: usize,
 
     /// 区块加载时每帧最多发起加载/展开的 Mesh3d_LOD 项数，避免大面积植被同帧暴涨卡顿（0 表示不限制）
     #[arg(long, default_value_t = 32)]
     max_mesh3d_spawns_per_frame: usize,
 
-    /// 手动覆盖初始相机世界坐标（格式 `x,y,z`，如 `--camera-pos 72,155,-60`）
-    #[arg(long)]
+    /// 手动覆盖初始相机世界坐标（格式 `x,y,z`，如 `--camera-pos -36,5,0`）
+    #[arg(long, allow_hyphen_values = true)]
     camera_pos: Option<String>,
 
     /// 区块开始异步加载的相机距离（米，匹配 --grid-size 10 空间切分）
-    #[arg(long, default_value_t = 32.0)]
+    #[arg(long, default_value_t = 45.0)]
     load_distance: f32,
 
     /// 区块滞后卸载的相机距离（米）
-    #[arg(long, default_value_t = 45.0)]
+    #[arg(long, default_value_t = 65.0)]
     unload_distance: f32,
+
+    /// 双层流送 Layer 1 高精细节升格距离（米，结合前向速度预取焦点）
+    #[arg(long, default_value_t = 18.0)]
+    detail_distance: f32,
+
+    /// 双层流送 Layer 1 高精细节回落至 Layer 0 代理的卸载距离（米）
+    #[arg(long, default_value_t = 28.0)]
+    detail_unload_distance: f32,
+
+    /// 双层流送 Layer 1 高精细节常驻预算上限 (MB)
+    #[arg(long, default_value_t = 450)]
+    detail_budget_mb: u64,
+
+    /// 每帧最多发起的 Layer 1 高精网格异步升格数量
+    #[arg(long, default_value_t = 2)]
+    max_detail_upgrades_per_frame: usize,
+
+    /// Meshlet 磁盘资产常驻预算上限 (MB，防止超大型场景突破 DX12 2GiB 单缓冲上限；0 表示不限制)
+    #[arg(long, default_value_t = 1800)]
+    meshlet_budget_mb: u64,
 
     /// 窗口渲染宽度（像素，默认 960 适配 8cx Gen 3 等集显以兼顾阴影与 30+ FPS；可指定 1280）
     #[arg(long, default_value_t = 960)]
@@ -120,19 +134,19 @@ struct Cli {
     #[arg(long, default_value_t = 1.0)]
     scale_factor: f32,
 
-    /// 平行光阴影贴图尺寸（2 的幂，默认 512 适配集显；0 表示关闭实时阴影投射以大幅提帧）
+    /// 平行光阴影贴图尺寸（2 的幂，默认 512 适配集显配合 VLM 静态阴影；0 表示关闭实时阴影投射）
     #[arg(long, default_value_t = 512)]
     shadow_size: usize,
 
-    /// 平行光阴影覆盖最远半径（米）；配合 2 级联可在 512px 下同时兼顾近处锐度与远处阴影显示距离
-    #[arg(long, default_value_t = 48.0)]
+    /// 平行光阴影覆盖最远半径（米）
+    #[arg(long, default_value_t = 12.0)]
     shadow_distance: f32,
 
-    /// 平行光阴影级联数（1~4，默认 2 级联 @ 512px：纹素面积仅为单级 1024px 的一半，远景不断、近景更清）
-    #[arg(long, default_value_t = 2)]
+    /// 平行光阴影级联数（1~4，启用 VLM 混合阴影时自动使用 1 级联近景高精阴影）
+    #[arg(long, default_value_t = 1)]
     shadow_cascades: usize,
 
-    /// 第 1 级联（高精度近景阴影）覆盖半径（米，仅当级联数 > 1 时生效）
+    /// 第 1 级联（近景静态 + 动态混合实时太阳阴影）覆盖半径（米）
     #[arg(long, default_value_t = 12.0)]
     first_cascade_distance: f32,
 
@@ -220,29 +234,53 @@ struct Cli {
     #[arg(long, default_value_t = 1.0)]
     vlm_intensity: f32,
 
-    /// 即使启用了 VLM 也强制静态场景继续投射实时 CSM 阴影（默认关闭以省去静态高模阴影光栅化开销，仅动态角色投射实时阴影）
+    /// 启用 VLM 时仍在近景 (0..~14m) 保留静态场景实时太阳阴影（默认开启，平滑过渡至 VLM 静态阴影；可用 --no-static-realtime-shadows 关闭）
     #[arg(long, default_value_t = false)]
     static_realtime_shadows: bool,
 
-    /// Meshlet 屏幕空间 LOD 误差阈值（渲染像素，默认 0.50 兼顾近景枝条细节；可用 , / . 键实时调节）
-    #[arg(long, default_value_t = 0.5)]
+    /// 禁用启用 VLM 时的近景静态实时太阳阴影，仅动态角色投射实时阴影（静态表面纯用 VLM）
+    #[arg(long, default_value_t = false)]
+    no_static_realtime_shadows: bool,
+
+    /// Meshlet 屏幕空间 LOD 误差阈值（渲染像素，默认 0.45 保持近景几何结构完整性；可用 , / . 键实时调节）
+    #[arg(long, default_value_t = 0.45)]
     meshlet_lod_error: f32,
 
-    /// 远景 Meshlet 屏幕 LOD 误差阈值（渲染像素，默认 2.0；<= --meshlet-lod-error 或 <= 0 表示全距离统一阈值）
-    #[arg(long, default_value_t = 2.0)]
+    /// 远景 Meshlet 屏幕 LOD 误差阈值（渲染像素，默认 1.8；<= --meshlet-lod-error 或 <= 0 表示全距离统一阈值）
+    #[arg(long, default_value_t = 1.8)]
     meshlet_lod_far_error: f32,
 
     /// Meshlet 远景 LOD 放宽起始距离（米，实例包围球距相机距离）
-    #[arg(long, default_value_t = 5.0)]
+    #[arg(long, default_value_t = 6.0)]
     meshlet_lod_near_dist: f32,
 
     /// Meshlet 远景 LOD 达到最大阈值的距离（米）
-    #[arg(long, default_value_t = 30.0)]
+    #[arg(long, default_value_t = 26.0)]
     meshlet_lod_far_dist: f32,
 
-    /// Meshlet 阴影视图 LOD 误差阈值（阴影纹素，默认 2.0）
-    #[arg(long, default_value_t = 2.0)]
+    /// Meshlet 阴影视图 LOD 误差阈值（阴影纹素，默认 3.0 以降低近景静态阴影光栅化开销）
+    #[arg(long, default_value_t = 3.0)]
     meshlet_shadow_lod_error: f32,
+
+    /// 禁用基于目标帧率的 Meshlet LOD 精度自动调节（默认开启，按帧耗时动态调节屏幕空间误差阈值）
+    #[arg(long, default_value_t = false)]
+    no_auto_lod: bool,
+
+    /// Meshlet LOD 自动调节的目标帧率 (FPS，默认 60.0)
+    #[arg(long, default_value_t = 60.0)]
+    target_fps: f32,
+}
+
+#[derive(Resource, Clone)]
+pub struct AutoMeshletLod {
+    pub enabled: bool,
+    pub target_fps: f32,
+    pub base_near_error: f32,
+    pub base_far_error: f32,
+    pub max_near_error: f32,
+    pub max_far_error: f32,
+    pub current_scale: f32,
+    pub motion_boost: f32,
 }
 
 #[derive(Resource, Clone)]
@@ -317,20 +355,34 @@ fn resolve_external_asset_source(app: &mut App, raw_path: &str, source_name: &st
     raw_path.to_string()
 }
 
-fn peek_manifest_extras(
-    scene_dir: &Path,
-    manifest_file: Option<&str>,
-) -> (Option<SceneWorldHdri>, Option<String>) {
+#[derive(Default)]
+struct PeekedManifestExtras {
+    world_hdri: Option<SceneWorldHdri>,
+    vlm_file: Option<String>,
+    irradiance_file: Option<String>,
+    irradiance_bounds_min: Option<[f32; 3]>,
+    irradiance_bounds_max: Option<[f32; 3]>,
+    lighting_zones: Vec<SceneLightingZone>,
+}
+
+fn peek_manifest_extras(scene_dir: &Path, manifest_file: Option<&str>) -> PeekedManifestExtras {
     let Some(manifest_path) = find_manifest_path(scene_dir, manifest_file) else {
-        return (None, None);
+        return PeekedManifestExtras::default();
     };
     let Ok(bytes) = std::fs::read(manifest_path) else {
-        return (None, None);
+        return PeekedManifestExtras::default();
     };
     let Ok(manifest) = serde_json::from_slice::<MeshletSceneManifest>(&bytes) else {
-        return (None, None);
+        return PeekedManifestExtras::default();
     };
-    (manifest.world_hdri, manifest.vlm_file)
+    PeekedManifestExtras {
+        world_hdri: manifest.world_hdri,
+        vlm_file: manifest.vlm_file,
+        irradiance_file: manifest.irradiance_file,
+        irradiance_bounds_min: manifest.irradiance_bounds_min,
+        irradiance_bounds_max: manifest.irradiance_bounds_max,
+        lighting_zones: manifest.lighting_zones,
+    }
 }
 
 /// 优先解析为 `meshlet_scene://` 相对路径，其次通过外部文件源或内置 `assets/` 加载
@@ -358,38 +410,140 @@ fn main() {
         AssetSourceBuilder::platform_default(&scene_dir_str, None),
     );
 
-    let ktx2_asset_path =
-        resolve_external_asset_source(&mut app, &cli.irradiance_ktx2, "irradiance_ktx2_src");
-    let meta_asset_path =
-        resolve_external_asset_source(&mut app, &cli.irradiance_meta, "irradiance_meta_src");
-
-    let (manifest_hdri_raw, manifest_vlm_file) =
-        peek_manifest_extras(&cli.scene_dir, cli.manifest.as_deref());
+    let peeked = peek_manifest_extras(&cli.scene_dir, cli.manifest.as_deref());
     let manifest_hdri = if cli.no_skybox {
         None
     } else {
-        manifest_hdri_raw
+        peeked.world_hdri.clone()
     };
 
-    // 自动随场景发现并读取预构建 Virtual Lightmap（无需额外命令行参数）：
-    // 优先 --vlm 覆盖 -> 清单中的 vlm_file -> 自动扫描 scene_dir 下的 *.vlm.bin
-    let raw_vlm_path = if cli.no_vlm {
+    // 解析多 Zone 分区光照（Scope A 分区热切换）
+    let resolved_zones: Vec<ResolvedLightingZone> = if cli.no_vlm || cli.vlm.is_some() {
+        Vec::new()
+    } else {
+        peeked
+            .lighting_zones
+            .iter()
+            .enumerate()
+            .map(|(zi, z)| {
+                let vlm_asset_path = resolve_scene_or_external_asset(
+                    &mut app,
+                    &cli.scene_dir,
+                    &z.vlm_file,
+                    &format!("zone_vlm_{zi}"),
+                );
+                let irradiance_asset_path = z.irradiance_file.as_deref().map(|p| {
+                    resolve_scene_or_external_asset(
+                        &mut app,
+                        &cli.scene_dir,
+                        p,
+                        &format!("zone_irr_{zi}"),
+                    )
+                });
+                ResolvedLightingZone {
+                    id: z.id.clone(),
+                    bounds_min: Vec3::from_array(z.bounds_min),
+                    bounds_max: Vec3::from_array(z.bounds_max),
+                    vlm_asset_path,
+                    irradiance_asset_path,
+                    irradiance_bounds_min: z.irradiance_bounds_min.map(Vec3::from_array),
+                    irradiance_bounds_max: z.irradiance_bounds_max.map(Vec3::from_array),
+                }
+            })
+            .collect()
+    };
+
+    // 解析单区 VLM（仅在非多 Zone 模式或显式 --vlm 覆盖时启用）
+    let raw_vlm_path = if cli.no_vlm || !resolved_zones.is_empty() {
         None
     } else {
         cli.vlm
             .clone()
-            .or(manifest_vlm_file)
+            .or(peeked.vlm_file.clone())
             .or_else(|| find_vlm_file_in_dir(&cli.scene_dir))
     };
     let vlm_asset_path = raw_vlm_path.as_deref().map(|p| {
         resolve_scene_or_external_asset(&mut app, &cli.scene_dir, p, "vlm_external_src")
     });
-    let vlm_active = vlm_asset_path.is_some();
+    let vlm_active = vlm_asset_path.is_some() || !resolved_zones.is_empty();
+    let static_rt_shadows = cli.static_realtime_shadows && !cli.no_static_realtime_shadows;
+    let near_rt_shadow_fade = if vlm_active && static_rt_shadows && cli.shadow_size > 0 {
+        let near_max = cli.first_cascade_distance.clamp(8.0, 18.0);
+        Vec2::new(near_max * 0.72, near_max * 0.95)
+    } else {
+        Vec2::ZERO
+    };
     let vlm_config = VlmConfig {
         asset_path: vlm_asset_path,
+        zones: resolved_zones.clone(),
         enabled: vlm_active,
         intensity: cli.vlm_intensity,
+        near_rt_shadow_fade,
         ..default()
+    };
+
+    // 解析 3D Irradiance Volume：
+    // 1. CLI 显式覆盖 (--irradiance-ktx2 / --irradiance-meta)
+    // 2. 多 Zone 分区热切换 (由 ZoneLightingManager 同步管理)
+    // 3. Manifest v3 自带单区集成探针 (无需任何 CLI 参数)
+    let irradiance_config = if let Some(ref raw_ktx2) = cli.irradiance_ktx2 {
+        let ktx2_asset_path =
+            Some(resolve_external_asset_source(&mut app, raw_ktx2, "irradiance_ktx2_src"));
+        let meta_asset_path = cli
+            .irradiance_meta
+            .as_deref()
+            .map(|m| resolve_external_asset_source(&mut app, m, "irradiance_meta_src"));
+        let explicit_bounds = if meta_asset_path.is_none() {
+            peeked.irradiance_bounds_min.zip(peeked.irradiance_bounds_max)
+        } else {
+            None
+        };
+        let default_intensity = if meta_asset_path.is_some() { 1200.0 } else { 1.0 };
+        IrradianceConfig {
+            ktx2_asset_path,
+            meta_asset_path,
+            explicit_bounds,
+            managed_by_zones: false,
+            enabled: true,
+            intensity: cli.irradiance_intensity.unwrap_or(default_intensity),
+        }
+    } else if !resolved_zones.is_empty() {
+        IrradianceConfig {
+            ktx2_asset_path: None,
+            meta_asset_path: None,
+            explicit_bounds: None,
+            managed_by_zones: true,
+            enabled: true,
+            intensity: cli.irradiance_intensity.unwrap_or(1.0),
+        }
+    } else if let (Some(irr_file), Some(bmin), Some(bmax)) = (
+        peeked.irradiance_file.as_deref(),
+        peeked.irradiance_bounds_min,
+        peeked.irradiance_bounds_max,
+    ) {
+        let ktx2_asset_path = Some(resolve_scene_or_external_asset(
+            &mut app,
+            &cli.scene_dir,
+            irr_file,
+            "scene_irradiance_src",
+        ));
+        IrradianceConfig {
+            ktx2_asset_path,
+            meta_asset_path: None,
+            explicit_bounds: Some((bmin, bmax)),
+            managed_by_zones: false,
+            enabled: true,
+            intensity: cli.irradiance_intensity.unwrap_or(1.0),
+        }
+    } else {
+        IrradianceConfig {
+            ktx2_asset_path: None,
+            meta_asset_path: None,
+            explicit_bounds: None,
+            managed_by_zones: false,
+            enabled: false,
+            intensity: cli.irradiance_intensity.unwrap_or(1.0),
+        }
     };
     let raw_skybox_path = if cli.no_skybox {
         None
@@ -487,7 +641,19 @@ fn main() {
         shadow_error_threshold: lod_shadow_error,
     };
 
+    let auto_meshlet_lod = AutoMeshletLod {
+        enabled: !cli.no_auto_lod,
+        target_fps: cli.target_fps.clamp(24.0, 120.0),
+        base_near_error: lod_near_error,
+        base_far_error: lod_far_error.unwrap_or(lod_near_error.max(1.8)),
+        max_near_error: 0.95,
+        max_far_error: 3.2,
+        current_scale: 1.0,
+        motion_boost: 1.0,
+    };
+
     app.insert_resource(meshlet_lod_settings)
+        .insert_resource(auto_meshlet_lod)
         .insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
         brightness: 0.02,
@@ -521,13 +687,9 @@ fn main() {
         default_sun_illuminance: cli.default_sun_illuminance,
         default_point_lumens: cli.default_point_lumens,
         vlm_active,
-        static_realtime_shadows: cli.static_realtime_shadows,
+        static_realtime_shadows: static_rt_shadows,
     })
-    .insert_resource(IrradianceConfig {
-        ktx2_asset_path,
-        meta_asset_path,
-        intensity: cli.irradiance_intensity,
-    })
+    .insert_resource(irradiance_config)
     .insert_resource(vlm_config)
     .insert_resource(skybox_config)
     .insert_resource(CameraOverridePos(
@@ -539,6 +701,11 @@ fn main() {
         unload_distance: cli.unload_distance.max(cli.load_distance + 8.0),
         max_spawns_per_frame: cli.max_spawns_per_frame,
         max_mesh3d_spawns_per_frame: cli.max_mesh3d_spawns_per_frame,
+        meshlet_budget_bytes: cli.meshlet_budget_mb.saturating_mul(1024 * 1024),
+        detail_distance: cli.detail_distance.max(4.0),
+        detail_unload_distance: cli.detail_unload_distance.max(cli.detail_distance + 4.0),
+        detail_budget_bytes: cli.detail_budget_mb.saturating_mul(1024 * 1024),
+        max_detail_upgrades_per_frame: cli.max_detail_upgrades_per_frame,
         ..default()
     })
         .add_plugins((
