@@ -749,17 +749,20 @@ fn simplify_meshlet_group(
 
     if !foliage_mode {
         // Simplify the group to ~50% triangle count while weighing both normals and UVs
+        // and keeping triangles regular so coplanar tiled floors do not collapse into sliver fans.
         let mut error = 0.0;
         let simplified_group_indices = simplify_with_attributes_and_locks(
             &group_indices,
             vertices,
             vertex_attributes,
-            &[0.5, 0.5, 0.5, 1.0, 1.0],
+            &[0.8, 0.8, 0.8, 1.0, 1.0],
             vertex_stride,
             vertex_locks,
             group_indices.len() / 2,
             f32::MAX,
-            SimplifyOptions::Sparse | SimplifyOptions::ErrorAbsolute,
+            SimplifyOptions::Sparse
+                | SimplifyOptions::ErrorAbsolute
+                | SimplifyOptions::Regularize,
             Some(&mut error),
         );
 
@@ -772,19 +775,20 @@ fn simplify_meshlet_group(
         }
 
         // Retry with SimplifyOptions::Permissive while keeping inter-group borders locked
-        // so UV/normal-split Zorah meshes can build deeper watertight LOD levels.
+        // and strong normal/UV + Regularize protection so Zorah meshes build watertight LOD levels.
         let mut perm_error = 0.0;
         let perm_indices = simplify_with_attributes_and_locks(
             &group_indices,
             vertices,
             vertex_attributes,
-            &[0.5, 0.5, 0.5, 1.0, 1.0],
+            &[0.8, 0.8, 0.8, 1.0, 1.0],
             vertex_stride,
             vertex_locks,
             group_indices.len() / 2,
             f32::MAX,
             SimplifyOptions::Sparse
                 | SimplifyOptions::ErrorAbsolute
+                | SimplifyOptions::Regularize
                 | SimplifyOptions::Permissive,
             Some(&mut perm_error),
         );

@@ -554,6 +554,44 @@ fn compact_indexed_mesh(
     (new_pos, new_norm, new_uv, new_idx)
 }
 
+/// 修复简化后可能残留的跨硬边错位法线：若三角形角点法线与真实几何面法线夹角 > ~69.5° (`dot < 0.35`)，
+/// 分裂该角点并对齐至三角形几何面法线，从数学上杜绝地板放射黑纹与穹顶黑白锯齿块。
+fn repair_corrupted_normals(
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    indices: &mut [u32],
+) {
+    if normals.len() != positions.len() || uvs.len() != positions.len() {
+        return;
+    }
+    for tri in indices.chunks_exact_mut(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue;
+        }
+        let p0 = Vec3::from_array(positions[i0]);
+        let p1 = Vec3::from_array(positions[i1]);
+        let p2 = Vec3::from_array(positions[i2]);
+        let cross = (p1 - p0).cross(p2 - p0);
+        if cross.length_squared() <= 1e-16 {
+            continue;
+        }
+        let gn = cross.normalize();
+        for slot in tri.iter_mut() {
+            let idx = *slot as usize;
+            let vn = Vec3::from_array(normals[idx]).normalize_or(gn);
+            if vn.dot(gn) < 0.35 {
+                let new_idx = positions.len() as u32;
+                positions.push(positions[idx]);
+                normals.push(gn.to_array());
+                uvs.push(uvs[idx]);
+                *slot = new_idx;
+            }
+        }
+    }
+}
+
 fn presimplify_geometry(
     positions: Vec<[f32; 3]>,
     normals: Option<Vec<[f32; 3]>>,
@@ -603,29 +641,27 @@ fn presimplify_geometry(
 
     let target_indices = (target_tris.max(8) * 3).min(indices.len());
     let simplified = if !allow_sloppy_fallback {
-        // Pass 1: 5 通道 [nx, ny, nz, u, v] 属性加权绝对误差 QEM + LockBorder (10 mm * unit_scale)
+        // Pass 1: 严格禁止 Permissive（严防跨硬边倒角吞并法线），LockBorder + ErrorAbsolute (10 mm * unit_scale)
+        // 注意：不可叠加 SimplifyOptions::Regularize，否则 meshopt 的 0.1 球形点权重会给完全平坦地砖附加 0.30*edge_len 误差导致 >3.5cm 网格拒绝简化。
         let mut s = simplify_with_attributes_and_locks(
             &indices,
             &vertex_adapter,
             attr_floats,
-            &[0.45, 0.45, 0.45, 1.0, 1.0],
+            &[0.8, 0.8, 0.8, 1.2, 1.2],
             attr_stride,
             &locks,
             target_indices,
             0.010 * unit_scale,
-            SimplifyOptions::LockBorder
-                | SimplifyOptions::Permissive
-                | SimplifyOptions::ErrorAbsolute,
+            SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
             None,
         );
-        // Pass 2: 针对极密集 3D 铁艺格栅/碎煤/多片微倒角高模有界放宽至 24 mm * unit_scale，
-        // 仍严锁边界并保持强 UV (0.85) 与法线 (0.30) 保护。
+        // Pass 2: 仅当仍明显高于目标面数时允许 Permissive 跨多片小接缝，并维持强法线权重与 ErrorAbsolute (24 mm * unit_scale)
         if s.len() < 12 || s.len() > target_indices.saturating_mul(4) / 3 {
             let s2 = simplify_with_attributes_and_locks(
                 &indices,
                 &vertex_adapter,
                 attr_floats,
-                &[0.30, 0.30, 0.30, 0.85, 0.85],
+                &[0.9, 0.9, 0.9, 1.0, 1.0],
                 attr_stride,
                 &locks,
                 target_indices,
@@ -678,8 +714,13 @@ fn presimplify_geometry(
     if simplified.len() < 3 || simplified.len() >= indices.len() {
         return (positions, Some(resolved_normals), uvs, indices, false);
     }
-    let (cp, cn, cu, ci) = compact_indexed_mesh(positions, Some(resolved_normals), uvs, simplified);
-    (cp, cn, cu, ci, true)
+    let (mut cp, cn, mut cu, mut ci) =
+        compact_indexed_mesh(positions, Some(resolved_normals), uvs, simplified);
+    let mut cn_vec = cn.unwrap_or_else(|| ensure_local_normals(&cp, None, &ci));
+    if !allow_sloppy_fallback {
+        repair_corrupted_normals(&mut cp, &mut cn_vec, &mut cu, &mut ci);
+    }
+    (cp, Some(cn_vec), cu, ci, true)
 }
 
 /// 仅供离线代理烘焙使用的超强体素聚类简化 (`simplify_sloppy`)：不受拓扑断裂/开放边卡死限制
@@ -1491,6 +1532,13 @@ pub fn run_scene_export(
     Ok(())
 }
 
+/// 判定不可见的挡光体：节点名或网格名含 `LightBlocker`（如 `SM_ThroneRoom_LightBlocker_A1_1`），
+/// 这类几何只用于阻挡 VLM 光线，不应出现在最终渲染中。
+fn is_hidden_light_blocker(mesh_name: &str, node_name: &str) -> bool {
+    mesh_name.to_ascii_lowercase().contains("lightblocker")
+        || node_name.to_ascii_lowercase().contains("lightblocker")
+}
+
 /// 从节点 `extras` JSON 解析 Bevy 自定义角标，并继承父级未显式覆盖的字段
 fn resolve_node_tags(node: &gltf::Node, parent: &InheritedNodeTags) -> InheritedNodeTags {
     let mut out = parent.clone();
@@ -2048,8 +2096,20 @@ fn visit_node(
                     let mut target_tris = rule_ratio
                         .map(|r| ((cur_tris as f32 * r).round() as usize).max(16))
                         .unwrap_or(cur_tris);
-                    if ctx.options.max_prim_tris > 0 && target_tris > ctx.options.max_prim_tris {
-                        target_tris = ctx.options.max_prim_tris;
+                    let is_large_architectural_surface = mesh_name.contains("Floor_A")
+                        || mesh_name.contains("Platform_A")
+                        || mesh_name.contains("CupolaInterior")
+                        || mat_name.contains("Floor_MarbleDarkGrey")
+                        || mat_name.contains("CupolaInterior");
+                    if ctx.options.max_prim_tris > 0 {
+                        let effective_max_prim = if is_large_architectural_surface {
+                            ctx.options.max_prim_tris.max(45_000)
+                        } else {
+                            ctx.options.max_prim_tris
+                        };
+                        if target_tris > effective_max_prim {
+                            target_tris = effective_max_prim;
+                        }
                     }
                     if target_tris < cur_tris {
                         let (sp, sn, su, si, did_simplify) = if can_use_fast_sloppy {
@@ -2097,6 +2157,51 @@ fn visit_node(
             // 二次基于精细/简化后局部包围盒的精确实例筛选（防止仅 accessor 粗盒重叠但实例实际在外的误留）
             let (local_min, local_max) = compute_local_aabb(&positions);
             let local_center = (Vec3::from_array(local_min) + Vec3::from_array(local_max)) * 0.5;
+
+            // 不可见挡光体（SM_*LightBlocker*）：仅作为 VLM 遮挡几何参与光照烘焙，绝不导出可渲染 Meshlet，
+            // 否则其 ~2.4 m² 的灰色双面大三角会出现在门洞后方并随 LOD 切换闪烁。
+            if is_hidden_light_blocker(mesh_name, node_name) {
+                if ctx.options.vlm.enabled && !is_transmissive {
+                    let local_n = ensure_local_normals(&positions, normals.as_deref(), &indices);
+                    let mat_info = ctx
+                        .vlm_materials
+                        .get(mat_id as usize)
+                        .copied()
+                        .unwrap_or(VlmMaterialInfo {
+                            diffuse_albedo: [0.5, 0.5, 0.5],
+                            emissive: [0.0, 0.0, 0.0],
+                            double_sided: true,
+                        });
+                    let geom = get_or_insert_vlm_geom(
+                        &mut ctx.vlm_unique_geoms,
+                        (mesh.index(), prim_idx, false),
+                        &positions,
+                        &local_n,
+                        None,
+                        &indices,
+                    );
+                    for inst_world in &active_worlds {
+                        let (wmin, wmax) = transform_local_aabb(local_min, local_max, inst_world);
+                        ctx.vlm_placements.push(VlmPlacement {
+                            geom: geom.clone(),
+                            world: Some(*inst_world),
+                            aabb_min: wmin,
+                            aabb_max: wmax,
+                            mat_info,
+                            uv_tf: None,
+                            alpha_mask_id: u32::MAX,
+                            alpha_cutoff: 0.5,
+                            occluder_only: true,
+                        });
+                    }
+                    ctx.vlm_opaque_occluder_prims += active_worlds.len();
+                }
+                println!(
+                    "  [LightBlocker] '{}' / '{}' 仅作 VLM 遮挡体，已跳过 Meshlet 导出",
+                    node_name, mesh_name
+                );
+                continue;
+            }
 
             if route_to_mesh3d {
                 let effective_tag = if tags.bevy_tag == "MESH3D_TRANS"
@@ -3068,6 +3173,90 @@ struct SceneLightingBakeResult {
     lighting_zones: Vec<SceneLightingZone>,
 }
 
+/// 仅供离线 VLM/AO 射线代理使用的无 UV 约束保拓扑 QEM（允许温和简化至代理预算，严禁 sloppy 变形穿模，并在收尾修正常跨边法线）
+fn presimplify_vlm_proxy_geometry(
+    positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    target_tris: usize,
+) -> (Vec<[f32; 3]>, Option<Vec<[f32; 3]>>, Vec<[f32; 2]>, Vec<u32>, bool) {
+    let cur_tris = indices.len() / 3;
+    if target_tris >= cur_tris || cur_tris < 16 || positions.is_empty() {
+        return (positions, normals, uvs, indices, false);
+    }
+    let pos_bytes: &[u8] = bytemuck::cast_slice(&positions);
+    let Ok(vertex_adapter) = VertexDataAdapter::new(pos_bytes, std::mem::size_of::<[f32; 3]>(), 0)
+    else {
+        return (positions, normals, uvs, indices, false);
+    };
+
+    let resolved_normals = ensure_local_normals(&positions, normals.as_deref(), &indices);
+    let norm_floats: &[f32] = bytemuck::cast_slice(&resolved_normals);
+    let attr_stride = std::mem::size_of::<[f32; 3]>();
+    let locks = vec![false; positions.len()];
+
+    let mut p_min = [f32::INFINITY; 3];
+    let mut p_max = [f32::NEG_INFINITY; 3];
+    for &p in &positions {
+        for c in 0..3 {
+            p_min[c] = p_min[c].min(p[c]);
+            p_max[c] = p_max[c].max(p[c]);
+        }
+    }
+    let diag = ((p_max[0] - p_min[0]).powi(2)
+        + (p_max[1] - p_min[1]).powi(2)
+        + (p_max[2] - p_min[2]).powi(2))
+    .sqrt();
+    let unit_scale = if diag.is_finite() && diag > 1e-4 {
+        (diag / 8.0).clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+
+    let target_indices = (target_tris.max(8) * 3).min(indices.len());
+    let mut simplified = simplify_with_attributes_and_locks(
+        &indices,
+        &vertex_adapter,
+        norm_floats,
+        &[0.6, 0.6, 0.6],
+        attr_stride,
+        &locks,
+        target_indices,
+        0.025 * unit_scale,
+        SimplifyOptions::LockBorder | SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+        None,
+    );
+    if simplified.len() < 12 || simplified.len() > (target_indices * 13) / 10 {
+        let s2 = simplify_with_attributes_and_locks(
+            &indices,
+            &vertex_adapter,
+            norm_floats,
+            &[0.6, 0.6, 0.6],
+            attr_stride,
+            &locks,
+            target_indices,
+            0.065 * unit_scale,
+            SimplifyOptions::LockBorder
+                | SimplifyOptions::Permissive
+                | SimplifyOptions::ErrorAbsolute,
+            None,
+        );
+        if s2.len() >= 12 && (simplified.len() < 12 || s2.len() < simplified.len()) {
+            simplified = s2;
+        }
+    }
+
+    if simplified.len() < 3 || simplified.len() >= indices.len() {
+        return (positions, Some(resolved_normals), uvs, indices, false);
+    }
+    let (mut cp, cn, mut cu, mut ci) =
+        compact_indexed_mesh(positions, Some(resolved_normals), uvs, simplified);
+    let mut cn_vec = cn.unwrap_or_else(|| ensure_local_normals(&cp, None, &ci));
+    repair_corrupted_normals(&mut cp, &mut cn_vec, &mut cu, &mut ci);
+    (cp, Some(cn_vec), cu, ci, true)
+}
+
 fn apply_proxy_decimation_sloppy(
     placements: &mut Vec<VlmPlacement>,
     max_tris: usize,
@@ -3142,13 +3331,12 @@ fn apply_proxy_decimation_sloppy(
                             .clone()
                             .unwrap_or_else(|| vec![[0.0, 0.0]; geom.positions.len()]);
                         let has_uvs = geom.uvs.is_some();
-                        let (sp, sn, su, si, did) = presimplify_geometry(
+                        let (sp, sn, su, si, did) = presimplify_vlm_proxy_geometry(
                             geom.positions.clone(),
                             Some(geom.normals.clone()),
                             dummy_uvs,
                             geom.indices.clone(),
                             target_tris,
-                            false,
                         );
                         let rep = if did {
                             let fixed_normals = ensure_local_normals(&sp, sn.as_deref(), &si);
@@ -3246,6 +3434,78 @@ mod scene_qem_tests {
             presimplify_geometry(positions, Some(normals), uvs, indices, 4, false);
         assert!(si.len() / 3 >= orig_tris - 2);
         assert!(!su.is_empty());
+    }
+
+    #[test]
+    fn presimplify_eliminates_bevel_normal_contamination_and_slivers() {
+        use bevy_math::Vec3;
+        // Construct a flat horizontal marble slab (8x8 subdivisions -> 128 flat tris)
+        // bordered by narrow 1.5cm 90-deg vertical bevel skirts sharing boundary positions with hard normals.
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+
+        let n = 8usize;
+        let size = 1.0f32;
+        for iz in 0..=n {
+            for ix in 0..=n {
+                let x = ix as f32 / n as f32 * size;
+                let z = iz as f32 / n as f32 * size;
+                positions.push([x, 0.0, z]);
+                normals.push([0.0, 1.0, 0.0]);
+                uvs.push([x, z]);
+            }
+        }
+        let stride = n + 1;
+        for iz in 0..n {
+            for ix in 0..n {
+                let i0 = (iz * stride + ix) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride as u32 + 1;
+                let i3 = i0 + stride as u32;
+                indices.extend_from_slice(&[i0, i2, i1, i0, i3, i2]);
+            }
+        }
+        // Attach 1.5cm vertical bevel strip along z=0 sharing boundary X coordinates with -Z normals
+        for ix in 0..n {
+            let x0 = ix as f32 / n as f32 * size;
+            let x1 = (ix + 1) as f32 / n as f32 * size;
+            let b = positions.len() as u32;
+            positions.extend_from_slice(&[
+                [x0, 0.0, 0.0],
+                [x1, 0.0, 0.0],
+                [x1, -0.015, 0.0],
+                [x0, -0.015, 0.0],
+            ]);
+            normals.extend_from_slice(&[[0.0, 0.0, -1.0]; 4]);
+            uvs.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 0.05], [0.0, 0.05]]);
+            indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+
+        let orig_tris = indices.len() / 3;
+        let (sp, sn_opt, _su, si, did) =
+            presimplify_geometry(positions, Some(normals), uvs, indices, 32, false);
+        assert!(did && si.len() / 3 < orig_tris);
+        let sn = sn_opt.expect("normals should be preserved");
+        for tri in si.chunks_exact(3) {
+            let p0 = Vec3::from_array(sp[tri[0] as usize]);
+            let p1 = Vec3::from_array(sp[tri[1] as usize]);
+            let p2 = Vec3::from_array(sp[tri[2] as usize]);
+            let c = (p1 - p0).cross(p2 - p0);
+            if c.length_squared() <= 1e-12 {
+                continue;
+            }
+            let gn = c.normalize();
+            for &vid in tri {
+                let vn = Vec3::from_array(sn[vid as usize]).normalize();
+                assert!(
+                    vn.dot(gn) >= 0.35,
+                    "Post-QEM normal diverged from geometric normal: dot={}",
+                    vn.dot(gn)
+                );
+            }
+        }
     }
 }
 
@@ -3647,5 +3907,17 @@ fn bake_vlm_and_probes_for_scene(
         irradiance_bounds_max: first.as_ref().and_then(|z| z.irradiance_bounds_max),
         irradiance_resolution: first.as_ref().and_then(|z| z.irradiance_resolution),
         lighting_zones,
+    }
+}
+
+#[cfg(test)]
+mod light_blocker_tests {
+    use super::is_hidden_light_blocker;
+
+    #[test]
+    fn detects_light_blocker_by_mesh_or_node_name() {
+        assert!(is_hidden_light_blocker("SM_ThroneRoom_LightBlocker_A1_1_7358ae87d522f70e", "x"));
+        assert!(is_hidden_light_blocker("mesh", "SM_ThroneRoom_LightBlocker_A1_1"));
+        assert!(!is_hidden_light_blocker("SM_ThroneRoom_WallArchGrate_A1_1", "SM_ThroneRoom_WallArchGrate_A1_1"));
     }
 }

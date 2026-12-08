@@ -172,9 +172,9 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     let triangle_id = extractBits(packed_ids, 0u, 7u);
     let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
     let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[0]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[2]));
-    let vertex_0 = load_vertex(&meshlet, vertex_ids[0]);
-    let vertex_1 = load_vertex(&meshlet, vertex_ids[1]);
-    let vertex_2 = load_vertex(&meshlet, vertex_ids[2]);
+    let vertex_0 = load_vertex(meshlet_id, &meshlet, vertex_ids[0]);
+    let vertex_1 = load_vertex(meshlet_id, &meshlet, vertex_ids[1]);
+    let vertex_2 = load_vertex(meshlet_id, &meshlet, vertex_ids[2]);
 
     let instance_id = instanced_offset.instance_id;
     var instance_uniform = meshlet_instance_uniforms[instance_id];
@@ -269,12 +269,12 @@ struct MeshletVertex {
 }
 
 @if(MESHLET_MESH_MATERIAL_PASS)
-fn load_vertex(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> MeshletVertex {
+fn load_vertex(meshlet_id: u32, meshlet: ptr<function, Meshlet>, vertex_id: u32) -> MeshletVertex {
     let normal_and_ao = get_meshlet_vertex_normal_and_ao(meshlet, vertex_id);
     return MeshletVertex(
         get_meshlet_vertex_position(meshlet, vertex_id),
         normal_and_ao.xyz,
-        get_meshlet_vertex_uv(meshlet, vertex_id),
+        get_meshlet_vertex_uv(meshlet_id, meshlet, vertex_id),
         normal_and_ao.w,
     );
 }

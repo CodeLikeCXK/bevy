@@ -264,8 +264,9 @@ fn get_meshlet_vertex_position(meshlet: ptr<function, Meshlet>, vertex_id: u32) 
 @group(2) @binding(3) var<storage, read> meshlet_indices: array<u32>; // Many per meshlet
 @group(2) @binding(4) var<storage, read> meshlet_vertex_positions: array<u32>; // Many per meshlet
 @group(2) @binding(5) var<storage, read> meshlet_vertex_normals: array<u32>; // Many per meshlet
-@group(2) @binding(6) var<storage, read> meshlet_vertex_uvs: array<vec2<f32>>; // Many per meshlet
+@group(2) @binding(6) var<storage, read> meshlet_vertex_uvs: array<u32>; // Packed 2x u16 per meshlet vertex
 @group(2) @binding(7) var<storage, read> meshlet_instance_uniforms: array<Mesh>; // Per entity instance
+@group(2) @binding(8) var<storage, read> meshlet_uv_bounds: array<vec4<f32>>; // (min_u, min_v, scale_u, scale_v) per meshlet
 }
 
 // TODO: Load only twice, instead of 3x in cases where you load 3 indices per thread?
@@ -326,6 +327,9 @@ fn get_meshlet_vertex_normal(meshlet: ptr<function, Meshlet>, vertex_id: u32) ->
 }
 
 @if(MESHLET_MESH_MATERIAL_PASS)
-fn get_meshlet_vertex_uv(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec2<f32> {
-    return meshlet_vertex_uvs[(*meshlet).start_vertex_attribute_id + vertex_id];
+fn get_meshlet_vertex_uv(meshlet_id: u32, meshlet: ptr<function, Meshlet>, vertex_id: u32) -> vec2<f32> {
+    let packed = meshlet_vertex_uvs[(*meshlet).start_vertex_attribute_id + vertex_id];
+    let bounds = meshlet_uv_bounds[meshlet_id];
+    let q = vec2<f32>(f32(packed & 0xffffu), f32((packed >> 16u) & 0xffffu));
+    return bounds.xy + q * bounds.zw;
 }

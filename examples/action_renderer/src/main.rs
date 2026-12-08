@@ -646,8 +646,8 @@ fn main() {
         target_fps: cli.target_fps.clamp(24.0, 120.0),
         base_near_error: lod_near_error,
         base_far_error: lod_far_error.unwrap_or(lod_near_error.max(1.8)),
-        max_near_error: 0.95,
-        max_far_error: 3.2,
+        max_near_error: 0.65,
+        max_far_error: 2.8,
         current_scale: 1.0,
         motion_boost: 1.0,
     };

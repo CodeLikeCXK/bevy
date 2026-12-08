@@ -745,6 +745,14 @@ fn bake_direct_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Pass 2: Multi-bounce Indirect Diffuse GI (chunked by texel & sample batch)
 // ============================================================================
 
+fn clamp_firefly_radiance(c: vec3<f32>, max_lum: f32) -> vec3<f32> {
+    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if (lum > max_lum && lum > 1e-6) {
+        return c * (max_lum / lum);
+    }
+    return c;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn bake_bounce_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let local_i = gid.x;
@@ -780,12 +788,14 @@ fn bake_bounce_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rd = normalize(basis[0] * (r * cos(phi)) + basis[1] * (r * sin(phi)) + n * z);
 
         let hit = trace_closest(origin, rd, t_min, 1e5, backface_guard);
+        var ray_rad = vec3<f32>(0.0);
         if (hit.hit) {
             let cached_irr = lookup_cached_irradiance(hit.pos, hit.normal);
-            batch_sum = batch_sum + cached_irr * hit.albedo + hit.emissive;
+            ray_rad = cached_irr * hit.albedo + hit.emissive;
         } else {
-            batch_sum = batch_sum + sample_sky(rd);
+            ray_rad = sample_sky(rd);
         }
+        batch_sum = batch_sum + clamp_firefly_radiance(ray_rad, 24.0);
     }
 
     var accum = batch_sum;

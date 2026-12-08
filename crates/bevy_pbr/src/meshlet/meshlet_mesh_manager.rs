@@ -14,8 +14,11 @@ use bevy_ecs::{
 use bevy_math::Vec2;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
-    render_resource::{BufferAddress, CommandEncoderDescriptor},
-    renderer::{RenderDevice, RenderQueue},
+    render_resource::{
+        BindingResource, Buffer, BufferAddress, BufferDescriptor, BufferUsages,
+        CommandEncoderDescriptor,
+    },
+    renderer::{RenderAdapterInfo, RenderDevice, RenderQueue},
 };
 use core::ops::Range;
 use tracing::warn;
@@ -33,7 +36,10 @@ pub enum MeshletUploadResult {
 pub struct MeshletMeshManager {
     pub vertex_positions: PersistentGpuBuffer<Arc<[u32]>>,
     pub vertex_normals: PersistentGpuBuffer<Arc<[u32]>>,
-    pub vertex_uvs: PersistentGpuBuffer<Arc<[Vec2]>>,
+    /// Per-vertex packed 2x16-bit normalized UVs relative to each meshlet's `[min_uv, scale]` in `uv_bounds_buffer`.
+    pub vertex_uvs: PersistentGpuBuffer<Arc<[u32]>>,
+    pub uv_bounds_buffer: Buffer,
+    uv_bounds_write_queue: Vec<(Vec<[f32; 4]>, u64)>,
     pub indices: PersistentGpuBuffer<Arc<[u8]>>,
     pub bvh_nodes: PersistentGpuBuffer<Arc<[BvhNode]>>,
     pub meshlets: PersistentGpuBuffer<Arc<[Meshlet]>>,
@@ -43,21 +49,129 @@ pub struct MeshletMeshManager {
     overflowed_assets: HashSet<AssetId<MeshletMesh>>,
 }
 
-pub fn init_meshlet_mesh_manager(mut commands: Commands, render_device: Res<RenderDevice>) {
+pub fn init_meshlet_mesh_manager(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    adapter_info: Option<Res<RenderAdapterInfo>>,
+) {
+    // 集成显卡（如 Windows ARM64 Adreno DX12）单块 CommittedResource 超过 1 GiB 易触发驱动级 OOM，
+    // 在设备初始化阶段收紧单缓冲上限使其可控退避而非崩溃。
+    let max_cap = adapter_info
+        .as_deref()
+        .filter(|info| info.device_type == wgpu_types::DeviceType::IntegratedGpu)
+        .map(|_| 1024 * 1024 * 1024u64);
+    let uv_bounds_buffer = render_device.create_buffer(&BufferDescriptor {
+        label: Some("meshlet_uv_bounds"),
+        size: 0,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
     commands.insert_resource(MeshletMeshManager {
-        vertex_positions: PersistentGpuBuffer::new("meshlet_vertex_positions", &render_device),
-        vertex_normals: PersistentGpuBuffer::new("meshlet_vertex_normals", &render_device),
-        vertex_uvs: PersistentGpuBuffer::new("meshlet_vertex_uvs", &render_device),
-        indices: PersistentGpuBuffer::new("meshlet_indices", &render_device),
-        bvh_nodes: PersistentGpuBuffer::new("meshlet_bvh_nodes", &render_device),
-        meshlets: PersistentGpuBuffer::new("meshlets", &render_device),
-        meshlet_cull_data: PersistentGpuBuffer::new("meshlet_cull_data", &render_device),
+        vertex_positions: PersistentGpuBuffer::new_with_max_size(
+            "meshlet_vertex_positions",
+            &render_device,
+            max_cap,
+        ),
+        vertex_normals: PersistentGpuBuffer::new_with_max_size(
+            "meshlet_vertex_normals",
+            &render_device,
+            max_cap,
+        ),
+        vertex_uvs: PersistentGpuBuffer::new_with_max_size(
+            "meshlet_vertex_uvs",
+            &render_device,
+            max_cap,
+        ),
+        uv_bounds_buffer,
+        uv_bounds_write_queue: Vec::new(),
+        indices: PersistentGpuBuffer::new_with_max_size(
+            "meshlet_indices",
+            &render_device,
+            max_cap,
+        ),
+        bvh_nodes: PersistentGpuBuffer::new_with_max_size(
+            "meshlet_bvh_nodes",
+            &render_device,
+            max_cap,
+        ),
+        meshlets: PersistentGpuBuffer::new_with_max_size("meshlets", &render_device, max_cap),
+        meshlet_cull_data: PersistentGpuBuffer::new_with_max_size(
+            "meshlet_cull_data",
+            &render_device,
+            max_cap,
+        ),
         meshlet_mesh_slices: HashMap::default(),
         overflowed_assets: HashSet::default(),
     });
 }
 
+/// Packs `Vec2<f32>` UVs into `u32` (2x `u16` per vertex) using per-meshlet `[min_u, min_v, scale_u, scale_v]` bounds.
+fn pack_meshlet_uvs(meshlets: &[Meshlet], vertex_uvs: &[Vec2]) -> (Vec<u32>, Vec<[f32; 4]>) {
+    let mut packed = vec![0u32; vertex_uvs.len()];
+    let mut bounds = Vec::with_capacity(meshlets.len());
+
+    for ml in meshlets {
+        let start = ml.start_vertex_attribute_id as usize;
+        let count = ml.vertex_count_minus_one as usize + 1;
+        let end = start.saturating_add(count).min(vertex_uvs.len());
+        if start >= end {
+            bounds.push([0.0, 0.0, 0.0, 0.0]);
+            continue;
+        }
+        let slice = &vertex_uvs[start..end];
+        let mut min_u = f32::INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for uv in slice {
+            if uv.x.is_finite() {
+                min_u = min_u.min(uv.x);
+                max_u = max_u.max(uv.x);
+            }
+            if uv.y.is_finite() {
+                min_v = min_v.min(uv.y);
+                max_v = max_v.max(uv.y);
+            }
+        }
+        if !min_u.is_finite() {
+            min_u = 0.0;
+            max_u = 0.0;
+        }
+        if !min_v.is_finite() {
+            min_v = 0.0;
+            max_v = 0.0;
+        }
+        let span_u = (max_u - min_u).max(0.0);
+        let span_v = (max_v - min_v).max(0.0);
+        let scale_u = if span_u > 1e-7 { span_u / 65535.0 } else { 0.0 };
+        let scale_v = if span_v > 1e-7 { span_v / 65535.0 } else { 0.0 };
+        bounds.push([min_u, min_v, scale_u, scale_v]);
+
+        for (i, uv) in slice.iter().enumerate() {
+            let u = if uv.x.is_finite() { uv.x } else { min_u };
+            let v = if uv.y.is_finite() { uv.y } else { min_v };
+            let qx = if scale_u > 0.0 {
+                ((u - min_u) / scale_u).round().clamp(0.0, 65535.0) as u32
+            } else {
+                0
+            };
+            let qy = if scale_v > 0.0 {
+                ((v - min_v) / scale_v).round().clamp(0.0, 65535.0) as u32
+            } else {
+                0
+            };
+            packed[start + i] = qx | (qy << 16);
+        }
+    }
+
+    (packed, bounds)
+}
+
 impl MeshletMeshManager {
+    pub fn uv_bounds_binding(&self) -> BindingResource<'_> {
+        self.uv_bounds_buffer.as_entire_binding()
+    }
+
     pub fn is_overflowed(&self, asset_id: &AssetId<MeshletMesh>) -> bool {
         self.overflowed_assets.contains(asset_id)
     }
@@ -106,9 +220,12 @@ impl MeshletMeshManager {
         let Some(meshlet_mesh_ref) = assets.get(asset_id) else {
             return MeshletUploadResult::Missing;
         };
+        let packed_uv_bytes = (meshlet_mesh_ref.vertex_uvs.len() * size_of::<u32>()) as u64;
+        let uv_bounds_bytes = (meshlet_mesh_ref.meshlets.len() * size_of::<[f32; 4]>()) as u64;
         let raw_bytes = (meshlet_mesh_ref.vertex_positions.size_in_bytes() as u64)
             .saturating_add(meshlet_mesh_ref.vertex_normals.size_in_bytes() as u64)
-            .saturating_add(meshlet_mesh_ref.vertex_uvs.size_in_bytes() as u64)
+            .saturating_add(packed_uv_bytes)
+            .saturating_add(uv_bounds_bytes)
             .saturating_add(meshlet_mesh_ref.indices.size_in_bytes() as u64)
             .saturating_add(meshlet_mesh_ref.meshlets.size_in_bytes() as u64)
             .saturating_add(meshlet_mesh_ref.bvh.size_in_bytes() as u64)
@@ -125,10 +242,9 @@ impl MeshletMeshManager {
             self.vertex_normals
                 .try_allocate(meshlet_mesh_ref.vertex_normals.size_in_bytes() as u64)
         });
-        let mut uv_slice = norm_slice.as_ref().and_then(|_| {
-            self.vertex_uvs
-                .try_allocate(meshlet_mesh_ref.vertex_uvs.size_in_bytes() as u64)
-        });
+        let mut uv_slice = norm_slice
+            .as_ref()
+            .and_then(|_| self.vertex_uvs.try_allocate(packed_uv_bytes));
         let mut idx_slice = uv_slice.as_ref().and_then(|_| {
             self.indices
                 .try_allocate(meshlet_mesh_ref.indices.size_in_bytes() as u64)
@@ -214,6 +330,8 @@ impl MeshletMeshManager {
         let bvh_root_index = (bvh_node_slice.start / size_of::<BvhNode>() as u64) as u32;
         let aabb = meshlet_mesh.aabb;
         let bvh_depth = meshlet_mesh.bvh_depth;
+        let (packed_uvs, uv_bounds) =
+            pack_meshlet_uvs(&meshlet_mesh.meshlets, &meshlet_mesh.vertex_uvs);
 
         self.vertex_positions.push_allocated(
             Arc::clone(&meshlet_mesh.vertex_positions),
@@ -226,10 +344,12 @@ impl MeshletMeshManager {
             vertex_normals_slice.clone(),
         );
         self.vertex_uvs.push_allocated(
-            Arc::clone(&meshlet_mesh.vertex_uvs),
+            Arc::<[u32]>::from(packed_uvs),
             (),
             vertex_uvs_slice.clone(),
         );
+        self.uv_bounds_write_queue
+            .push((uv_bounds, base_meshlet_index as u64 * size_of::<[f32; 4]>() as u64));
         self.indices.push_allocated(
             Arc::clone(&meshlet_mesh.indices),
             (),
@@ -305,40 +425,55 @@ pub fn perform_pending_meshlet_mesh_writes(
     render_queue: Res<RenderQueue>,
     render_device: Res<RenderDevice>,
 ) {
-    let any_needs_expand = meshlet_mesh_manager.vertex_positions.needs_expand()
-        || meshlet_mesh_manager.vertex_normals.needs_expand()
-        || meshlet_mesh_manager.vertex_uvs.needs_expand()
-        || meshlet_mesh_manager.indices.needs_expand()
-        || meshlet_mesh_manager.bvh_nodes.needs_expand()
-        || meshlet_mesh_manager.meshlets.needs_expand()
-        || meshlet_mesh_manager.meshlet_cull_data.needs_expand();
+    // Expand each persistent buffer one by one so old buffers are released immediately after their copy.
+    meshlet_mesh_manager
+        .vertex_positions
+        .expand_if_needed(&render_device, &render_queue);
+    meshlet_mesh_manager
+        .vertex_normals
+        .expand_if_needed(&render_device, &render_queue);
+    meshlet_mesh_manager
+        .vertex_uvs
+        .expand_if_needed(&render_device, &render_queue);
+    meshlet_mesh_manager
+        .indices
+        .expand_if_needed(&render_device, &render_queue);
+    meshlet_mesh_manager
+        .bvh_nodes
+        .expand_if_needed(&render_device, &render_queue);
+    meshlet_mesh_manager
+        .meshlets
+        .expand_if_needed(&render_device, &render_queue);
+    meshlet_mesh_manager
+        .meshlet_cull_data
+        .expand_if_needed(&render_device, &render_queue);
 
-    if any_needs_expand {
-        let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("meshlet_persistent_buffers_expand"),
+    let target_uv_bounds_size = meshlet_mesh_manager
+        .meshlets
+        .capacity_bytes()
+        .div_ceil(size_of::<Meshlet>() as u64)
+        * size_of::<[f32; 4]>() as u64;
+    if target_uv_bounds_size > meshlet_mesh_manager.uv_bounds_buffer.size() {
+        let new_buffer = render_device.create_buffer(&BufferDescriptor {
+            label: Some("meshlet_uv_bounds"),
+            size: target_uv_bounds_size,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
         });
-        meshlet_mesh_manager
-            .vertex_positions
-            .record_expand(&render_device, &mut encoder);
-        meshlet_mesh_manager
-            .vertex_normals
-            .record_expand(&render_device, &mut encoder);
-        meshlet_mesh_manager
-            .vertex_uvs
-            .record_expand(&render_device, &mut encoder);
-        meshlet_mesh_manager
-            .indices
-            .record_expand(&render_device, &mut encoder);
-        meshlet_mesh_manager
-            .bvh_nodes
-            .record_expand(&render_device, &mut encoder);
-        meshlet_mesh_manager
-            .meshlets
-            .record_expand(&render_device, &mut encoder);
-        meshlet_mesh_manager
-            .meshlet_cull_data
-            .record_expand(&render_device, &mut encoder);
-        render_queue.submit([encoder.finish()]);
+        if meshlet_mesh_manager.uv_bounds_buffer.size() > 0 {
+            let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("meshlet_uv_bounds_expand"),
+            });
+            encoder.copy_buffer_to_buffer(
+                &meshlet_mesh_manager.uv_bounds_buffer,
+                0,
+                &new_buffer,
+                0,
+                meshlet_mesh_manager.uv_bounds_buffer.size(),
+            );
+            render_queue.submit([encoder.finish()]);
+        }
+        meshlet_mesh_manager.uv_bounds_buffer = new_buffer;
     }
 
     meshlet_mesh_manager
@@ -356,4 +491,73 @@ pub fn perform_pending_meshlet_mesh_writes(
     meshlet_mesh_manager
         .meshlet_cull_data
         .flush_writes(&render_queue);
+
+    let mgr = &mut *meshlet_mesh_manager;
+    for (bounds, byte_offset) in mgr.uv_bounds_write_queue.drain(..) {
+        if !bounds.is_empty() {
+            render_queue.write_buffer(
+                &mgr.uv_bounds_buffer,
+                byte_offset,
+                bytemuck::cast_slice(&bounds),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack_meshlet_uvs;
+    use crate::meshlet::asset::Meshlet;
+    use bevy_math::Vec2;
+
+    fn dummy_meshlet(start_attr: u32, vcount: u8) -> Meshlet {
+        Meshlet {
+            start_vertex_position_bit: 0,
+            start_vertex_attribute_id: start_attr,
+            start_index_id: 0,
+            vertex_count_minus_one: vcount.saturating_sub(1),
+            triangle_count: 1,
+            padding: 0,
+            bits_per_vertex_position_channel_x: 0,
+            bits_per_vertex_position_channel_y: 0,
+            bits_per_vertex_position_channel_z: 0,
+            vertex_position_quantization_factor: 0,
+            min_vertex_position_channel_x: 0.0,
+            min_vertex_position_channel_y: 0.0,
+            min_vertex_position_channel_z: 0.0,
+        }
+    }
+
+    #[test]
+    fn pack_meshlet_uvs_roundtrip_high_precision() {
+        let meshlets = [dummy_meshlet(0, 3), dummy_meshlet(3, 2)];
+        let uvs = [
+            Vec2::new(-8.035636, -3.992376),
+            Vec2::new(10.472895, 4.040175),
+            Vec2::new(0.123456, -0.654321),
+            Vec2::new(2.5, 2.5),
+            Vec2::new(f32::NAN, 2.5),
+        ];
+        let (packed, bounds) = pack_meshlet_uvs(&meshlets, &uvs);
+        assert_eq!(packed.len(), uvs.len());
+        assert_eq!(bounds.len(), meshlets.len());
+
+        // First meshlet spans ~18.5 in U: error must remain < 18.6 / 65535 / 2 + 1e-4 (~0.00025)
+        for i in 0..3 {
+            let b = bounds[0];
+            let p = packed[i];
+            let du = b[0] + (p & 0xffff) as f32 * b[2];
+            let dv = b[1] + ((p >> 16) & 0xffff) as f32 * b[3];
+            assert!((du - uvs[i].x).abs() < 3e-4, "du={du} vs {}", uvs[i].x);
+            assert!((dv - uvs[i].y).abs() < 2e-4, "dv={dv} vs {}", uvs[i].y);
+        }
+
+        // Second meshlet has zero span + NaN safety
+        let b1 = bounds[1];
+        assert!(b1.iter().all(|v| v.is_finite()));
+        let du = b1[0] + (packed[4] & 0xffff) as f32 * b1[2];
+        let dv = b1[1] + ((packed[4] >> 16) & 0xffff) as f32 * b1[3];
+        assert!((du - 2.5).abs() < 1e-6);
+        assert!((dv - 2.5).abs() < 1e-6);
+    }
 }

@@ -27,11 +27,23 @@ pub struct PersistentGpuBuffer<T: PersistentGpuBufferable> {
 impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     /// Create a new persistent buffer.
     pub fn new(label: &'static str, render_device: &RenderDevice) -> Self {
+        Self::new_with_max_size(label, render_device, None)
+    }
+
+    /// Create a new persistent buffer with an optional hardware capacity ceiling override.
+    pub fn new_with_max_size(
+        label: &'static str,
+        render_device: &RenderDevice,
+        max_size_cap: Option<u64>,
+    ) -> Self {
         let limits = render_device.limits();
-        let max_buffer_size = limits
+        let mut max_buffer_size = limits
             .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size as u64)
-            & !(COPY_BUFFER_ALIGNMENT - 1);
+            .min(limits.max_storage_buffer_binding_size as u64);
+        if let Some(cap) = max_size_cap {
+            max_buffer_size = max_buffer_size.min(cap);
+        }
+        max_buffer_size &= !(COPY_BUFFER_ALIGNMENT - 1);
         Self {
             label,
             buffer: render_device.create_buffer(&BufferDescriptor {
@@ -59,10 +71,13 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         if needed > self.max_buffer_size {
             return None;
         }
-        let grow_step = (current / 2)
-            .min(128 * 1024 * 1024)
-            .max(data_size)
-            .max(16 * 1024 * 1024);
+        let grow_step = if current >= 256 * 1024 * 1024 {
+            (current / 4).min(48 * 1024 * 1024)
+        } else {
+            (current / 2).min(64 * 1024 * 1024)
+        }
+        .max(data_size)
+        .max(16 * 1024 * 1024);
         let mut new_end = current.saturating_add(grow_step);
         new_end = (new_end.saturating_add(COPY_BUFFER_ALIGNMENT - 1)) & !(COPY_BUFFER_ALIGNMENT - 1);
         if new_end > self.max_buffer_size {
@@ -94,6 +109,19 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     /// Returns true if the planned allocation range exceeds the current GPU buffer size.
     pub fn needs_expand(&self) -> bool {
         self.allocation_planner.initial_range().end > self.buffer.size()
+    }
+
+    /// Returns the total byte capacity currently planned by the range allocator.
+    pub fn capacity_bytes(&self) -> u64 {
+        let r = self.allocation_planner.initial_range();
+        r.end - r.start
+    }
+
+    /// Expand this buffer independently if needed so old GPU buffers are freed before expanding others.
+    pub fn expand_if_needed(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
+        if self.needs_expand() {
+            self.expand_buffer(render_device, render_queue);
+        }
     }
 
     /// Record a buffer resize and old-data copy onto `encoder` when needed.
@@ -141,9 +169,7 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
 
     /// Upload all pending data to the GPU buffer.
     pub fn perform_writes(&mut self, render_queue: &RenderQueue, render_device: &RenderDevice) {
-        if self.needs_expand() {
-            self.expand_buffer(render_device, render_queue);
-        }
+        self.expand_if_needed(render_device, render_queue);
         self.flush_writes(render_queue);
     }
 

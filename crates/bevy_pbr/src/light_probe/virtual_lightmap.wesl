@@ -128,6 +128,7 @@ fn vlm_lookup_tile_and_uv(
     dir_id: u32,
     level: u32,
     texel_size: f32,
+    w_step_factor: f32,
     table_offset: u32,
     table_mask: u32,
     search_count: u32,
@@ -148,7 +149,7 @@ fn vlm_lookup_tile_and_uv(
         w_world = p.z;
     }
 
-    let w_step = texel_size * 2.0;
+    let w_step = texel_size * w_step_factor;
     let w_scaled = w_world / w_step;
     let w_slice = i32(floor(w_scaled));
     let tile_world_size = texel_size * 8.0;
@@ -194,6 +195,7 @@ fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> vec4<f
         dir_id,
         level,
         texel_size,
+        2.0,
         0u,
         vlm_params.table_mask,
         vlm_params.search_count,
@@ -224,6 +226,7 @@ fn vlm_sample_shadow_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) ->
         dir_id,
         level,
         texel_size,
+        1.25,
         vlm_params.shadow_table_offset,
         vlm_params.shadow_table_mask,
         vlm_params.shadow_search_count,

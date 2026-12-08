@@ -30,7 +30,18 @@ const VLM_SHADOW_MAX_TILES_PER_SIDE: u32 = 409; // 409 * 10 = 4090 <= 4096
 const VLM_SHADOW_MAX_TILES_PER_LAYER: u32 =
     VLM_SHADOW_MAX_TILES_PER_SIDE * VLM_SHADOW_MAX_TILES_PER_SIDE; // 167,281 tiles/layer (~15.95 MB R8Unorm)
 const VLM_W_STEP_FACTOR: f32 = 2.0;
+const VLM_SHADOW_W_STEP_FACTOR: f32 = 1.25;
 const LOCAL_LIGHT_SHADOW_RAYS: u32 = 6;
+
+#[inline]
+fn clamp_firefly_radiance(c: Vec3, max_lum: f32) -> Vec3 {
+    let lum = c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+    if lum > max_lum && lum > 1e-6 {
+        c * (max_lum / lum)
+    } else {
+        c
+    }
+}
 
 /// VLM 离线路径追踪烘焙参数
 #[derive(Debug, Clone, Copy)]
@@ -1564,6 +1575,7 @@ fn rasterize_point_into_tile<T: RasterTileStorage>(
     dir_id: u32,
     level: u32,
     texel_size: f32,
+    w_step_factor: f32,
 ) {
     let dir_vec = dir_vec_from_id(dir_id);
     // 过滤高模 3D 砖缝中接近垂直于主墙面的陡峭侧壁（夹角 > ~63°），防止侧壁法线污染正面纹素
@@ -1572,7 +1584,7 @@ fn rasterize_point_into_tile<T: RasterTileStorage>(
     }
     let shifted = p + dir_vec * (texel_size * 0.15);
     let (uv_world, w_world) = project_to_tangent_and_w(shifted, dir_id);
-    let w_slice = (w_world / (texel_size * VLM_W_STEP_FACTOR)).floor() as i32;
+    let w_slice = (w_world / (texel_size * w_step_factor)).floor() as i32;
     let tile_world_size = texel_size * 8.0;
     let tile_u = (uv_world.x / tile_world_size).floor() as i32;
     let tile_v = (uv_world.y / tile_world_size).floor() as i32;
@@ -1617,6 +1629,7 @@ fn build_surface_tiles_generic<T: RasterTileStorage>(
     tris: &[VlmTri],
     base_texel_size: f32,
     levels: u32,
+    w_step_factor: f32,
     sun_backface_dir: Option<Vec3>,
 ) -> (HashMap<TileCoord, usize>, Vec<TileCoord>, Vec<T>) {
     let mut tiles: HashMap<TileCoord, usize> = HashMap::new();
@@ -1672,6 +1685,7 @@ fn build_surface_tiles_generic<T: RasterTileStorage>(
                     dir0,
                     level,
                     texel_size,
+                    w_step_factor,
                 );
                 // 45° 斜面或曲面同时登记次近轴向，确保 Shader direction_blend 过渡无缝
                 let d0v = dir_vec_from_id(dir0);
@@ -1690,6 +1704,7 @@ fn build_surface_tiles_generic<T: RasterTileStorage>(
                         dir1,
                         level,
                         texel_size,
+                        w_step_factor,
                     );
                 }
             };
@@ -1732,7 +1747,7 @@ fn build_surface_tiles_generic<T: RasterTileStorage>(
             continue;
         };
         let texel_size = base_texel_size * (1u32 << (c.level as u32)) as f32;
-        let max_relief_span = texel_size * VLM_W_STEP_FACTOR * 1.1;
+        let max_relief_span = texel_size * w_step_factor * 1.1;
         let outer_tile = &tile_list[outer_ti];
         let inner_texels = tile.texels();
         let outer_texels = outer_tile.texels();
@@ -1789,8 +1804,13 @@ fn build_surface_tiles(
     base_texel_size: f32,
     levels: u32,
 ) -> (HashMap<TileCoord, usize>, Vec<TileData>) {
-    let (tiles, _coords, tile_list) =
-        build_surface_tiles_generic::<TileData>(tris, base_texel_size, levels, None);
+    let (tiles, _coords, tile_list) = build_surface_tiles_generic::<TileData>(
+        tris,
+        base_texel_size,
+        levels,
+        VLM_W_STEP_FACTOR,
+        None,
+    );
     (tiles, tile_list)
 }
 
@@ -1805,6 +1825,7 @@ fn build_shadow_surface_tiles(
         tris,
         base_texel_size,
         levels,
+        VLM_SHADOW_W_STEP_FACTOR,
         Some(sun_dir_to_light),
     )
 }
@@ -1935,13 +1956,13 @@ fn fetch_texel_in_neighborhood<'a>(
     Some(&tile_list[idx].texels[ly * 8 + lx])
 }
 
-/// 切平面 3×3 法线感知平滑（仅对 RGB 平滑；太阳阴影 A 不做滤波，以保持阴影边缘）
+/// 切平面 2 轮法线感知平滑（step=1 局部去噪 + step=2 À-Trous 低频压噪；仅对 RGB 平滑，保持太阳阴影 A 边锐利）
 fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mut [TileData]) {
     let n_tiles = tile_list.len();
     let pool = AsyncComputeTaskPool::get();
     let indices: Vec<usize> = (0..n_tiles).collect();
 
-    // 1. 计算每个有效纹素滤波后的最终 RGBA
+    // 1a. Pass 1: 切平面 3×3 (step = 1) 法线感知双边平滑
     let filtered_chunks: Vec<Vec<[Option<[f32; 4]>; 64]>> =
         indices.par_chunk_map(pool, 64, |_, chunk| {
             let mut results = Vec::with_capacity(chunk.len());
@@ -1974,7 +1995,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                                 }
                                 let nn = Vec3::from_array(nb.norm_sum).normalize_or(cn);
                                 let n_dot = cn.dot(nn);
-                                if n_dot < 0.7 {
+                                if n_dot < 0.75 {
                                     continue;
                                 }
                                 let spatial_w = match dx.abs() + dy.abs() {
@@ -2016,6 +2037,81 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                 if let Some(rgba) = out_tile[k] {
                     tile_list[flat_idx].texels[k].final_rgba = rgba;
                     tile_list[flat_idx].texels[k].filled = true;
+                }
+            }
+            flat_idx += 1;
+        }
+    }
+
+    // 1b. Pass 2: 切平面 3×3 À-Trous (step = 2) 法线感知扩域平滑，抹平暗室 25cm 级低频漫反射斑驳而不糊硬边
+    let pass2_chunks: Vec<Vec<[Option<[f32; 3]>; 64]>> =
+        indices.par_chunk_map(pool, 64, |_, chunk| {
+            let mut results = Vec::with_capacity(chunk.len());
+            for &ti in chunk {
+                let coord = tile_list[ti].coord;
+                let mut out_tile = [None; 64];
+                for ty in 0..8usize {
+                    for tx in 0..8usize {
+                        let center = &tile_list[ti].texels[ty * 8 + tx];
+                        if !center.filled {
+                            continue;
+                        }
+                        let cn = Vec3::from_array(center.norm_sum).normalize_or(Vec3::Y);
+                        let mut rgb_sum = Vec3::new(
+                            center.final_rgba[0],
+                            center.final_rgba[1],
+                            center.final_rgba[2],
+                        );
+                        let mut w_rgb_sum = 1.0f32;
+
+                        for oy in [-2i32, 0, 2] {
+                            for ox in [-2i32, 0, 2] {
+                                if ox == 0 && oy == 0 {
+                                    continue;
+                                }
+                                let Some(nb) = fetch_texel_in_neighborhood(
+                                    tiles,
+                                    tile_list,
+                                    coord,
+                                    tx as i32 + ox,
+                                    ty as i32 + oy,
+                                ) else {
+                                    continue;
+                                };
+                                if !nb.filled || nb.weight <= 0.0 {
+                                    continue;
+                                }
+                                let nn = Vec3::from_array(nb.norm_sum).normalize_or(cn);
+                                let n_dot = cn.dot(nn);
+                                if n_dot < 0.82 {
+                                    continue;
+                                }
+                                let spatial_w = if ox == 0 || oy == 0 { 0.50 } else { 0.25 };
+                                let w = spatial_w * n_dot * n_dot;
+                                rgb_sum +=
+                                    Vec3::new(nb.final_rgba[0], nb.final_rgba[1], nb.final_rgba[2])
+                                        * w;
+                                w_rgb_sum += w;
+                            }
+                        }
+
+                        let rgb = (rgb_sum / w_rgb_sum).clamp(Vec3::splat(2e-4), Vec3::splat(60000.0));
+                        out_tile[ty * 8 + tx] = Some([rgb.x, rgb.y, rgb.z]);
+                    }
+                }
+                results.push(out_tile);
+            }
+            results
+        });
+
+    let mut flat_idx = 0usize;
+    for chunk in pass2_chunks {
+        for out_tile in chunk {
+            for k in 0..64 {
+                if let Some(rgb) = out_tile[k] {
+                    tile_list[flat_idx].texels[k].final_rgba[0] = rgb[0];
+                    tile_list[flat_idx].texels[k].final_rgba[1] = rgb[1];
+                    tile_list[flat_idx].texels[k].final_rgba[2] = rgb[2];
                 }
             }
             flat_idx += 1;
@@ -2388,10 +2484,10 @@ fn smooth_shadow_tiles(
                         }
                     }
 
-                    let center_w = if nb_flat_count >= 6 && nb_w > 0.0 {
+                    let center_w = if nb_flat_count >= 5 && nb_w > 0.0 {
                         let nb_mean = nb_sum / nb_w;
-                        if (center_v - nb_mean).abs() > 150.0 {
-                            0.5
+                        if (center_v - nb_mean).abs() > 110.0 {
+                            0.35
                         } else {
                             3.5
                         }
@@ -2984,10 +3080,10 @@ pub fn bake_and_save_vlm_with_probes(
                                         levels,
                                     )
                                     .unwrap_or(Vec3::ZERO);
-                                    let leaving = cached_irr * hit.albedo + hit.emissive;
-                                    sum += leaving;
+                                    let ray_rad = cached_irr * hit.albedo + hit.emissive;
+                                    sum += clamp_firefly_radiance(ray_rad, 24.0);
                                 } else {
-                                    sum += sky.sample(rd);
+                                    sum += clamp_firefly_radiance(sky.sample(rd), 24.0);
                                 }
                             }
 
@@ -3516,7 +3612,7 @@ mod tests {
         let dir_id = dir_id_from_normal(n);
         let shifted = p + dir_vec_from_id(dir_id) * (sh_texel * 0.15);
         let (uv_w, w_w) = project_to_tangent_and_w(shifted, dir_id);
-        let w_slice = (w_w / (sh_texel * VLM_W_STEP_FACTOR)).floor() as i32;
+        let w_slice = (w_w / (sh_texel * VLM_SHADOW_W_STEP_FACTOR)).floor() as i32;
         let tile_world = sh_texel * 8.0;
         let tu = (uv_w.x / tile_world).floor() as i32;
         let tv = (uv_w.y / tile_world).floor() as i32;
