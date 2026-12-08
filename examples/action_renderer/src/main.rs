@@ -122,6 +122,10 @@ struct Cli {
     #[arg(long, default_value_t = 1800)]
     meshlet_budget_mb: u64,
 
+    /// VLM 光照贴图 Level 0（精细 texel）使用的最大视距（米）；超过后改用 2 倍粗的 Level 1，
+    /// 远处高大穹顶/天花板出现方块状光照时可调大（会增加精细 tile 的采样范围）
+    #[arg(long, default_value_t = 15.0)]
+    vlm_level0_distance: f32,
     /// 窗口渲染宽度（像素，默认 960 适配 8cx Gen 3 等集显以兼顾阴影与 30+ FPS；可指定 1280）
     #[arg(long, default_value_t = 960)]
     width: u32,
@@ -478,6 +482,7 @@ fn main() {
         zones: resolved_zones.clone(),
         enabled: vlm_active,
         intensity: cli.vlm_intensity,
+        level0_max_distance: cli.vlm_level0_distance.max(1.0),
         near_rt_shadow_fade,
         ..default()
     };

@@ -393,6 +393,8 @@ pub struct SceneExportOptions<'a> {
     pub skip_mesh_regexes: &'a [Regex],
     pub presimplify_ratio: Option<f32>,
     pub presimplify_rules: &'a [(Regex, f32)],
+    /// 近景高精度加成规则 (REGEX, 单图元三角数上限, 绝对误差上限(米))：命中的图元使用更大的面数预算与更紧的简化误差
+    pub detail_boost_rules: &'a [(Regex, usize, f32)],
     pub max_prim_tris: usize,
     pub proxy_max_tris: usize,
     pub resume: bool,
@@ -592,6 +594,17 @@ fn repair_corrupted_normals(
     }
 }
 
+/// 预简化误差档位
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SimplifyProfile {
+    /// 默认细节层：Pass1 `0.010*unit_scale`、Pass2 `0.024*unit_scale`(Permissive)
+    Standard,
+    /// 近景高精加成：绝对误差上限(米)，且不启用 Permissive，避免细铁艺/雕刻被合并削薄
+    Tight(f32),
+    /// 远景代理层：显著放宽误差上限，使面数能真正降到目标，而不是被细节层的误差上限卡住
+    Proxy,
+}
+
 fn presimplify_geometry(
     positions: Vec<[f32; 3]>,
     normals: Option<Vec<[f32; 3]>>,
@@ -599,6 +612,7 @@ fn presimplify_geometry(
     indices: Vec<u32>,
     target_tris: usize,
     allow_sloppy_fallback: bool,
+    profile: SimplifyProfile,
 ) -> (Vec<[f32; 3]>, Option<Vec<[f32; 3]>>, Vec<[f32; 2]>, Vec<u32>, bool) {
     let cur_tris = indices.len() / 3;
     if target_tris >= cur_tris || cur_tris < 16 || positions.is_empty() {
@@ -640,7 +654,50 @@ fn presimplify_geometry(
     };
 
     let target_indices = (target_tris.max(8) * 3).min(indices.len());
-    let simplified = if !allow_sloppy_fallback {
+    let (pass1_error, pass2_error, allow_pass2) = match profile {
+        SimplifyProfile::Standard => (0.010 * unit_scale, 0.024 * unit_scale, true),
+        SimplifyProfile::Tight(abs_err) => {
+            let e = abs_err.clamp(0.0005, 0.010 * unit_scale.max(0.25));
+            (e, e, false)
+        }
+        SimplifyProfile::Proxy => (0.060 * unit_scale, 0.160 * unit_scale, true),
+    };
+    let simplified = if profile == SimplifyProfile::Proxy && !allow_sloppy_fallback {
+        // 远景代理：优先保拓扑（弱化 UV/法线权重，否则 [-8,10] 量级的平铺 UV 会让误差度量卡死、面数降不下去），
+        // 仍高于目标时退化为仅位置的简化，最后用 sloppy 聚类兜底；仅用于 >18m 的远景基础层。
+        let mut s = simplify_with_attributes_and_locks(
+            &indices,
+            &vertex_adapter,
+            attr_floats,
+            &[0.3, 0.3, 0.3, 0.02, 0.02],
+            attr_stride,
+            &locks,
+            target_indices,
+            f32::MAX,
+            SimplifyOptions::LockBorder | SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+            None,
+        );
+        if s.len() < 12 || s.len() > target_indices.saturating_mul(3) / 2 {
+            let s2 = simplify(
+                &indices,
+                &vertex_adapter,
+                target_indices,
+                f32::MAX,
+                SimplifyOptions::LockBorder | SimplifyOptions::Permissive,
+                None,
+            );
+            if s2.len() >= 12 && (s.len() < 12 || s2.len() < s.len()) {
+                s = s2;
+            }
+        }
+        if s.len() > target_indices.saturating_mul(2) {
+            let sloppy = simplify_sloppy(&indices, &vertex_adapter, target_indices, f32::MAX, None);
+            if sloppy.len() >= 12 && sloppy.len() < s.len() {
+                s = sloppy;
+            }
+        }
+        s
+    } else if !allow_sloppy_fallback {
         // Pass 1: 严格禁止 Permissive（严防跨硬边倒角吞并法线），LockBorder + ErrorAbsolute (10 mm * unit_scale)
         // 注意：不可叠加 SimplifyOptions::Regularize，否则 meshopt 的 0.1 球形点权重会给完全平坦地砖附加 0.30*edge_len 误差导致 >3.5cm 网格拒绝简化。
         let mut s = simplify_with_attributes_and_locks(
@@ -651,12 +708,12 @@ fn presimplify_geometry(
             attr_stride,
             &locks,
             target_indices,
-            0.010 * unit_scale,
+            pass1_error,
             SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
             None,
         );
         // Pass 2: 仅当仍明显高于目标面数时允许 Permissive 跨多片小接缝，并维持强法线权重与 ErrorAbsolute (24 mm * unit_scale)
-        if s.len() < 12 || s.len() > target_indices.saturating_mul(4) / 3 {
+        if allow_pass2 && (s.len() < 12 || s.len() > target_indices.saturating_mul(4) / 3) {
             let s2 = simplify_with_attributes_and_locks(
                 &indices,
                 &vertex_adapter,
@@ -665,7 +722,7 @@ fn presimplify_geometry(
                 attr_stride,
                 &locks,
                 target_indices,
-                0.024 * unit_scale,
+                pass2_error,
                 SimplifyOptions::LockBorder
                     | SimplifyOptions::Permissive
                     | SimplifyOptions::ErrorAbsolute,
@@ -873,6 +930,7 @@ fn flush_pending_jobs(jobs: &mut Vec<PendingAssetJob>) -> Result<(), Box<dyn std
                                 indices.clone(),
                                 *proxy_tris,
                                 *foliage_mode,
+                                SimplifyProfile::Proxy,
                             );
                             let pn = ensure_local_normals(&pp, pn_opt.as_deref(), &pi);
                             build_and_save_single_meshlet(
@@ -2101,8 +2159,22 @@ fn visit_node(
                         || mesh_name.contains("CupolaInterior")
                         || mat_name.contains("Floor_MarbleDarkGrey")
                         || mat_name.contains("CupolaInterior");
-                    if ctx.options.max_prim_tris > 0 {
-                        let effective_max_prim = if is_large_architectural_surface {
+                    let detail_boost = ctx
+                        .options
+                        .detail_boost_rules
+                        .iter()
+                        .find(|(re, _, _)| {
+                            re.is_match(mesh_name) || re.is_match(node_name) || re.is_match(mat_name)
+                        })
+                        .map(|(_, max_tris, err_m)| (*max_tris, *err_m));
+                    let simplify_profile = match detail_boost {
+                        Some((_, err_m)) => SimplifyProfile::Tight(err_m),
+                        None => SimplifyProfile::Standard,
+                    };
+                    if ctx.options.max_prim_tris > 0 || detail_boost.is_some() {
+                        let effective_max_prim = if let Some((boost_tris, _)) = detail_boost {
+                            boost_tris.max(ctx.options.max_prim_tris)
+                        } else if is_large_architectural_surface {
                             ctx.options.max_prim_tris.max(45_000)
                         } else {
                             ctx.options.max_prim_tris
@@ -2122,6 +2194,7 @@ fn visit_node(
                                 indices,
                                 target_tris,
                                 is_foliage,
+                                simplify_profile,
                             )
                         };
                         positions = sp;
@@ -3382,7 +3455,7 @@ fn apply_proxy_decimation_sloppy(
 
 #[cfg(test)]
 mod scene_qem_tests {
-    use super::presimplify_geometry;
+    use super::{presimplify_geometry, SimplifyProfile};
 
     #[test]
     fn presimplify_preserves_tiled_uv_seams_and_step_riser_normals() {
@@ -3431,7 +3504,7 @@ mod scene_qem_tests {
 
         let orig_tris = indices.len() / 3;
         let (_sp, _sn, su, si, _did) =
-            presimplify_geometry(positions, Some(normals), uvs, indices, 4, false);
+            presimplify_geometry(positions, Some(normals), uvs, indices, 4, false, SimplifyProfile::Standard);
         assert!(si.len() / 3 >= orig_tris - 2);
         assert!(!su.is_empty());
     }
@@ -3485,7 +3558,7 @@ mod scene_qem_tests {
 
         let orig_tris = indices.len() / 3;
         let (sp, sn_opt, _su, si, did) =
-            presimplify_geometry(positions, Some(normals), uvs, indices, 32, false);
+            presimplify_geometry(positions, Some(normals), uvs, indices, 32, false, SimplifyProfile::Standard);
         assert!(did && si.len() / 3 < orig_tris);
         let sn = sn_opt.expect("normals should be preserved");
         for tri in si.chunks_exact(3) {
@@ -3919,5 +3992,54 @@ mod light_blocker_tests {
         assert!(is_hidden_light_blocker("SM_ThroneRoom_LightBlocker_A1_1_7358ae87d522f70e", "x"));
         assert!(is_hidden_light_blocker("mesh", "SM_ThroneRoom_LightBlocker_A1_1"));
         assert!(!is_hidden_light_blocker("SM_ThroneRoom_WallArchGrate_A1_1", "SM_ThroneRoom_WallArchGrate_A1_1"));
+    }
+}
+
+#[cfg(test)]
+mod proxy_profile_tests {
+    use super::{presimplify_geometry, SimplifyProfile};
+
+    /// 带高频起伏 + 大范围平铺 UV 的球面（模拟雕花铁艺/装饰），验证 Proxy 档位能真正降到目标面数附近
+    fn bumpy_tiled_sphere(n: usize) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>) {
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                let u = i as f32 / n as f32;
+                let v = j as f32 / n as f32;
+                let theta = u * std::f32::consts::PI;
+                let phi = v * std::f32::consts::TAU;
+                let bump = 1.0 + 0.04 * (theta * 23.0).sin() * (phi * 19.0).cos();
+                let (st, ct) = theta.sin_cos();
+                let (sp, cp) = phi.sin_cos();
+                positions.push([bump * st * cp, bump * ct, bump * st * sp]);
+                normals.push([st * cp, ct, st * sp]);
+                uvs.push([u * 12.0 - 4.0, v * 12.0 - 4.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let a = (i * (n + 1) + j) as u32;
+                let b = a + 1;
+                let c = a + (n + 1) as u32;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        (positions, normals, uvs, indices)
+    }
+
+    #[test]
+    fn proxy_profile_reaches_target_on_bumpy_tiled_uv_surface() {
+        let (p, n, uv, idx) = bumpy_tiled_sphere(64);
+        let orig = idx.len() / 3;
+        let target = 200usize;
+        let (_, _, _, si, did) =
+            presimplify_geometry(p, Some(n), uv, idx, target, false, SimplifyProfile::Proxy);
+        let got = si.len() / 3;
+        assert!(did && got < orig / 4, "proxy should shrink a lot: {orig} -> {got}");
+        assert!(got <= target * 3, "proxy tris {got} should be near target {target}");
     }
 }

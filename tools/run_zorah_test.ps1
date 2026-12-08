@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Scope A ("口径 A") 离线烘焙与 540p@60fps 动作游戏基准测试脚本 (NVIDIA Zorah Textured glTF).
 
@@ -24,7 +24,7 @@ param(
 
     [string]$OutRoot = "C:\bevy\assets\zorah_baked",
 
-    [int]$MaxTextureSize = 512,
+    [int]$MaxTextureSize = 1024,
 
     [switch]$SkipBake,
     [switch]$VlmOnly,
@@ -83,7 +83,11 @@ if (-not $SkipBake) {
         "--presimplify-rule", "SM_LeafPile=0.25",
         "--max-prim-tris", "28000",
         "--max-batch-tris", "44000",
-        "--proxy-max-tris", "0",
+        "--proxy-max-tris", "6000",
+        "--detail-boost-rule", "WallArchGrate=400000:3",
+        "--detail-boost-rule", "SmallDoor=150000:3",
+        "--detail-boost-rule", "SM_ThroneRoom_Wall_A5=150000:4",
+        "--detail-boost-rule", "Column_Grate_B1=150000:4",
         "--vlm-max-tris", "11500000",
         "--foliage-lod-dists", "18,45,90",
         "--sun-dir", "0.6,0.7,0.36",
@@ -168,16 +172,20 @@ $RendererArgs = @(
     "--load-distance", "45",
     "--unload-distance", "65",
     "--meshlet-budget-mb", "2200",
+    "--detail-budget-mb", "1400",
+    "--detail-distance", "22",
+    "--detail-unload-distance", "32",
     "--max-spawns-per-frame", "8",
-    "--shadow-size", "512",
-    "--shadow-cascades", "1",
-    "--shadow-distance", "12",
+    "--shadow-size", "1024",
+    "--shadow-cascades", "2",
+    "--shadow-distance", "36",
     "--first-cascade-distance", "12",
-    "--meshlet-shadow-lod-error", "3.0",
-    "--meshlet-lod-error", "0.45",
-    "--meshlet-lod-far-error", "1.8",
-    "--meshlet-lod-near-dist", "6",
-    "--meshlet-lod-far-dist", "26",
+    "--meshlet-shadow-lod-error", "1.0",
+    "--meshlet-lod-error", "0.1",
+    "--meshlet-lod-far-error", "2.5",
+    "--meshlet-lod-near-dist", "4",
+    "--meshlet-lod-far-dist", "32",
+    "--vlm-level0-distance", "28",
     "--no-vsync"
 )
 

@@ -210,6 +210,11 @@ struct Args {
     #[arg(long = "presimplify-rule")]
     presimplify_rules: Vec<String>,
 
+    /// 近景高精度加成规则，格式: REGEX=MAX_TRIS[:ERR_MM]（可多次指定，按顺序命中第一条）。
+    /// 命中的图元使用更大的单图元三角预算 MAX_TRIS，并以绝对误差上限 ERR_MM 毫米（默认 3）且不启用 Permissive 进行简化。
+    #[arg(long = "detail-boost-rule")]
+    detail_boost_rules: Vec<String>,
+
     /// 单图元三角面数硬上限（超出时自动 meshopt 简化至此上限；0 表示不限制）
     #[arg(long, default_value_t = 0)]
     max_prim_tris: usize,
@@ -388,6 +393,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let detail_boost_rules: Vec<(Regex, usize, f32)> = args
+        .detail_boost_rules
+        .iter()
+        .map(|raw| -> Result<(Regex, usize, f32), Box<dyn std::error::Error>> {
+            let (pat, spec) = raw.rsplit_once('=').ok_or_else(|| {
+                format!("--detail-boost-rule 格式应为 REGEX=MAX_TRIS[:ERR_MM]，实际为 '{raw}'")
+            })?;
+            let re = Regex::new(pat.trim())
+                .map_err(|e| format!("--detail-boost-rule 正则 '{pat}' 无效: {e}"))?;
+            let (tris_str, err_str) = match spec.split_once(':') {
+                Some((t, e)) => (t, Some(e)),
+                None => (spec, None),
+            };
+            let max_tris: usize = tris_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("--detail-boost-rule 三角数 '{tris_str}' 无效: {e}"))?;
+            let err_mm: f32 = match err_str {
+                Some(s) => s
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("--detail-boost-rule 误差(mm) '{s}' 无效: {e}"))?,
+                None => 3.0,
+            };
+            Ok((re, max_tris.max(1000), (err_mm * 0.001).clamp(0.0005, 0.05)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let probe_res = match args.probe_res.as_deref() {
         Some(s) => parse_csv_u32::<3>(s, "probe-res")?,
         None => [24, 8, 24],
@@ -540,6 +573,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_mesh_regexes: &skip_mesh_regexes,
             presimplify_ratio: args.presimplify_ratio.map(|r| r.clamp(0.01, 1.0)),
             presimplify_rules: &presimplify_rules,
+            detail_boost_rules: &detail_boost_rules,
             max_prim_tris: args.max_prim_tris,
             proxy_max_tris: args.proxy_max_tris,
             resume: args.resume,

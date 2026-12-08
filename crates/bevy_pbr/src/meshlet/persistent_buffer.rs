@@ -58,6 +58,25 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         }
     }
 
+    /// 返回 (空闲字节合计, 最大连续空闲块字节数)，用于诊断碎片化。
+    fn free_space_stats(&self) -> (u64, u64) {
+        let range = self.allocation_planner.initial_range().clone();
+        let mut allocated: Vec<Range<BufferAddress>> = self.allocation_planner.allocated_ranges().collect();
+        allocated.sort_by_key(|r| r.start);
+        let mut cursor = range.start;
+        let mut largest = 0u64;
+        for r in &allocated {
+            if r.start > cursor {
+                largest = largest.max(r.start - cursor);
+            }
+            cursor = cursor.max(r.end);
+        }
+        if range.end > cursor {
+            largest = largest.max(range.end - cursor);
+        }
+        (self.allocation_planner.total_available(), largest)
+    }
+
     /// Reserve a byte range for an upcoming upload without exceeding `max_buffer_size`.
     pub fn try_allocate(&mut self, data_size: u64) -> Option<Range<BufferAddress>> {
         debug_assert!(data_size.is_multiple_of(COPY_BUFFER_ALIGNMENT));
@@ -69,7 +88,30 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         let current = buffer_size.end - buffer_size.start;
         let needed = current.checked_add(data_size)?;
         if needed > self.max_buffer_size {
+            let (free_total, largest_free) = self.free_space_stats();
+            tracing::warn!(
+                "PersistentGpuBuffer '{}' 已达单缓冲上限: 容量 {:.1} MiB, 空闲合计 {:.1} MiB, 最大连续空闲 {:.1} MiB, 本次需要 {:.1} MiB (空闲合计 >= 需要 且最大连续 < 需要 说明是碎片化)",
+                self.label,
+                current as f64 / 1048576.0,
+                free_total as f64 / 1048576.0,
+                largest_free as f64 / 1048576.0,
+                data_size as f64 / 1048576.0,
+            );
             return None;
+        }
+        // 诊断：因找不到足够大的连续空闲块而被迫扩容时，记录空闲合计与最大连续块，用于判断是否由碎片化导致
+        if current >= 64 * 1024 * 1024 {
+            let (free_total, largest_free) = self.free_space_stats();
+            tracing::info!(
+                "PersistentGpuBuffer '{}' 扩容: 容量 {:.1} MiB, 已用 {:.1} MiB, 空闲合计 {:.1} MiB, 最大连续空闲 {:.1} MiB, 本次需要 {:.1} MiB{}",
+                self.label,
+                current as f64 / 1048576.0,
+                (current - free_total) as f64 / 1048576.0,
+                free_total as f64 / 1048576.0,
+                largest_free as f64 / 1048576.0,
+                data_size as f64 / 1048576.0,
+                if free_total >= data_size { " [碎片化: 空闲合计足够但无连续块]" } else { "" },
+            );
         }
         let grow_step = if current >= 256 * 1024 * 1024 {
             (current / 4).min(48 * 1024 * 1024)
@@ -130,6 +172,17 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
             return;
         }
         let size = self.allocation_planner.initial_range();
+        let new_size_bytes = size.end - size.start;
+        if new_size_bytes >= 128 * 1024 * 1024 {
+            // GPU 侧扩容需要新旧两份缓冲同时驻留，峰值约为 旧容量 + 新容量
+            tracing::info!(
+                "PersistentGpuBuffer '{}' GPU 扩容 {:.1} MiB -> {:.1} MiB (复制期间峰值约 {:.1} MiB)",
+                self.label,
+                self.buffer.size() as f64 / 1048576.0,
+                new_size_bytes as f64 / 1048576.0,
+                (self.buffer.size() + new_size_bytes) as f64 / 1048576.0,
+            );
+        }
         let new_buffer = render_device.create_buffer(&BufferDescriptor {
             label: Some(self.label),
             size: size.end - size.start,
