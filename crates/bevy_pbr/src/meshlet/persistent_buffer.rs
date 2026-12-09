@@ -58,6 +58,24 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         }
     }
 
+    /// 预留容量：在空缓冲阶段一次性创建目标大小的 GPU 缓冲（无需拷贝旧数据），
+    /// 避免运行期逐步扩容时「旧缓冲 + 新缓冲」同时驻留造成的显存峰值与卡顿。
+    pub fn reserve(&mut self, render_device: &RenderDevice, bytes: u64) {
+        let bytes = bytes.min(self.max_buffer_size) & !(COPY_BUFFER_ALIGNMENT - 1);
+        let range = self.allocation_planner.initial_range();
+        let current = range.end - range.start;
+        if bytes <= current || self.buffer.size() > 0 {
+            return;
+        }
+        self.allocation_planner.grow_to(bytes);
+        self.buffer = render_device.create_buffer(&BufferDescriptor {
+            label: Some(self.label),
+            size: bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+    }
+
     /// 返回 (空闲字节合计, 最大连续空闲块字节数)，用于诊断碎片化。
     fn free_space_stats(&self) -> (u64, u64) {
         let range = self.allocation_planner.initial_range().clone();

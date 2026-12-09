@@ -332,6 +332,13 @@ fn vlm_multibounce_ao(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
     return saturate(max(x, ((x * a + b) * x + c) * x));
 }
 
+@if(VIRTUAL_LIGHTMAP)
+fn vlm_eval_directional_mod(grad: vec3<f32>, shading_n: vec3<f32>, geom_n: vec3<f32>) -> f32 {
+    let dn = shading_n - geom_n * dot(shading_n, geom_n);
+    let x = clamp(dot(grad, dn), -0.85f, 0.75f);
+    return clamp(select(1.0f + x, 1.0f / (1.0f - x), x >= 0.0f), 0.15f, 4.0f);
+}
+
 @if(!PREPASS_FRAGMENT)
 fn apply_pbr_lighting(
     in: pbr_types::PbrInput,
@@ -472,16 +479,23 @@ fn apply_pbr_lighting(
     var vlm_irradiance = vec3<f32>(0.0);
     var vlm_sun_shadow = 1.0f;
     var vlm_coverage = 0.0f;
+    var vlm_grad = vec3<f32>(0.0);
+    var vlm_has_grad = false;
+    var vlm_used_fine_shadow = false;
     @if(VIRTUAL_LIGHTMAP) {
         let vlm_view_dist = length(view_bindings::view.world_position.xyz - in.world_position.xyz);
         let vlm_sample = virtual_lightmap::sample_virtual_lightmap(
             in.world_position.xyz,
             normalize(in.world_normal),
             vlm_view_dist,
+            in.V,
         );
         vlm_irradiance = vlm_sample.irradiance;
         vlm_sun_shadow = vlm_sample.sun_shadow;
         vlm_coverage = vlm_sample.coverage;
+        vlm_grad = vlm_sample.grad;
+        vlm_has_grad = vlm_sample.has_grad;
+        vlm_used_fine_shadow = vlm_sample.used_fine_shadow;
     }
 
     // Point lights (direct)
@@ -772,6 +786,7 @@ fn apply_pbr_lighting(
 
     var vlm_diffuse_blend = 0.0f;
     var vlm_env_geo_luma = 0.0f;
+    var vlm_dir_mod_debug = vec3<f32>(1.0f);
 @if(VIRTUAL_LIGHTMAP) {
     if (!found_diffuse_indirect && vlm_coverage > 0.0) {
         vlm_diffuse_blend = saturate(vlm_coverage);
@@ -787,28 +802,35 @@ fn apply_pbr_lighting(
         let vlm_ao_scalar = dot(vlm_ao_combined, vlm_luma_weights);
         let vlm_ao = vlm_multibounce_ao(vlm_ao_scalar, diffuse_color);
 
-        // P1: Restore shadow-side normal-map relief & sky/ground color temperature using HDRI diffuse ratio.
-        let vlm_dy = in.N.y - geo_n.y;
-        var vlm_dir_mod = clamp(
-            vec3<f32>(1.0f + vlm_dy * 0.22f, 1.0f + vlm_dy * 0.26f, 1.0f + vlm_dy * 0.34f),
-            vec3<f32>(0.65f),
-            vec3<f32>(1.35f),
-        );
-        @if(ENVIRONMENT_MAP) {
-            let env_geo = environment_map::sample_view_diffuse_irradiance(geo_n);
-            vlm_env_geo_luma = dot(env_geo, vlm_luma_weights);
-            if (vlm_env_geo_luma > 1e-4f && dot(in.N, geo_n) < 0.995f) {
-                let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
-                let floor_c = max(vlm_env_geo_luma * 0.25f, 1e-4f);
-                vlm_dir_mod = clamp(
-                    (env_n + vec3<f32>(floor_c)) / (env_geo + vec3<f32>(floor_c)),
-                    vec3<f32>(0.55f),
-                    vec3<f32>(1.45f),
-                );
-            } else {
-                vlm_dir_mod = vec3<f32>(1.0f);
+        // P1: Restore shadow-side normal-map relief:
+        // Prefer baked v3 directional irradiance gradient when present, falling back to HDRI diffuse ratio for v1/v2.
+        var vlm_dir_mod = vec3<f32>(1.0f);
+        if (vlm_has_grad) {
+            vlm_dir_mod = vec3<f32>(vlm_eval_directional_mod(vlm_grad, in.N, geo_n));
+        } else {
+            let vlm_dy = in.N.y - geo_n.y;
+            vlm_dir_mod = clamp(
+                vec3<f32>(1.0f + vlm_dy * 0.22f, 1.0f + vlm_dy * 0.26f, 1.0f + vlm_dy * 0.34f),
+                vec3<f32>(0.65f),
+                vec3<f32>(1.35f),
+            );
+            @if(ENVIRONMENT_MAP) {
+                let env_geo = environment_map::sample_view_diffuse_irradiance(geo_n);
+                vlm_env_geo_luma = dot(env_geo, vlm_luma_weights);
+                if (vlm_env_geo_luma > 1e-4f && dot(in.N, geo_n) < 0.995f) {
+                    let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
+                    let floor_c = max(vlm_env_geo_luma * 0.25f, 1e-4f);
+                    vlm_dir_mod = clamp(
+                        (env_n + vec3<f32>(floor_c)) / (env_geo + vec3<f32>(floor_c)),
+                        vec3<f32>(0.55f),
+                        vec3<f32>(1.45f),
+                    );
+                } else {
+                    vlm_dir_mod = vec3<f32>(1.0f);
+                }
             }
         }
+        vlm_dir_mod_debug = vlm_dir_mod;
 
         indirect_light += vlm_irradiance * vlm_dir_mod * diffuse_color * vlm_ao * vlm_diffuse_blend;
     }
@@ -1027,9 +1049,15 @@ fn apply_pbr_lighting(
         @if(VIRTUAL_LIGHTMAP) {
             if (vlm_coverage > 0.5) {
                 let combined_shadow = min(debug_realtime_sun_shadow, vlm_sun_shadow);
-                // Show baked soft shadow in neutral grayscale; tint dynamic character shadow regions slightly cyan.
+                // Show baked soft shadow (slightly warm when served by sparse fine-shadow tiles, cool on coarse GI fallback),
+                // and tint dynamic character shadow regions cyan.
+                let base_tint = select(
+                    vec3<f32>(0.88, 0.92, 1.0),
+                    vec3<f32>(1.0, 0.96, 0.86),
+                    vlm_used_fine_shadow,
+                );
                 let rt_only_mask = saturate(vlm_sun_shadow - debug_realtime_sun_shadow);
-                let col = mix(vec3<f32>(combined_shadow), vec3<f32>(0.08, 0.55, 0.85), rt_only_mask * 0.8);
+                let col = mix(vec3<f32>(combined_shadow) * base_tint, vec3<f32>(0.08, 0.55, 0.85), rt_only_mask * 0.8);
                 output_color = vec4<f32>(col, output_color.a);
             } else {
                 // Uncovered dynamic object: show real-time shadow with subtle warm tint.
@@ -1037,6 +1065,26 @@ fn apply_pbr_lighting(
             }
         } @else {
             output_color = vec4<f32>(vec3<f32>(debug_realtime_sun_shadow), output_color.a);
+        }
+    } @elif(AO_DEBUG_VLM_DIRECTIONAL_GI) {
+        @if(VIRTUAL_LIGHTMAP) {
+            if (vlm_coverage > 0.5) {
+                if (vlm_has_grad) {
+                    output_color = vec4<f32>(
+                        view_bindings::view.exposure * vlm_irradiance * vlm_dir_mod_debug,
+                        output_color.a,
+                    );
+                } else {
+                    output_color = vec4<f32>(
+                        view_bindings::view.exposure * vlm_irradiance * vec3<f32>(0.55, 0.72, 1.0),
+                        output_color.a,
+                    );
+                }
+            } else {
+                output_color = vec4<f32>(1.0, 0.0, 0.75, output_color.a);
+            }
+        } @else {
+            output_color = vec4<f32>(0.05, 0.06, 0.12, output_color.a);
         }
     } @else {
         // Total light

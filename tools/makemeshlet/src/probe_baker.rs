@@ -4,7 +4,7 @@
 //! - 内置“墙内/石柱内黑斑剔除”：统计每个探针命中单面背面的比例，超出阈值时从 6 邻域有效探针迭代膨胀填补。
 
 use std::collections::HashMap;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,8 +14,9 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::ktx2_writer::{create_ktx2_3d_rgb9e5, pack_rgb9e5};
 use crate::vlm_baker::{
-    SkySampler, TileCoord, TileData, VlmBvh, build_orthonormal_basis, hash_pos_seed,
-    lookup_cached_irradiance, radical_inverse_base2,
+    BakedSunLight, SkySampler, TileCoord, TileData, VlmBvh, build_orthonormal_basis,
+    clamp_firefly_radiance, compute_firefly_max_lum, lookup_cached_irradiance,
+    sample_blue_noise_r2, sample_cone_dir,
 };
 
 /// 探针网格离线烘焙参数
@@ -85,12 +86,11 @@ pub(crate) fn compute_probe_volume_bounds(
     height_band: Option<[f32; 2]>,
     custom_xz_bounds: Option<[f32; 4]>,
 ) -> ([f32; 3], [f32; 3]) {
-    if bvh.nodes.is_empty() {
+    if bvh.is_empty() {
         return ([-1.0; 3], [1.0; 3]);
     }
-    let root = &bvh.nodes[0];
-    let mut bmin = Vec3::from_array(root.aabb_min);
-    let mut bmax = Vec3::from_array(root.aabb_max);
+    let mut bmin = Vec3::from_array(bvh.root_aabb_min);
+    let mut bmax = Vec3::from_array(bvh.root_aabb_max);
     let extent = (bmax - bmin).max(Vec3::splat(0.5));
     let pad = (extent * 0.03).clamp(Vec3::splat(0.25), Vec3::splat(1.5));
     bmin -= pad;
@@ -154,6 +154,8 @@ pub(crate) fn build_probe_jobs(
 /// CPU 多线程探针烘焙（无 GPU 或 `--vlm-cpu` 时自动使用）
 pub(crate) fn bake_probes_cpu(
     bvh: &VlmBvh,
+    sun: &BakedSunLight,
+    cos_sun_cone: f32,
     sky: &SkySampler,
     tiles_map: &HashMap<TileCoord, usize>,
     tile_list: &[TileData],
@@ -165,6 +167,9 @@ pub(crate) fn bake_probes_cpu(
     let pool = AsyncComputeTaskPool::get();
     let spp = spp.max(8);
     let inv_spp = 1.0 / spp as f32;
+    let sun_dir = sun.dir_to_light.normalize_or_zero();
+    let firefly_max_lum = compute_firefly_max_lum(sun, &[], sky);
+    let hit_sun_bias = (effective_texel_size * 0.2).clamp(0.004, 0.03);
     let indices: Vec<usize> = (0..jobs.len()).collect();
 
     let results: Vec<Vec<[f32; 4]>> = indices.par_chunk_map(pool, 64, |_, chunk| {
@@ -174,13 +179,14 @@ pub(crate) fn bake_probes_cpu(
             let origin = Vec3::from_array(job.pos);
             let axis = probe_axis_dir(job.axis_id);
             let (tangent, bitangent) = build_orthonormal_basis(axis);
-            let (u_off, v_off) = hash_pos_seed(origin, 0x51A7_BEEFu32 ^ job.axis_id);
+            let bn_x = (ji as u32).wrapping_mul(19) & 63;
+            let bn_y = ((ji as u32).wrapping_shr(4)).wrapping_mul(31) & 63;
 
             let mut sum = Vec3::ZERO;
             let mut backface_hits = 0u32;
             for s in 0..spp {
-                let u1 = ((s as f32 + 0.5) * inv_spp + u_off).fract();
-                let u2 = (radical_inverse_base2(s) + v_off).fract() * 0.992;
+                let (u1, u2_raw) = sample_blue_noise_r2(bn_x, bn_y, s, 48 + job.axis_id);
+                let u2 = u2_raw * 0.992;
                 let phi = TAU * u1;
                 let r = u2.sqrt();
                 let z = (1.0 - u2).sqrt();
@@ -188,24 +194,52 @@ pub(crate) fn bake_probes_cpu(
                     .normalize();
 
                 // backface_guard_dist = 0.0 确保探针在墙体内能命中单面背面从而触发剔除
-                if let Some(hit) = bvh.trace_closest(origin, rd, 0.02, 1e5, 0.0) {
+                let (hit_opt, ray_trans) =
+                    bvh.trace_closest_with_transmission(origin, rd, 0.02, 1e5, 0.0);
+                let sample_rad = if let Some(hit) = hit_opt {
                     if hit.backface {
                         backface_hits += 1;
-                    } else {
-                        let cached_irr = lookup_cached_irradiance(
-                            tiles_map,
-                            tile_list,
-                            hit.pos,
-                            hit.normal,
-                            effective_texel_size,
-                            levels,
-                        )
-                        .unwrap_or(Vec3::ZERO);
-                        sum += cached_irr * hit.albedo + hit.emissive;
+                        continue;
                     }
+                    let cached_irr = if let Some(cached) = lookup_cached_irradiance(
+                        tiles_map,
+                        tile_list,
+                        hit.pos,
+                        hit.normal,
+                        effective_texel_size,
+                        levels,
+                    ) {
+                        if sun.illuminance > 0.0 && cached.sun_vis > 0.02 && cached.sun_vis < 0.98 {
+                            let n_dot_l = hit.normal.dot(sun_dir);
+                            if n_dot_l > 0.0 {
+                                let (su1, su2) =
+                                    sample_blue_noise_r2(bn_x, bn_y, s, 56 + job.axis_id);
+                                let s_dir = sample_cone_dir(sun_dir, cos_sun_cone, su1, su2);
+                                let s_trans = bvh.trace_shadow_transmission(
+                                    hit.pos + hit.normal * hit_sun_bias,
+                                    s_dir,
+                                    hit_sun_bias,
+                                    1e5,
+                                    hit_sun_bias * 8.0,
+                                    false,
+                                );
+                                cached.non_sun_irr
+                                    + sun.color * s_trans * (sun.illuminance * n_dot_l / PI)
+                            } else {
+                                cached.non_sun_irr
+                            }
+                        } else {
+                            cached.total_irr
+                        }
+                    } else {
+                        Vec3::ZERO
+                    };
+                    (cached_irr * hit.albedo + hit.emissive) * ray_trans
                 } else {
-                    sum += sky.sample(rd);
-                }
+                    // 未命中不透明几何体（或完全穿透半透明玻璃射向天空）
+                    sky.sample(rd) * ray_trans
+                };
+                sum += clamp_firefly_radiance(sample_rad, firefly_max_lum);
             }
 
             let valid_samples = (spp - backface_hits).max(1) as f32;
@@ -388,6 +422,8 @@ pub(crate) fn pack_probes_to_ktx2(resolution: [u32; 3], jobs: &[GpuProbeJob]) ->
 
 pub(crate) fn bake_and_save_probes(
     bvh: &VlmBvh,
+    sun: &BakedSunLight,
+    cos_sun_cone: f32,
     sky: &SkySampler,
     tiles_map: &HashMap<TileCoord, usize>,
     tile_list: &[TileData],
@@ -414,6 +450,8 @@ pub(crate) fn bake_and_save_probes(
     let mut used_gpu = false;
     if let Some(ctx) = gpu_ctx {
         match ctx.bake_irradiance_probes(
+            sun,
+            cos_sun_cone,
             sky,
             tile_table,
             table_mask,
@@ -437,6 +475,8 @@ pub(crate) fn bake_and_save_probes(
     if !used_gpu {
         bake_probes_cpu(
             bvh,
+            sun,
+            cos_sun_cone,
             sky,
             tiles_map,
             tile_list,

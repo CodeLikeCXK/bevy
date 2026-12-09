@@ -23,6 +23,7 @@ pub(crate) use self::{
 pub use self::asset::{
     MeshletMesh, MeshletMeshLoader, MeshletMeshSaver, MESHLET_MESH_ASSET_VERSION,
 };
+pub use self::meshlet_mesh_manager::set_meshlet_gpu_reserve_mb;
 #[cfg(feature = "meshlet_processor")]
 pub use self::from_mesh::{
     MeshToMeshletMeshConversionError, MeshletMeshBuildOptions,

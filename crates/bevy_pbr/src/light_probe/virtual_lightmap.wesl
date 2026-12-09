@@ -4,6 +4,7 @@ import package::render::mesh_view_bindings::{
     vlm_atlas_texture,
     vlm_atlas_sampler,
     vlm_shadow_atlas_texture,
+    vlm_gradient_atlas_texture,
 };
 
 @if(VIRTUAL_LIGHTMAP)
@@ -14,6 +15,15 @@ struct VlmSample {
     irradiance: vec3<f32>,
     sun_shadow: f32,
     coverage: f32,
+    grad: vec3<f32>,
+    has_grad: bool,
+    used_fine_shadow: bool,
+}
+
+@if(VIRTUAL_LIGHTMAP)
+struct VlmGiSample {
+    rgba: vec4<f32>,
+    grad: vec3<f32>,
 }
 
 @if(VIRTUAL_LIGHTMAP)
@@ -188,7 +198,7 @@ fn vlm_lookup_tile_and_uv(
 }
 
 @if(VIRTUAL_LIGHTMAP)
-fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> vec4<f32> {
+fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> VlmGiSample {
     let texel_size = vlm_params.texel_size_min * f32(1u << level);
     let lookup = vlm_lookup_tile_and_uv(
         world_pos,
@@ -201,7 +211,7 @@ fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> vec4<f
         vlm_params.search_count,
     );
     if (lookup.tile_index == VLM_TILE_NONE) {
-        return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        return VlmGiSample(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
     }
 
     // Physical tile in atlas is 10x10 (8x8 core + 1px neighbor border on each side).
@@ -213,9 +223,15 @@ fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> vec4<f
     let sample = textureSampleLevel(vlm_atlas_texture, vlm_atlas_sampler, atlas_uv, 0.0);
     // Guard against unpopulated/truncated all-zero Level-0 texels [0, 0, 0, 0] when coarser levels exist.
     if (level == 0u && vlm_params.level_count > 1u && max(max(sample.r, sample.g), max(sample.b, sample.a)) <= 1e-5) {
-        return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        return VlmGiSample(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
     }
-    return sample;
+
+    var grad = vec3<f32>(0.0);
+    if (vlm_params.near_rt_shadow_fade.w > 0.5) {
+        let g_raw = textureSampleLevel(vlm_gradient_atlas_texture, vlm_atlas_sampler, atlas_uv, 0.0).rgb;
+        grad = (g_raw * (1023.0 / 511.0) - vec3<f32>(1.0)) * 5.0;
+    }
+    return VlmGiSample(sample, grad);
 }
 
 @if(VIRTUAL_LIGHTMAP)
@@ -265,30 +281,56 @@ fn vlm_sample_shadow_direction(world_pos: vec3<f32>, dir_id: u32, preferred_leve
 }
 
 @if(VIRTUAL_LIGHTMAP)
-fn vlm_sample_direction(world_pos: vec3<f32>, dir_id: u32, preferred_level: u32) -> vec4<f32> {
-    var val = vlm_sample_dir_level(world_pos, dir_id, preferred_level);
-    if (val.a >= 0.0) {
+fn vlm_sample_direction(world_pos: vec3<f32>, dir_id: u32, eff_dist: f32) -> VlmGiSample {
+    if (vlm_params.level_count <= 1u) {
+        return vlm_sample_dir_level(world_pos, dir_id, 0u);
+    }
+
+    let d0 = vlm_params.level0_max_distance;
+    let d1 = d0 * 2.0;
+    var base_level = 0u;
+    var blend_t = 0.0;
+    if (eff_dist < d0) {
+        base_level = 0u;
+        blend_t = smoothstep(d0 * 0.72, d0, eff_dist);
+    } else if (eff_dist < d1 || vlm_params.level_count <= 2u) {
+        base_level = 1u;
+        blend_t = select(0.0, smoothstep(d1 * 0.72, d1, eff_dist), vlm_params.level_count > 2u);
+    } else {
+        base_level = min(2u, vlm_params.level_count - 1u);
+        blend_t = 0.0;
+    }
+
+    var val = vlm_sample_dir_level(world_pos, dir_id, base_level);
+    if (val.rgba.a < 0.0) {
+        if (base_level + 1u < vlm_params.level_count) {
+            return vlm_sample_dir_level(world_pos, dir_id, base_level + 1u);
+        }
         return val;
     }
-    if (preferred_level + 1u < vlm_params.level_count) {
-        val = vlm_sample_dir_level(world_pos, dir_id, preferred_level + 1u);
+
+    if (blend_t > 0.001 && base_level + 1u < vlm_params.level_count) {
+        let coarser = vlm_sample_dir_level(world_pos, dir_id, base_level + 1u);
+        if (coarser.rgba.a >= 0.0) {
+            val.rgba = mix(val.rgba, coarser.rgba, blend_t);
+            val.grad = mix(val.grad, coarser.grad, blend_t);
+        }
     }
     return val;
 }
 
 @if(VIRTUAL_LIGHTMAP)
-fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -> VlmSample {
-    let preferred_level = select(
-        0u,
-        min(1u, vlm_params.level_count - 1u),
-        vlm_params.level_count > 1u && view_dist > vlm_params.level0_max_distance,
-    );
+fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32, V: vec3<f32>) -> VlmSample {
+    // Grazing-angle LOD distance adjustment + smooth adjacent-level blending
+    let level_angle = clamp(vlm_params.near_rt_shadow_fade.z, 0.05, 1.0);
+    let cos_view = abs(dot(N, V));
+    let eff_dist = view_dist / max(cos_view, level_angle);
 
     let dir0 = vlm_dir_id_from_normal(N);
-    let s0 = vlm_sample_direction(world_pos, dir0, preferred_level);
+    let s0 = vlm_sample_direction(world_pos, dir0, eff_dist);
 
     // Near-field smooth dual-axis blend on ~45-degree slopes; skip beyond 14m to avoid wave-divergent fetches.
-    var final_val = s0;
+    var final_gi = s0;
     var dir1 = dir0;
     var dual_w = 0.0;
     if (view_dist < 14.0) {
@@ -301,22 +343,24 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -
         let ratio = secondary_c / primary_c;
         dual_w = 0.5 * smoothstep(clamp(vlm_params.direction_blend, 0.65, 0.92), 1.0, ratio);
         if (dual_w > 0.001) {
-            let s1 = vlm_sample_direction(world_pos, dir1, preferred_level);
-            if (s1.a >= 0.0) {
-                if (s0.a >= 0.0) {
-                    final_val = mix(s0, s1, dual_w);
+            let s1 = vlm_sample_direction(world_pos, dir1, eff_dist);
+            if (s1.rgba.a >= 0.0) {
+                if (s0.rgba.a >= 0.0) {
+                    final_gi = VlmGiSample(mix(s0.rgba, s1.rgba, dual_w), mix(s0.grad, s1.grad, dual_w));
                 } else {
-                    final_val = s1;
+                    final_gi = s1;
                 }
             }
         }
     }
 
-    if (final_val.a < 0.0) {
-        return VlmSample(vec3<f32>(0.0), 1.0, 0.0);
+    let has_grad = vlm_params.near_rt_shadow_fade.w > 0.5;
+    if (final_gi.rgba.a < 0.0) {
+        return VlmSample(vec3<f32>(0.0), 1.0, 0.0, vec3<f32>(0.0), has_grad, false);
     }
 
-    var raw_sun_vis = final_val.a;
+    var raw_sun_vis = final_gi.rgba.a;
+    var used_fine_shadow = false;
     if (vlm_params.sun_dir_and_has_shadow.w > 0.5) {
         if (dot(N, vlm_params.sun_dir_and_has_shadow.xyz) <= -0.01) {
             raw_sun_vis = 0.0;
@@ -325,7 +369,7 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -
             let shadow_pref_level = select(
                 0u,
                 min(1u, vlm_params.shadow_level_count - 1u),
-                vlm_params.shadow_level_count > 1u && view_dist > vlm_params.level0_max_distance,
+                vlm_params.shadow_level_count > 1u && eff_dist > vlm_params.level0_max_distance,
             );
             let sh0 = vlm_sample_shadow_direction(world_pos, dir0, shadow_pref_level);
             var dedicated_shadow = sh0;
@@ -340,6 +384,7 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -
                 }
             }
             if (dedicated_shadow >= 0.0) {
+                used_fine_shadow = true;
                 let sh_fade = 1.0 - smoothstep(17.0, 22.0, view_dist);
                 raw_sun_vis = mix(raw_sun_vis, dedicated_shadow, sh_fade);
             }
@@ -347,7 +392,14 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32) -
     }
 
     let sun_vis = mix(1.0, saturate(raw_sun_vis), vlm_params.sun_shadow_strength);
-    return VlmSample(max(final_val.rgb, vec3<f32>(0.0)) * vlm_params.intensity, sun_vis, 1.0);
+    return VlmSample(
+        max(final_gi.rgba.rgb, vec3<f32>(0.0)) * vlm_params.intensity,
+        sun_vis,
+        1.0,
+        final_gi.grad,
+        has_grad,
+        used_fine_shadow,
+    );
 }
 
 @if(VIRTUAL_LIGHTMAP && AO_DEBUG_VLM_TILES)

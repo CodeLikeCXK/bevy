@@ -30,7 +30,8 @@ use crate::{
         CameraMotionState, DetailBudgetTracker, Mesh3dLodTris, MeshletBudgetTracker, SceneChunk,
     },
     vlm::VlmStatus,
-    AutoMeshletLod, RenderResolutionConfig,
+    apply_render_scale, AutoMeshletLod, DynamicRenderScale, RenderResolutionConfig,
+    ScaledRenderTarget,
 };
 
 #[derive(Component)]
@@ -71,8 +72,10 @@ impl Plugin for HudPlugin {
                     toggle_hud_visibility,
                     cycle_ao_debug_view,
                     toggle_auto_meshlet_lod,
+                    toggle_dynamic_render_scale,
                     adjust_meshlet_lod_error,
                     update_auto_meshlet_lod,
+                    update_dynamic_render_scale,
                     update_hud_text,
                 )
                     .chain(),
@@ -201,6 +204,48 @@ fn toggle_auto_meshlet_lod(
     hud_timer.0.set_elapsed(d);
 }
 
+fn toggle_dynamic_render_scale(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut drs: ResMut<DynamicRenderScale>,
+    mut resolution_cfg: ResMut<RenderResolutionConfig>,
+    scaled_target: Option<Res<ScaledRenderTarget>>,
+    mut images: ResMut<Assets<Image>>,
+    mut hud_timer: ResMut<HudRefreshTimer>,
+) {
+    if !keys.just_pressed(KeyCode::KeyR) {
+        return;
+    }
+    drs.enabled = !drs.enabled;
+    drs.down_pressure_secs = 0.0;
+    drs.up_headroom_secs = 0.0;
+    drs.cooldown_secs = 0.0;
+    if !drs.enabled {
+        let base_s = drs.base_scale;
+        drs.current_step = drs
+            .steps
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| ((*a) - base_s).abs().total_cmp(&((*b) - base_s).abs()))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        apply_render_scale(
+            base_s,
+            &mut resolution_cfg,
+            scaled_target.as_deref(),
+            &mut images,
+        );
+    }
+    info!(
+        "动态内部分辨率缩放 (DRS): {} (scale={:.2}x, {}x{})",
+        if drs.enabled { "ON" } else { "OFF" },
+        resolution_cfg.scale,
+        resolution_cfg.internal_size.x,
+        resolution_cfg.internal_size.y,
+    );
+    let d = hud_timer.0.duration();
+    hud_timer.0.set_elapsed(d);
+}
+
 fn adjust_meshlet_lod_error(
     keys: Res<ButtonInput<KeyCode>>,
     mut timer: ResMut<HudRefreshTimer>,
@@ -234,7 +279,7 @@ fn adjust_meshlet_lod_error(
             || (up && lod_settings.error_threshold < 0.499);
         let step = if fine_step { 0.1 } else { 0.25 };
         let delta = if up { step } else { -step };
-        let next_near = ((lod_settings.error_threshold + delta).clamp(0.15, 4.0) * 100.0).round() / 100.0;
+        let next_near = ((lod_settings.error_threshold + delta).clamp(0.10, 4.0) * 100.0).round() / 100.0;
         lod_settings.error_threshold = next_near;
         if let Some(far) = lod_settings.far_error_threshold {
             lod_settings.far_error_threshold = if far <= next_near + 0.001 {
@@ -296,7 +341,7 @@ fn update_auto_meshlet_lod(
         if (0.5..=250.0).contains(&frame_ms) {
             let target_ms = 1000.0 / auto_lod.target_fps.max(24.0);
             if frame_ms > target_ms * 1.06 {
-                auto_lod.current_scale = (auto_lod.current_scale * 1.15).min(4.0);
+                auto_lod.current_scale = (auto_lod.current_scale * 1.15).min(4.5);
             } else if frame_ms < target_ms * 0.86 {
                 auto_lod.current_scale = (auto_lod.current_scale * 0.92).max(1.0);
             }
@@ -304,13 +349,135 @@ fn update_auto_meshlet_lod(
     }
 
     let effective_scale = (auto_lod.current_scale * auto_lod.motion_boost).clamp(1.0, 4.5);
-    let near_scale = 1.0 + (effective_scale - 1.0) * 0.45;
-    let near_err = (auto_lod.base_near_error * near_scale)
-        .clamp(0.25, auto_lod.max_near_error);
-    let far_err = (auto_lod.base_far_error * effective_scale)
-        .clamp(near_err + 0.4, auto_lod.max_far_error);
+    let t = ((effective_scale - 1.0) / 3.5).clamp(0.0, 1.0);
+    let min_near = auto_lod.base_near_error.clamp(0.10, auto_lod.max_near_error);
+    let near_err = (min_near + (auto_lod.max_near_error - min_near) * t.powf(1.15))
+        .clamp(min_near, auto_lod.max_near_error);
+    let base_far = auto_lod.base_far_error.max(min_near + 0.4);
+    let max_far = auto_lod.max_far_error.max(near_err + 0.4).max(base_far);
+    let far_err = (base_far + (max_far - base_far) * t).clamp(near_err + 0.4, max_far);
     lod_settings.error_threshold = (near_err * 100.0).round() / 100.0;
     lod_settings.far_error_threshold = Some((far_err * 100.0).round() / 100.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_dynamic_render_scale(
+    time: Res<Time>,
+    diagnostics: Res<DiagnosticsStore>,
+    vlm_status: Res<VlmStatus>,
+    auto_lod: Res<AutoMeshletLod>,
+    mut drs: ResMut<DynamicRenderScale>,
+    mut resolution_cfg: ResMut<RenderResolutionConfig>,
+    scaled_target: Option<Res<ScaledRenderTarget>>,
+    mut images: ResMut<Assets<Image>>,
+    mut hud_timer: ResMut<HudRefreshTimer>,
+) {
+    if !drs.enabled || drs.steps.len() <= 1 || vlm_status.uploading || scaled_target.is_none() {
+        return;
+    }
+
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+    drs.cooldown_secs = (drs.cooldown_secs - dt).max(0.0);
+
+    let Some(frame_ms_f64) = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(|d| d.smoothed().or_else(|| d.value()))
+    else {
+        return;
+    };
+    let frame_ms = frame_ms_f64 as f32;
+    if !(0.5..=250.0).contains(&frame_ms) {
+        return;
+    }
+
+    if drs.ema_frame_ms <= 0.0 {
+        drs.ema_frame_ms = frame_ms;
+    } else {
+        let alpha = (dt * 2.2).clamp(0.02, 0.35);
+        drs.ema_frame_ms += (frame_ms - drs.ema_frame_ms) * alpha;
+    }
+
+    if drs.cooldown_secs > 0.0 {
+        return;
+    }
+
+    let target_ms = 1000.0 / auto_lod.target_fps.max(24.0);
+
+    // 第一级 AutoLOD 已充分放宽（或帧耗时跌破 ~34fps 保护线）时再降分辨率阶梯
+    if drs.current_step > 0 {
+        if drs.ema_frame_ms > 29.5 {
+            drs.down_pressure_secs += dt * 2.0;
+            drs.up_headroom_secs = 0.0;
+        } else if (!auto_lod.enabled || auto_lod.current_scale >= 1.9)
+            && drs.ema_frame_ms > target_ms * 1.16
+        {
+            drs.down_pressure_secs += dt;
+            drs.up_headroom_secs = 0.0;
+        } else {
+            drs.down_pressure_secs = (drs.down_pressure_secs - dt * 1.5).max(0.0);
+        }
+
+        if drs.down_pressure_secs >= 1.2 {
+            drs.current_step -= 1;
+            let next_scale = drs.steps[drs.current_step];
+            apply_render_scale(
+                next_scale,
+                &mut resolution_cfg,
+                scaled_target.as_deref(),
+                &mut images,
+            );
+            drs.down_pressure_secs = 0.0;
+            drs.up_headroom_secs = 0.0;
+            drs.cooldown_secs = 1.6;
+            info!(
+                "DRS 下调 3D 内部分辨率: {:.2}x ({}x{}) [ema={:.1}ms, step {}/{}]",
+                resolution_cfg.scale,
+                resolution_cfg.internal_size.x,
+                resolution_cfg.internal_size.y,
+                drs.ema_frame_ms,
+                drs.current_step + 1,
+                drs.steps.len(),
+            );
+            let d = hud_timer.0.duration();
+            hud_timer.0.set_elapsed(d);
+            return;
+        }
+    }
+
+    if drs.current_step + 1 < drs.steps.len() {
+        if drs.ema_frame_ms < target_ms * 0.85
+            && (!auto_lod.enabled || auto_lod.current_scale <= 1.35)
+        {
+            drs.up_headroom_secs += dt;
+        } else {
+            drs.up_headroom_secs = (drs.up_headroom_secs - dt * 2.0).max(0.0);
+        }
+
+        if drs.up_headroom_secs >= 2.6 {
+            drs.current_step += 1;
+            let next_scale = drs.steps[drs.current_step];
+            apply_render_scale(
+                next_scale,
+                &mut resolution_cfg,
+                scaled_target.as_deref(),
+                &mut images,
+            );
+            drs.down_pressure_secs = 0.0;
+            drs.up_headroom_secs = 0.0;
+            drs.cooldown_secs = 2.0;
+            info!(
+                "DRS 上调 3D 内部分辨率: {:.2}x ({}x{}) [ema={:.1}ms, step {}/{}]",
+                resolution_cfg.scale,
+                resolution_cfg.internal_size.x,
+                resolution_cfg.internal_size.y,
+                drs.ema_frame_ms,
+                drs.current_step + 1,
+                drs.steps.len(),
+            );
+            let d = hud_timer.0.duration();
+            hud_timer.0.set_elapsed(d);
+        }
+    }
 }
 
 fn format_compact_count(count: usize) -> String {
@@ -352,6 +519,7 @@ struct HudGeometryQueries<'w, 's> {
 #[derive(SystemParam)]
 struct HudStatusParams<'w> {
     resolution_cfg: Res<'w, RenderResolutionConfig>,
+    drs: Res<'w, DynamicRenderScale>,
     scene_config: Res<'w, MeshletSceneConfig>,
     lod_settings: Res<'w, MeshletLodSettings>,
     auto_lod: Res<'w, AutoMeshletLod>,
@@ -377,6 +545,7 @@ fn update_hud_text(
     mut hud_text: Query<&mut Text, With<HudText>>,
 ) {
     let resolution_cfg = &status.resolution_cfg;
+    let drs = &status.drs;
     let scene_config = &status.scene_config;
     let lod_settings = &status.lod_settings;
     let auto_lod = &status.auto_lod;
@@ -531,10 +700,15 @@ fn update_hud_text(
         (Some(id), n) if n > 0 => format!(" | Zone {id} ({n})"),
         _ => String::new(),
     };
+    let dir_tag = if vlm_status.has_directional_gradient {
+        " [DirGI]"
+    } else {
+        ""
+    };
     let vlm_state = if vlm_status.loaded {
         if vlm_status.shadow_used_tiles > 0 {
             format!(
-                "{} (GI {} {:.0}cm | Shd {} {:.1}cm {}L, {:.2}x){zone_tag}",
+                "{} (GI {} {:.0}cm | Shd {} {:.1}cm {}L, {:.2}x){dir_tag}{zone_tag}",
                 if vlm_status.enabled { "ON" } else { "OFF" },
                 format_compact_count(vlm_status.used_tiles as usize),
                 vlm_status.texel_size_cm,
@@ -545,7 +719,7 @@ fn update_hud_text(
             )
         } else {
             format!(
-                "{} ({} tiles, {}x{}, {:.0}cm, {:.2}x){zone_tag}",
+                "{} ({} tiles, {}x{}, {:.0}cm, {:.2}x){dir_tag}{zone_tag}",
                 if vlm_status.enabled { "ON" } else { "OFF" },
                 format_compact_count(vlm_status.used_tiles as usize),
                 vlm_status.atlas_size.x,
@@ -571,27 +745,36 @@ fn update_hud_text(
             "\nVLM GI View: Baked static diffuse irradiance (Magenta = uncovered hole)"
         }
         AoDebugView::VlmSunShadowMask => {
-            "\nVLM Sun Shadow: Grayscale = baked soft shadow | Cyan = dynamic char shadow"
+            "\nVLM Sun Shadow: Warm/Cool Gray = sparse fine shadow / coarse GI fallback | Cyan = char shadow"
         }
         AoDebugView::VlmTiles => {
             "\nVLM Tiles: Colored 8x8 SpatialHash tiles + texel checker (Magenta = hole)"
         }
+        AoDebugView::VlmDirectionalGi => {
+            "\nVLM Dir GI: v3 Rgb10a2 gradient normal-mapped GI (Blue = v1/v2 fallback | Magenta = hole)"
+        }
         _ => "",
     };
 
+    let drs_tag = if drs.enabled && drs.steps.len() > 1 {
+        format!(" DRS {}/{}", drs.current_step + 1, drs.steps.len())
+    } else {
+        String::new()
+    };
     let res_label = if resolution_cfg.scale < 0.999 {
         format!(
-            "{}x{} -> {}x{} ({:.2}x)",
+            "{}x{} -> {}x{} ({:.2}x{})",
             resolution_cfg.internal_size.x,
             resolution_cfg.internal_size.y,
             resolution_cfg.output_size.x,
             resolution_cfg.output_size.y,
-            resolution_cfg.scale
+            resolution_cfg.scale,
+            drs_tag,
         )
     } else {
         format!(
-            "{}x{} (1.00x)",
-            resolution_cfg.output_size.x, resolution_cfg.output_size.y
+            "{}x{} (1.00x{})",
+            resolution_cfg.output_size.x, resolution_cfg.output_size.y, drs_tag
         )
     };
 
@@ -643,7 +826,7 @@ fn update_hud_text(
          Lights: Dir {} (Shadow {}) | Local {}/{} | GI: {} | Sky: {}\n\
          Chunks: {}/{} | Mats: {}/{} ({} tex) | Meshlet: {} inst, {} clusters ({} pool tris){} | {} | {}\n\
          Mesh3d LOD: {}/{} visible ({} tris) | Total Pool Tris: {}\n\
-         [F3] HUD  [F4] View  [V] VLM  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [L] AutoLOD  [, / .] LOD-/+ (Shift=Far){}",
+         [F3] HUD  [F4] View  [V] VLM  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [L] AutoLOD  [, / .] LOD-/+ (Shift=Far)  [R] DRS{}",
         fps_cur,
         fps_avg,
         frame_ms,

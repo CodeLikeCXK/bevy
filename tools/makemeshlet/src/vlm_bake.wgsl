@@ -5,12 +5,16 @@
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
-const BVH_LEAF_BIT: u32 = 0x80000000u;
-const BVH_COUNT_MASK: u32 = 0x7FFFFFFFu;
-const BVH_STACK_SIZE: u32 = 64u;
+const QBVH_LEAF_BIT: u32 = 0x80000000u;
+const QBVH_EMPTY: u32 = 0xFFFFFFFFu;
+const QBVH_STACK_SIZE: u32 = 32u;
 const VLM_TILE_NONE: u32 = 0xFFFFFFFFu;
 const TRIS_PER_BUFFER: u32 = 6291456u; // 6M tris * 64B = 384 MB (< 512 MB DX12 limit)
 const LOCAL_LIGHT_SHADOW_RAYS: u32 = 6u;
+const GRADIENT_COSINE_MIN: f32 = 0.2;
+const LUMA_WEIGHTS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+const R2_A1: f32 = 0.75487766;
+const R2_A2: f32 = 0.5698403;
 
 struct BakeParams {
     // Dispatch chunking & sample batching (prevents Windows 2s TDR on low-end GPUs)
@@ -46,16 +50,19 @@ struct BakeParams {
     sky_scale: f32,
 
     has_alpha_masks: u32,
-    _pad0: u32,
-    _pad1: u32,
+    firefly_max_lum: f32,
+    has_translucent: u32,
     _pad2: u32,
 };
 
-struct GpuBvhNode {
-    aabb_min: vec3<f32>,
-    left_or_first: u32,
-    aabb_max: vec3<f32>,
-    right_or_count: u32,
+struct QbvhNode {
+    child_min_x: vec4<f32>,
+    child_max_x: vec4<f32>,
+    child_min_y: vec4<f32>,
+    child_max_y: vec4<f32>,
+    child_min_z: vec4<f32>,
+    child_max_z: vec4<f32>,
+    children: vec4<u32>,
 };
 
 struct GpuTri {
@@ -65,7 +72,7 @@ struct GpuTri {
     n1_oct: u32,
     e2: vec3<f32>,
     n2_oct: u32,
-    // x = oct geom_normal, y = rgba8unorm(albedo.rgb, double_sided), z = f16x2(emissive.rg), w = f16x2(emissive.b, 0)
+    // x = oct geom_normal, y = rgba8unorm(albedo.rgb, double_sided), z = f16x2(emissive.rg), w = f16x2(emissive.b, transmission_pass_prob)
     tri_meta: vec4<u32>,
 };
 
@@ -81,20 +88,24 @@ struct GpuActiveTexel {
     pos: vec3<f32>,
     tile_texel_idx: u32,
     normal: vec3<f32>,
-    level: u32,
+    level_and_bn: u32,
     // xyz = sun_direct_over_pi, w = sun_vis
     sun_direct_and_vis: vec4<f32>,
     // xyz = local_direct_over_pi, w = 0
     local_direct_and_pad: vec4<f32>,
     // xyz = indirect_over_pi (or running sum across sample batches), w = 0
     indirect_and_pad: vec4<f32>,
+    // xyz = local_grad_lum, w = 0
+    local_grad_and_pad: vec4<f32>,
+    // xyz = indirect_grad_lum (or running sum across sample batches), w = 0
+    indirect_grad_and_pad: vec4<f32>,
 };
 
 struct GpuShadowTexel {
     pos: vec3<f32>,
     vis_out: f32,
     normal: vec3<f32>,
-    level: u32,
+    level_and_bn: u32,
 };
 
 struct RayHit {
@@ -107,6 +118,11 @@ struct RayHit {
     backface: bool,
 };
 
+struct ClosestTraceResult {
+    hit: RayHit,
+    transmission: vec3<f32>,
+};
+
 struct GpuProbeJob {
     pos: vec3<f32>,
     axis_id: u32,
@@ -114,7 +130,7 @@ struct GpuProbeJob {
 };
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
-@group(0) @binding(1) var<storage, read> bvh_nodes: array<GpuBvhNode>;
+@group(0) @binding(1) var<storage, read> bvh_nodes: array<QbvhNode>;
 @group(0) @binding(2) var<storage, read> tris_0: array<GpuTri>;
 @group(0) @binding(3) var<storage, read_write> active_texels: array<GpuActiveTexel>;
 @group(0) @binding(4) var<storage, read_write> tile_cache_write: array<vec4<f32>>;
@@ -133,7 +149,7 @@ struct GpuProbeJob {
 // Shadow-only streaming pass
 @group(0) @binding(10) var<storage, read_write> shadow_texels: array<GpuShadowTexel>;
 
-// AlphaMask packed table (Pass 1, Pass 2, and Shadow-only)
+// QBVH leaf_tri_indices + AlphaMask packed table
 @group(0) @binding(11) var<storage, read> alpha_data: array<u32>;
 
 // Probe bake jobs
@@ -141,6 +157,7 @@ struct GpuProbeJob {
 
 @group(0) @binding(13) var<storage, read> tris_2: array<GpuTri>;
 @group(0) @binding(14) var<storage, read> tris_3: array<GpuTri>;
+@group(0) @binding(15) var blue_noise_tex: texture_2d<f32>;
 
 fn load_tri(tri_idx: u32) -> GpuTri {
     if (tri_idx < TRIS_PER_BUFFER) {
@@ -225,7 +242,7 @@ fn dir_vec_from_id(dir_id: u32) -> vec3<f32> {
     }
 }
 
-fn lookup_cached_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+fn lookup_cached_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let dir_id = dir_id_from_normal(n);
     let dir_vec = dir_vec_from_id(dir_id);
 
@@ -269,13 +286,13 @@ fn lookup_cached_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
             if (tid != VLM_TILE_NONE) {
                 let cached = tile_cache_read[tid * 64u + ty * 8u + tx];
                 if (cached.w > 0.5) {
-                    return cached.xyz;
+                    return cached;
                 }
             }
         }
         lvl = lvl - 1;
     }
-    return vec3<f32>(0.0);
+    return vec4<f32>(0.0);
 }
 
 // ============================================================================
@@ -293,20 +310,29 @@ fn unpack_oct_normal(packed: u32) -> vec3<f32> {
     return normalize(n);
 }
 
-fn radical_inverse_base2(bits_in: u32) -> f32 {
-    return f32(reverseBits(bits_in)) * 2.3283064e-10;
+fn sample_blue_noise_raw(x: u32, y: u32) -> vec2<f32> {
+    let t = textureLoad(blue_noise_tex, vec2<i32>(i32(x & 63u), i32(y & 63u)), 0);
+    let qx = round(t.r * 255.0) * 256.0 + round(t.g * 255.0);
+    let qy = round(t.b * 255.0) * 256.0 + round(t.a * 255.0);
+    return vec2<f32>(qx / 65535.0, qy / 65535.0);
 }
 
-fn hash_pos_seed(p: vec3<f32>, salt: u32) -> vec2<f32> {
-    let qx = bitcast<u32>(i32(round(p.x * 1000.0)));
-    let qy = bitcast<u32>(i32(round(p.y * 1000.0)));
-    let qz = bitcast<u32>(i32(round(p.z * 1000.0)));
-    let h1 = vlm_hash_u32(qx ^ vlm_hash_u32(qy ^ vlm_hash_u32(qz ^ salt)));
-    let h2 = vlm_pcg_u32(h1 ^ 0xA5A55A5Au);
-    return vec2<f32>(
-        f32(h1 & 0x00FFFFFFu) / 16777216.0,
-        f32(h2 & 0x00FFFFFFu) / 16777216.0,
-    );
+fn sample_blue_noise_r2(bn_x: u32, bn_y: u32, sample_idx: u32, dim: u32) -> vec2<f32> {
+    let sx = (bn_x + dim * 37u) & 63u;
+    let sy = (bn_y + dim * 23u) & 63u;
+    let start = sample_blue_noise_raw(sx, sy);
+    let step = f32(sample_idx) + 0.5;
+    return fract(start + vec2<f32>(step * R2_A1, step * R2_A2));
+}
+
+fn light_gradient_weighted(n: vec3<f32>, w: vec3<f32>, contrib: vec3<f32>) -> vec3<f32> {
+    let lum = dot(contrib, LUMA_WEIGHTS);
+    if (lum <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let cos_theta = max(dot(n, w), GRADIENT_COSINE_MIN);
+    let tangent_dir = w - n * dot(n, w);
+    return tangent_dir * (lum / cos_theta);
 }
 
 fn build_orthonormal_basis(n: vec3<f32>) -> mat2x3<f32> {
@@ -352,8 +378,13 @@ fn sample_sky(dir: vec3<f32>) -> vec3<f32> {
 }
 
 // ============================================================================
-// BVH Ray Tracing (is_occluded & trace_closest)
+// 4-Wide QBVH Ray Tracing & Translucent Transmission
 // ============================================================================
+
+struct Aabb4Result {
+    d: vec4<f32>,
+    c: vec4<u32>,
+};
 
 fn safe_inv_dir(dir: vec3<f32>) -> vec3<f32> {
     let sx = select(-1.0, 1.0, dir.x >= 0.0);
@@ -362,14 +393,53 @@ fn safe_inv_dir(dir: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(sx, sy, sz) / max(abs(dir), vec3<f32>(1e-8));
 }
 
-fn intersect_aabb(ro_inv_rd: vec3<f32>, inv_dir: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, t_min: f32, t_max: f32) -> f32 {
-    let t0 = fma(bmin, inv_dir, -ro_inv_rd);
-    let t1 = fma(bmax, inv_dir, -ro_inv_rd);
-    let t_near = min(t0, t1);
-    let t_far = max(t0, t1);
-    let enter = max(max(max(t_near.x, t_near.y), t_near.z), t_min);
-    let exit = min(min(min(t_far.x, t_far.y), t_far.z), t_max);
-    return select(-1.0, enter, enter <= exit);
+fn intersect_4_aabbs(
+    origin: vec3<f32>,
+    inv_dir: vec3<f32>,
+    qn: QbvhNode,
+    t_min: f32,
+    t_max: f32,
+) -> Aabb4Result {
+    let tx0 = (qn.child_min_x - vec4<f32>(origin.x)) * inv_dir.x;
+    let tx1 = (qn.child_max_x - vec4<f32>(origin.x)) * inv_dir.x;
+    let ty0 = (qn.child_min_y - vec4<f32>(origin.y)) * inv_dir.y;
+    let ty1 = (qn.child_max_y - vec4<f32>(origin.y)) * inv_dir.y;
+    let tz0 = (qn.child_min_z - vec4<f32>(origin.z)) * inv_dir.z;
+    let tz1 = (qn.child_max_z - vec4<f32>(origin.z)) * inv_dir.z;
+    let enter = max(max(max(min(tx0, tx1), min(ty0, ty1)), min(tz0, tz1)), vec4<f32>(t_min));
+    let exit = min(min(min(max(tx0, tx1), max(ty0, ty1)), max(tz0, tz1)), vec4<f32>(t_max));
+    let miss_val = 1e30;
+    var d = vec4<f32>(
+        select(miss_val, enter.x, (qn.children.x != QBVH_EMPTY) && (enter.x <= exit.x)),
+        select(miss_val, enter.y, (qn.children.y != QBVH_EMPTY) && (enter.y <= exit.y)),
+        select(miss_val, enter.z, (qn.children.z != QBVH_EMPTY) && (enter.z <= exit.z)),
+        select(miss_val, enter.w, (qn.children.w != QBVH_EMPTY) && (enter.w <= exit.w)),
+    );
+    var c = qn.children;
+    // 6-step sorting network (nearest first)
+    if (d.y < d.x) { let td = d.x; d.x = d.y; d.y = td; let tc = c.x; c.x = c.y; c.y = tc; }
+    if (d.w < d.z) { let td = d.z; d.z = d.w; d.w = td; let tc = c.z; c.z = c.w; c.w = tc; }
+    if (d.z < d.x) { let td = d.x; d.x = d.z; d.z = td; let tc = c.x; c.x = c.z; c.z = tc; }
+    if (d.w < d.y) { let td = d.y; d.y = d.w; d.w = td; let tc = c.y; c.y = c.w; c.w = tc; }
+    if (d.z < d.y) { let td = d.y; d.y = d.z; d.z = td; let tc = c.y; c.y = c.z; c.z = tc; }
+    return Aabb4Result(d, c);
+}
+
+fn transmit_random(p: vec3<f32>, rd: vec3<f32>) -> f32 {
+    var hx = bitcast<u32>(p.x) ^ (bitcast<u32>(rd.x) * 747796405u);
+    var hy = bitcast<u32>(p.y) ^ (bitcast<u32>(rd.y) * 2891336453u);
+    var hz = bitcast<u32>(p.z) ^ (bitcast<u32>(rd.z) * 277803737u);
+    hx = hx * 1664525u + 1013904223u;
+    hy = hy * 1664525u + 1013904223u;
+    hz = hz * 1664525u + 1013904223u;
+    hx = hx + hy * hz;
+    hy = hy + hz * hx;
+    hz = hz + hx * hy;
+    hx = hx ^ (hx >> 16u);
+    hy = hy ^ (hy >> 16u);
+    hz = hz ^ (hz >> 16u);
+    hx = hx + hy * hz;
+    return f32(hx >> 8u) / 16777216.0;
 }
 
 fn wrap_alpha_coord(c: f32, mode: u32) -> f32 {
@@ -410,13 +480,14 @@ fn intersect_tri(
     t_max: f32,
     backface_guard_dist: f32,
     ignore_emissive: bool,
-) -> vec3<f32> {
+) -> vec4<f32> {
     let tri = load_tri(tri_idx);
-    if (ignore_emissive) {
+    let em_b_pass = unpack2x16float(tri.tri_meta.w);
+    let pass_prob = em_b_pass.y;
+    if (ignore_emissive && pass_prob <= 0.0) {
         let em_rg = unpack2x16float(tri.tri_meta.z);
-        let em_b0 = unpack2x16float(tri.tri_meta.w);
-        if (em_rg.x + em_rg.y + em_b0.x > 0.05) {
-            return vec3<f32>(-1.0, 0.0, 0.0);
+        if (em_rg.x + em_rg.y + em_b_pass.x > 0.05) {
+            return vec4<f32>(-1.0, 0.0, 0.0, 1.0);
         }
     }
     let p0 = tri.p0;
@@ -426,33 +497,37 @@ fn intersect_tri(
     let h = cross(dir, e2);
     let a = dot(e1, h);
     if (abs(a) < 1e-8) {
-        return vec3<f32>(-1.0, 0.0, 0.0);
+        return vec4<f32>(-1.0, 0.0, 0.0, 1.0);
     }
     let f = 1.0 / a;
     let s = origin - p0;
     let u = f * dot(s, h);
     if (u < 0.0 || u > 1.0) {
-        return vec3<f32>(-1.0, 0.0, 0.0);
+        return vec4<f32>(-1.0, 0.0, 0.0, 1.0);
     }
     let q = cross(s, e1);
     let v = f * dot(dir, q);
     if (v < 0.0 || u + v > 1.0) {
-        return vec3<f32>(-1.0, 0.0, 0.0);
+        return vec4<f32>(-1.0, 0.0, 0.0, 1.0);
     }
     let t = f * dot(e2, q);
     if (t < t_min || t >= t_max) {
-        return vec3<f32>(-1.0, 0.0, 0.0);
+        return vec4<f32>(-1.0, 0.0, 0.0, 1.0);
     }
 
     var alpha_off = 0xFFFFFFFFu;
     if (params.has_alpha_masks != 0u) {
-        alpha_off = alpha_data[tri_idx];
+        let alpha_table_off = alpha_data[0u];
+        if (alpha_table_off != 0xFFFFFFFFu) {
+            alpha_off = alpha_data[alpha_table_off + tri_idx];
+        }
     }
+    var local_alpha = 1.0;
     if (alpha_off == 0xFFFFFFFFu) {
-        if (t < backface_guard_dist) {
+        if (pass_prob <= 0.0 && t < backface_guard_dist) {
             let gn = unpack_oct_normal(tri.tri_meta.x);
             if (dot(dir, gn) > 0.0) {
-                return vec3<f32>(-1.0, 0.0, 0.0);
+                return vec4<f32>(-1.0, 0.0, 0.0, 1.0);
             }
         }
     } else {
@@ -463,135 +538,204 @@ fn intersect_tri(
         let cutoff = bitcast<f32>(alpha_data[alpha_off + 7u]);
         let w = 1.0 - u - v;
         let uv = uv0 * w + uv1 * u + uv2 * v;
-        if (sample_alpha_mask(mask_desc_off, uv) < cutoff) {
-            return vec3<f32>(-1.0, 0.0, 0.0);
+        local_alpha = sample_alpha_mask(mask_desc_off, uv);
+        if (pass_prob <= 0.0 && local_alpha < cutoff) {
+            return vec4<f32>(-1.0, 0.0, 0.0, 1.0);
         }
     }
-    return vec3<f32>(t, u, v);
+    return vec4<f32>(t, u, v, local_alpha);
 }
 
-fn is_occluded(
+// Returns vec4(tint.rgb, passed_flag (1.0 = transmitted, 0.0 = opaque block))
+fn eval_translucent_pass(tri_idx: u32, hit_pos: vec3<f32>, dir: vec3<f32>, local_alpha: f32) -> vec4<f32> {
+    let tri = load_tri(tri_idx);
+    let base_pass = unpack2x16float(tri.tri_meta.w).y;
+    if (base_pass <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let eff_pass = clamp(base_pass + (1.0 - local_alpha) * (1.0 - base_pass), 0.0, 1.0);
+    if (transmit_random(hit_pos, dir) >= eff_pass) {
+        return vec4<f32>(0.0);
+    }
+    if (local_alpha < 0.05) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    let alb_ds = unpack4x8unorm(tri.tri_meta.y);
+    let tint = select(sqrt(alb_ds.xyz), alb_ds.xyz, alb_ds.w > 0.5);
+    return vec4<f32>(tint, 1.0);
+}
+
+fn trace_shadow_transmission(
     origin: vec3<f32>,
     dir: vec3<f32>,
     t_min: f32,
     max_dist: f32,
     backface_guard_dist: f32,
     ignore_emissive: bool,
-) -> bool {
+) -> vec3<f32> {
     if (params.node_count == 0u) {
-        return false;
+        return vec3<f32>(1.0);
     }
     let inv_dir = safe_inv_dir(dir);
-    let ro_inv_rd = origin * inv_dir;
 
-    let root = bvh_nodes[0u];
-    if (intersect_aabb(ro_inv_rd, inv_dir, root.aabb_min, root.aabb_max, t_min, max_dist) < 0.0) {
-        return false;
-    }
+    var throughput = vec3<f32>(1.0);
+    var passed_tris = array<u32, 4>(QBVH_EMPTY, QBVH_EMPTY, QBVH_EMPTY, QBVH_EMPTY);
+    var passed_count = 0u;
+    var stack: array<u32, QBVH_STACK_SIZE>;
+    var sp = 0u;
+    var node = 0u;
 
-    var stack: array<u32, BVH_STACK_SIZE>;
-    var sp = 1u;
-    stack[0u] = 0u;
-
-    while (sp > 0u) {
-        sp = sp - 1u;
-        let node = bvh_nodes[stack[sp]];
-        if (intersect_aabb(ro_inv_rd, inv_dir, node.aabb_min, node.aabb_max, t_min, max_dist) < 0.0) {
-            continue;
-        }
-        if ((node.right_or_count & BVH_LEAF_BIT) != 0u) {
-            let tri_count = node.right_or_count & BVH_COUNT_MASK;
-            let first = node.left_or_first;
-            for (var i = 0u; i < tri_count; i = i + 1u) {
-                if (intersect_tri(origin, dir, first + i, t_min, max_dist, backface_guard_dist, ignore_emissive).x >= 0.0) {
-                    return true;
+    loop {
+        var pop = true;
+        if ((node & QBVH_LEAF_BIT) != 0u) {
+            let first = node & 0x0FFFFFFFu;
+            let count = ((node >> 28u) & 7u) + 1u;
+            for (var i = 0u; i < count; i = i + 1u) {
+                let tri_idx = alpha_data[1u + first + i];
+                let hit_res = intersect_tri(origin, dir, tri_idx, t_min, max_dist, backface_guard_dist, ignore_emissive);
+                if (hit_res.x >= 0.0) {
+                    if (params.has_translucent != 0u) {
+                        var already_passed = false;
+                        for (var pi = 0u; pi < passed_count; pi = pi + 1u) {
+                            if (passed_tris[pi] == tri_idx) {
+                                already_passed = true;
+                                break;
+                            }
+                        }
+                        if (already_passed) {
+                            continue;
+                        }
+                        let pass_res = eval_translucent_pass(tri_idx, origin + dir * hit_res.x, dir, hit_res.w);
+                        if (pass_res.w > 0.5) {
+                            if (passed_count < 4u) {
+                                passed_tris[passed_count] = tri_idx;
+                                passed_count = passed_count + 1u;
+                            }
+                            throughput = throughput * pass_res.xyz;
+                            if (max(throughput.x, max(throughput.y, throughput.z)) < 1e-3) {
+                                return vec3<f32>(0.0);
+                            }
+                            continue;
+                        }
+                    }
+                    return vec3<f32>(0.0);
                 }
             }
         } else {
-            if (sp + 2u <= BVH_STACK_SIZE) {
-                stack[sp] = node.right_or_count;
-                stack[sp + 1u] = node.left_or_first;
-                sp = sp + 2u;
+            let ab = intersect_4_aabbs(origin, inv_dir, bvh_nodes[node], t_min, max_dist);
+            if (ab.d.x < 1e29) {
+                node = ab.c.x;
+                pop = false;
+                if (ab.d.w < 1e29 && sp < QBVH_STACK_SIZE) { stack[sp] = ab.c.w; sp = sp + 1u; }
+                if (ab.d.z < 1e29 && sp < QBVH_STACK_SIZE) { stack[sp] = ab.c.z; sp = sp + 1u; }
+                if (ab.d.y < 1e29 && sp < QBVH_STACK_SIZE) { stack[sp] = ab.c.y; sp = sp + 1u; }
             }
         }
+        if (pop) {
+            if (sp == 0u) {
+                break;
+            }
+            sp = sp - 1u;
+            node = stack[sp];
+        }
     }
-    return false;
+    return throughput;
 }
 
-fn trace_closest(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, max_dist: f32, backface_guard_dist: f32) -> RayHit {
-    var result: RayHit;
-    result.hit = false;
-    result.t = max_dist;
+fn trace_closest_with_transmission(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    t_min: f32,
+    max_dist: f32,
+    backface_guard_dist: f32,
+) -> ClosestTraceResult {
+    var out: ClosestTraceResult;
+    out.hit.hit = false;
+    out.hit.t = max_dist;
+    out.transmission = vec3<f32>(1.0);
     if (params.node_count == 0u) {
-        return result;
+        return out;
     }
 
     let inv_dir = safe_inv_dir(dir);
-    let ro_inv_rd = origin * inv_dir;
-
-    let root = bvh_nodes[0u];
-    if (intersect_aabb(ro_inv_rd, inv_dir, root.aabb_min, root.aabb_max, t_min, max_dist) < 0.0) {
-        return result;
-    }
-
     var best_t = max_dist;
     var best_uv = vec2<f32>(0.0);
-    var best_tri = 0xFFFFFFFFu;
-    var stack: array<u32, BVH_STACK_SIZE>;
-    var sp = 1u;
-    stack[0u] = 0u;
+    var best_tri = QBVH_EMPTY;
 
-    while (sp > 0u) {
-        sp = sp - 1u;
-        let node = bvh_nodes[stack[sp]];
-        if (intersect_aabb(ro_inv_rd, inv_dir, node.aabb_min, node.aabb_max, t_min, best_t) < 0.0) {
-            continue;
-        }
-        if ((node.right_or_count & BVH_LEAF_BIT) != 0u) {
-            let tri_count = node.right_or_count & BVH_COUNT_MASK;
-            let first = node.left_or_first;
-            for (var i = 0u; i < tri_count; i = i + 1u) {
-                let hit = intersect_tri(origin, dir, first + i, t_min, best_t, backface_guard_dist, false);
-                if (hit.x >= 0.0) {
-                    best_t = hit.x;
-                    best_uv = hit.yz;
-                    best_tri = first + i;
+    var passed_tris = array<u32, 4>(QBVH_EMPTY, QBVH_EMPTY, QBVH_EMPTY, QBVH_EMPTY);
+    var passed_t = vec4<f32>(0.0);
+    var passed_tint = array<vec3<f32>, 4>(vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0));
+    var passed_count = 0u;
+
+    var stack: array<u32, QBVH_STACK_SIZE>;
+    var sp = 0u;
+    var node = 0u;
+
+    loop {
+        var pop = true;
+        if ((node & QBVH_LEAF_BIT) != 0u) {
+            let first = node & 0x0FFFFFFFu;
+            let count = ((node >> 28u) & 7u) + 1u;
+            for (var i = 0u; i < count; i = i + 1u) {
+                let tri_idx = alpha_data[1u + first + i];
+                let hit_res = intersect_tri(origin, dir, tri_idx, t_min, best_t, backface_guard_dist, false);
+                if (hit_res.x >= 0.0) {
+                    if (params.has_translucent != 0u) {
+                        var already_passed = false;
+                        for (var pi = 0u; pi < passed_count; pi = pi + 1u) {
+                            if (passed_tris[pi] == tri_idx) {
+                                already_passed = true;
+                                break;
+                            }
+                        }
+                        if (already_passed) {
+                            continue;
+                        }
+                        let pass_res = eval_translucent_pass(tri_idx, origin + dir * hit_res.x, dir, hit_res.w);
+                        if (pass_res.w > 0.5) {
+                            if (passed_count < 4u) {
+                                passed_tris[passed_count] = tri_idx;
+                                passed_t[passed_count] = hit_res.x;
+                                passed_tint[passed_count] = pass_res.xyz;
+                                passed_count = passed_count + 1u;
+                            }
+                            continue;
+                        }
+                    }
+                    best_t = hit_res.x;
+                    best_uv = hit_res.yz;
+                    best_tri = tri_idx;
                 }
             }
         } else {
-            let l_idx = node.left_or_first;
-            let r_idx = node.right_or_count;
-            let l_node = bvh_nodes[l_idx];
-            let r_node = bvh_nodes[r_idx];
-            let tl = intersect_aabb(ro_inv_rd, inv_dir, l_node.aabb_min, l_node.aabb_max, t_min, best_t);
-            let tr = intersect_aabb(ro_inv_rd, inv_dir, r_node.aabb_min, r_node.aabb_max, t_min, best_t);
-            if (tl >= 0.0 && tr >= 0.0) {
-                if (sp + 2u <= BVH_STACK_SIZE) {
-                    if (tl <= tr) {
-                        stack[sp] = r_idx;
-                        stack[sp + 1u] = l_idx;
-                    } else {
-                        stack[sp] = l_idx;
-                        stack[sp + 1u] = r_idx;
-                    }
-                    sp = sp + 2u;
-                }
-            } else if (tl >= 0.0) {
-                if (sp < BVH_STACK_SIZE) {
-                    stack[sp] = l_idx;
-                    sp = sp + 1u;
-                }
-            } else if (tr >= 0.0) {
-                if (sp < BVH_STACK_SIZE) {
-                    stack[sp] = r_idx;
-                    sp = sp + 1u;
-                }
+            let ab = intersect_4_aabbs(origin, inv_dir, bvh_nodes[node], t_min, best_t);
+            if (ab.d.x < 1e29) {
+                node = ab.c.x;
+                pop = false;
+                if (ab.d.w < best_t && sp < QBVH_STACK_SIZE) { stack[sp] = ab.c.w; sp = sp + 1u; }
+                if (ab.d.z < best_t && sp < QBVH_STACK_SIZE) { stack[sp] = ab.c.z; sp = sp + 1u; }
+                if (ab.d.y < best_t && sp < QBVH_STACK_SIZE) { stack[sp] = ab.c.y; sp = sp + 1u; }
             }
+        }
+        if (pop) {
+            if (sp == 0u) {
+                break;
+            }
+            sp = sp - 1u;
+            node = stack[sp];
         }
     }
 
-    if (best_tri == 0xFFFFFFFFu) {
-        return result;
+    var transm = vec3<f32>(1.0);
+    for (var i = 0u; i < passed_count; i = i + 1u) {
+        if (passed_t[i] < best_t) {
+            transm = transm * passed_tint[i];
+        }
+    }
+    out.transmission = transm;
+
+    if (best_tri == QBVH_EMPTY) {
+        return out;
     }
 
     let tri = load_tri(best_tri);
@@ -610,20 +754,20 @@ fn trace_closest(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, max_dist: f32, b
         n = -n;
     }
     let em_rg = unpack2x16float(tri.tri_meta.z);
-    let em_b0 = unpack2x16float(tri.tri_meta.w);
+    let em_b_pass = unpack2x16float(tri.tri_meta.w);
 
-    result.hit = true;
-    result.t = best_t;
-    result.pos = origin + dir * best_t;
-    result.normal = n;
-    result.albedo = alb_ds.xyz;
-    result.emissive = vec3<f32>(em_rg.x, em_rg.y, em_b0.x);
-    result.backface = is_backface;
-    return result;
+    out.hit.hit = true;
+    out.hit.t = best_t;
+    out.hit.pos = origin + dir * best_t;
+    out.hit.normal = n;
+    out.hit.albedo = alb_ds.xyz;
+    out.hit.emissive = vec3<f32>(em_rg.x, em_rg.y, em_b_pass.x);
+    out.hit.backface = is_backface;
+    return out;
 }
 
 // ============================================================================
-// Pass 1: Direct Sun Soft Shadows + Static Local Lights
+// Pass 1: Direct Sun Soft Shadows + Static Local Lights + Directional Gradient
 // ============================================================================
 
 @compute @workgroup_size(64, 1, 1)
@@ -638,7 +782,9 @@ fn bake_direct_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = texel.pos;
     let tile_texel_idx = texel.tile_texel_idx;
     let n = texel.normal;
-    let level = texel.level;
+    let bn_x = texel.level_and_bn & 63u;
+    let bn_y = (texel.level_and_bn >> 6u) & 63u;
+    let level = texel.level_and_bn >> 12u;
 
     let texel_size = params.base_texel_size * f32(1u << level);
     let bias = clamp(texel_size * 0.2, 0.004, 0.03);
@@ -646,7 +792,7 @@ fn bake_direct_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let backface_guard = texel_size * 4.0;
     let origin = p + n * bias;
 
-    // 1a. Primary directional sun soft shadow visibility
+    // 1a. Primary directional sun soft shadow visibility + translucent color transmission
     let sun_dir = params.sun_dir_and_cos_cone.xyz;
     let cos_sun_cone = params.sun_dir_and_cos_cone.w;
     let sun_color = params.sun_color_and_illuminance.xyz;
@@ -654,29 +800,28 @@ fn bake_direct_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndotl_sun = dot(n, sun_dir);
 
     var sun_vis = 0.0;
+    var sun_trans = vec3<f32>(0.0);
     if (ndotl_sun > 0.0) {
-        let seed = hash_pos_seed(p, 0x13579BDFu);
-        var unoccluded = 0u;
+        var trans_sum = vec3<f32>(0.0);
         let n_rays = max(params.sun_shadow_rays, 1u);
         for (var s = 0u; s < n_rays; s = s + 1u) {
             var ray_dir = sun_dir;
             if (n_rays > 1u) {
-                let u1 = fract((f32(s) + 0.5) / f32(n_rays) + seed.x);
-                let u2 = fract(radical_inverse_base2(s) + seed.y);
-                ray_dir = sample_cone_dir(sun_dir, cos_sun_cone, u1, u2);
+                let rnd = sample_blue_noise_r2(bn_x, bn_y, s, 1u);
+                ray_dir = sample_cone_dir(sun_dir, cos_sun_cone, rnd.x, rnd.y);
             }
-            if (!is_occluded(origin, ray_dir, t_min, 1e5, backface_guard, false)) {
-                unoccluded = unoccluded + 1u;
-            }
+            trans_sum = trans_sum + trace_shadow_transmission(origin, ray_dir, t_min, 1e5, backface_guard, false);
         }
-        sun_vis = f32(unoccluded) / f32(n_rays);
+        sun_trans = trans_sum / f32(n_rays);
+        sun_vis = clamp(dot(sun_trans, LUMA_WEIGHTS), 0.0, 1.0);
     }
-    let sun_direct_over_pi = sun_color * (sun_illuminance * max(ndotl_sun, 0.0) * sun_vis / PI);
+    let sun_direct_over_pi = sun_color * sun_trans * (sun_illuminance * max(ndotl_sun, 0.0) / PI);
 
-    // 1b. Static Point / Spot lights with spherical soft shadow + fixture clearance + emissive pass-through
+    // 1b. Static Point / Spot lights with spherical soft shadow + translucent filter + gradient
     let local_clearance = max(params.local_light_clearance, 0.05);
     let local_radius = max(params.local_light_radius, 0.0);
     var local_direct_over_pi = vec3<f32>(0.0);
+    var local_grad_lum = vec3<f32>(0.0);
     for (var li = 0u; li < params.local_light_count; li = li + 1u) {
         let light = lights[li];
         let to_light = light.pos_and_range.xyz - p;
@@ -704,49 +849,60 @@ fn bake_direct_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             spot_att = t * t;
         }
 
-        var vis = 1.0;
+        var vis_trans = vec3<f32>(1.0);
         if (dist > local_clearance) {
             let eff_radius = min(local_radius, (dist - local_clearance) * 0.45);
             let l_basis = build_orthonormal_basis(l_dir);
-            let l_seed = hash_pos_seed(p, 0x517CC1B7u ^ (li * 0x9E3779B9u));
-            var unoccluded = 0u;
+            let dim = 2u + (li % 8u);
+            var trans_sum = vec3<f32>(0.0);
             for (var s = 0u; s < LOCAL_LIGHT_SHADOW_RAYS; s = s + 1u) {
-                let u1 = fract((f32(s) + 0.5) / f32(LOCAL_LIGHT_SHADOW_RAYS) + l_seed.x);
-                let u2 = fract(radical_inverse_base2(s) + l_seed.y);
-                let r = sqrt(u2) * eff_radius;
-                let phi = TAU * u1;
+                let rnd = sample_blue_noise_r2(bn_x, bn_y, s, dim);
+                let r = sqrt(rnd.y) * eff_radius;
+                let phi = TAU * rnd.x;
                 let sample_pos = light.pos_and_range.xyz + (l_basis[0] * cos(phi) + l_basis[1] * sin(phi)) * r;
                 let ray_vec = sample_pos - origin;
                 let ray_dist = length(ray_vec);
                 let max_t = max(ray_dist - local_clearance, t_min);
-                if (max_t <= t_min || !is_occluded(origin, ray_vec / max(ray_dist, 1e-6), t_min, max_t, backface_guard, true)) {
-                    unoccluded = unoccluded + 1u;
+                if (max_t <= t_min) {
+                    trans_sum = trans_sum + vec3<f32>(1.0);
+                } else {
+                    trans_sum = trans_sum + trace_shadow_transmission(origin, ray_vec / max(ray_dist, 1e-6), t_min, max_t, backface_guard, true);
                 }
             }
-            vis = f32(unoccluded) / f32(LOCAL_LIGHT_SHADOW_RAYS);
+            vis_trans = trans_sum / f32(LOCAL_LIGHT_SHADOW_RAYS);
         }
-        if (vis <= 0.0) {
+        if (max(vis_trans.x, max(vis_trans.y, vis_trans.z)) <= 0.0) {
             continue;
         }
 
         let factor = dist_sq * light.forward_and_inv_range_sq.w;
         let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
         let range_att = (smooth_f * smooth_f) / max(dist_sq, 0.04);
-        local_direct_over_pi = local_direct_over_pi + light.color_and_candela.xyz * (light.color_and_candela.w * range_att * spot_att * ndotl * vis / PI);
+        let contrib = light.color_and_candela.xyz * vis_trans * (light.color_and_candela.w * range_att * spot_att * ndotl / PI);
+        local_direct_over_pi = local_direct_over_pi + contrib;
+        local_grad_lum = local_grad_lum + light_gradient_weighted(n, l_dir, contrib);
     }
 
     active_texels[idx].sun_direct_and_vis = vec4<f32>(sun_direct_over_pi, sun_vis);
     active_texels[idx].local_direct_and_pad = vec4<f32>(local_direct_over_pi, 0.0);
     active_texels[idx].indirect_and_pad = vec4<f32>(0.0);
-    tile_cache_write[tile_texel_idx] = vec4<f32>(sun_direct_over_pi + local_direct_over_pi, 1.0);
+    active_texels[idx].local_grad_and_pad = vec4<f32>(local_grad_lum, 0.0);
+    active_texels[idx].indirect_grad_and_pad = vec4<f32>(0.0);
+
+    let on_shadow_edge = (sun_illuminance > 0.0) && (sun_vis > 0.02) && (sun_vis < 0.98);
+    if (on_shadow_edge) {
+        tile_cache_write[tile_texel_idx] = vec4<f32>(local_direct_over_pi, 2.0);
+    } else {
+        tile_cache_write[tile_texel_idx] = vec4<f32>(sun_direct_over_pi + local_direct_over_pi, 1.0);
+    }
 }
 
 // ============================================================================
-// Pass 2: Multi-bounce Indirect Diffuse GI (chunked by texel & sample batch)
+// Pass 2: Multi-bounce Indirect Diffuse GI + Shadow-edge Sun Retrace + Gradient
 // ============================================================================
 
 fn clamp_firefly_radiance(c: vec3<f32>, max_lum: f32) -> vec3<f32> {
-    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let lum = dot(c, LUMA_WEIGHTS);
     if (lum > max_lum && lum > 1e-6) {
         return c * (max_lum / lum);
     }
@@ -765,56 +921,103 @@ fn bake_bounce_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = texel.pos;
     let tile_texel_idx = texel.tile_texel_idx;
     let n = texel.normal;
-    let level = texel.level;
+    let bn_x = texel.level_and_bn & 63u;
+    let bn_y = (texel.level_and_bn >> 6u) & 63u;
+    let level = texel.level_and_bn >> 12u;
 
     let texel_size = params.base_texel_size * f32(1u << level);
     let bias = clamp(texel_size * 0.2, 0.004, 0.03);
     let t_min = max(texel_size * 0.35, 0.008);
     let backface_guard = texel_size * 4.0;
+    let hit_sun_bias = clamp(params.base_texel_size * 0.2, 0.004, 0.03);
     let origin = p + n * bias;
 
     let basis = build_orthonormal_basis(n);
-    let seed = hash_pos_seed(p, params.bounce_salt);
     let inv_total = 1.0 / f32(max(params.total_samples, 1u));
+    let sun_dir = params.sun_dir_and_cos_cone.xyz;
+    let cos_sun_cone = params.sun_dir_and_cos_cone.w;
+    let sun_color = params.sun_color_and_illuminance.xyz;
+    let sun_illuminance = params.sun_color_and_illuminance.w;
+    let n_sun_rays = max(params.sun_shadow_rays, 1u);
 
     var batch_sum = vec3<f32>(0.0);
+    var batch_grad = vec3<f32>(0.0);
     let s_end = min(params.sample_start + params.sample_batch_count, params.total_samples);
     for (var s = params.sample_start; s < s_end; s = s + 1u) {
-        let u1 = fract((f32(s) + 0.5) * inv_total + seed.x);
-        let u2 = fract(radical_inverse_base2(s) + seed.y) * 0.992;
+        let rnd = sample_blue_noise_r2(bn_x, bn_y, s, 16u + params.bounce_salt);
+        let u1 = rnd.x;
+        let u2 = rnd.y * 0.992;
         let phi = TAU * u1;
         let r = sqrt(u2);
         let z = sqrt(max(1.0 - u2, 0.0));
         let rd = normalize(basis[0] * (r * cos(phi)) + basis[1] * (r * sin(phi)) + n * z);
 
-        let hit = trace_closest(origin, rd, t_min, 1e5, backface_guard);
+        let tr = trace_closest_with_transmission(origin, rd, t_min, 1e5, backface_guard);
         var ray_rad = vec3<f32>(0.0);
-        if (hit.hit) {
-            let cached_irr = lookup_cached_irradiance(hit.pos, hit.normal);
-            ray_rad = cached_irr * hit.albedo + hit.emissive;
+        if (tr.hit.hit) {
+            let cached = lookup_cached_irradiance(tr.hit.pos, tr.hit.normal);
+            var cached_irr = vec3<f32>(0.0);
+            if (cached.w > 0.5) {
+                if (cached.w >= 1.5 && sun_illuminance > 0.0) {
+                    cached_irr = cached.xyz;
+                    let ndotl_s = dot(tr.hit.normal, sun_dir);
+                    if (ndotl_s > 0.0) {
+                        var s_dir = sun_dir;
+                        if (n_sun_rays > 1u) {
+                            let srnd = sample_blue_noise_r2(bn_x, bn_y, s, 32u + params.bounce_salt);
+                            s_dir = sample_cone_dir(sun_dir, cos_sun_cone, srnd.x, srnd.y);
+                        }
+                        let s_trans = trace_shadow_transmission(
+                            tr.hit.pos + tr.hit.normal * hit_sun_bias,
+                            s_dir,
+                            hit_sun_bias,
+                            1e5,
+                            hit_sun_bias * 8.0,
+                            false,
+                        );
+                        cached_irr = cached_irr + sun_color * s_trans * (sun_illuminance * ndotl_s / PI);
+                    }
+                } else {
+                    cached_irr = cached.xyz;
+                }
+            }
+            ray_rad = (cached_irr * tr.hit.albedo + tr.hit.emissive) * tr.transmission;
         } else {
-            ray_rad = sample_sky(rd);
+            ray_rad = sample_sky(rd) * tr.transmission;
         }
-        batch_sum = batch_sum + clamp_firefly_radiance(ray_rad, 24.0);
+        let clamped_rad = clamp_firefly_radiance(ray_rad, params.firefly_max_lum);
+        batch_sum = batch_sum + clamped_rad;
+        batch_grad = batch_grad + light_gradient_weighted(n, rd, clamped_rad);
     }
 
     var accum = batch_sum;
+    var accum_grad = batch_grad;
     if (params.sample_start > 0u) {
         accum = accum + texel.indirect_and_pad.xyz;
+        accum_grad = accum_grad + texel.indirect_grad_and_pad.xyz;
     }
 
     if (s_end >= params.total_samples) {
         let irr_over_pi = clamp(accum * inv_total * params.gi_scale, vec3<f32>(0.0), vec3<f32>(60000.0));
+        let ind_grad_lum = accum_grad * inv_total * params.gi_scale;
         active_texels[idx].indirect_and_pad = vec4<f32>(irr_over_pi, 0.0);
-        let total_irr = texel.sun_direct_and_vis.xyz + texel.local_direct_and_pad.xyz + irr_over_pi;
-        tile_cache_write[tile_texel_idx] = vec4<f32>(total_irr, 1.0);
+        active_texels[idx].indirect_grad_and_pad = vec4<f32>(ind_grad_lum, 0.0);
+        let sun_vis = texel.sun_direct_and_vis.w;
+        let on_shadow_edge = (sun_illuminance > 0.0) && (sun_vis > 0.02) && (sun_vis < 0.98);
+        if (on_shadow_edge) {
+            tile_cache_write[tile_texel_idx] = vec4<f32>(texel.local_direct_and_pad.xyz + irr_over_pi, 2.0);
+        } else {
+            let total_irr = texel.sun_direct_and_vis.xyz + texel.local_direct_and_pad.xyz + irr_over_pi;
+            tile_cache_write[tile_texel_idx] = vec4<f32>(total_irr, 1.0);
+        }
     } else {
         active_texels[idx].indirect_and_pad = vec4<f32>(accum, 0.0);
+        active_texels[idx].indirect_grad_and_pad = vec4<f32>(accum_grad, 0.0);
     }
 }
 
 // ============================================================================
-// Dedicated Shadow-Only Streaming Pass (no GI tile_cache_a/b needed)
+// Dedicated Shadow-Only Streaming Pass (Blue Noise + R2 + Translucent)
 // ============================================================================
 
 @compute @workgroup_size(64, 1, 1)
@@ -828,7 +1031,9 @@ fn bake_shadow_only_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let p = texel.pos;
     let n = texel.normal;
-    let level = texel.level;
+    let bn_x = texel.level_and_bn & 63u;
+    let bn_y = (texel.level_and_bn >> 6u) & 63u;
+    let level = texel.level_and_bn >> 12u;
 
     let texel_size = params.base_texel_size * f32(1u << level);
     let bias = clamp(texel_size * 0.2, 0.004, 0.03);
@@ -842,21 +1047,17 @@ fn bake_shadow_only_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var sun_vis = 0.0;
     if (ndotl_sun > 0.0) {
-        let seed = hash_pos_seed(p, 0x13579BDFu);
-        var unoccluded = 0u;
+        var trans_sum = vec3<f32>(0.0);
         let n_rays = max(params.sun_shadow_rays, 1u);
         for (var s = 0u; s < n_rays; s = s + 1u) {
             var ray_dir = sun_dir;
             if (n_rays > 1u) {
-                let u1 = fract((f32(s) + 0.5) / f32(n_rays) + seed.x);
-                let u2 = fract(radical_inverse_base2(s) + seed.y);
-                ray_dir = sample_cone_dir(sun_dir, cos_sun_cone, u1, u2);
+                let rnd = sample_blue_noise_r2(bn_x, bn_y, s, 1u);
+                ray_dir = sample_cone_dir(sun_dir, cos_sun_cone, rnd.x, rnd.y);
             }
-            if (!is_occluded(origin, ray_dir, t_min, 1e5, backface_guard, false)) {
-                unoccluded = unoccluded + 1u;
-            }
+            trans_sum = trans_sum + trace_shadow_transmission(origin, ray_dir, t_min, 1e5, backface_guard, false);
         }
-        sun_vis = f32(unoccluded) / f32(n_rays);
+        sun_vis = clamp(dot(trans_sum / f32(n_rays), LUMA_WEIGHTS), 0.0, 1.0);
     }
 
     shadow_texels[idx].vis_out = sun_vis;
@@ -878,7 +1079,14 @@ fn bake_probes_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let origin = job.pos;
     let axis = dir_vec_from_id(job.axis_id);
     let basis = build_orthonormal_basis(axis);
-    let seed = hash_pos_seed(origin, 0x51A7BEEFu ^ job.axis_id);
+    let bn_x = (idx * 19u) & 63u;
+    let bn_y = ((idx >> 4u) * 31u) & 63u;
+
+    let sun_dir = params.sun_dir_and_cos_cone.xyz;
+    let cos_sun_cone = params.sun_dir_and_cos_cone.w;
+    let sun_color = params.sun_color_and_illuminance.xyz;
+    let sun_illuminance = params.sun_color_and_illuminance.w;
+    let hit_sun_bias = clamp(params.base_texel_size * 0.2, 0.004, 0.03);
 
     let spp = max(params.total_samples, 1u);
     let inv_spp = 1.0 / f32(spp);
@@ -886,24 +1094,49 @@ fn bake_probes_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var backface_hits = 0u;
 
     for (var s = 0u; s < spp; s = s + 1u) {
-        let u1 = fract((f32(s) + 0.5) * inv_spp + seed.x);
-        let u2 = fract(radical_inverse_base2(s) + seed.y) * 0.992;
+        let rnd = sample_blue_noise_r2(bn_x, bn_y, s, 48u + job.axis_id);
+        let u1 = rnd.x;
+        let u2 = rnd.y * 0.992;
         let phi = TAU * u1;
         let r = sqrt(u2);
         let z = sqrt(max(1.0 - u2, 0.0));
         let rd = normalize(basis[0] * (r * cos(phi)) + basis[1] * (r * sin(phi)) + axis * z);
 
-        let hit = trace_closest(origin, rd, 0.02, 1e5, 0.0);
-        if (hit.hit) {
-            if (hit.backface) {
+        let tr = trace_closest_with_transmission(origin, rd, 0.02, 1e5, 0.0);
+        var sample_rad = vec3<f32>(0.0);
+        if (tr.hit.hit) {
+            if (tr.hit.backface) {
                 backface_hits = backface_hits + 1u;
-            } else {
-                let cached_irr = lookup_cached_irradiance(hit.pos, hit.normal);
-                sum = sum + cached_irr * hit.albedo + hit.emissive;
+                continue;
             }
+            let cached = lookup_cached_irradiance(tr.hit.pos, tr.hit.normal);
+            var cached_irr = vec3<f32>(0.0);
+            if (cached.w > 0.5) {
+                if (cached.w >= 1.5 && sun_illuminance > 0.0) {
+                    cached_irr = cached.xyz;
+                    let ndotl_s = dot(tr.hit.normal, sun_dir);
+                    if (ndotl_s > 0.0) {
+                        let srnd = sample_blue_noise_r2(bn_x, bn_y, s, 56u + job.axis_id);
+                        let s_dir = sample_cone_dir(sun_dir, cos_sun_cone, srnd.x, srnd.y);
+                        let s_trans = trace_shadow_transmission(
+                            tr.hit.pos + tr.hit.normal * hit_sun_bias,
+                            s_dir,
+                            hit_sun_bias,
+                            1e5,
+                            hit_sun_bias * 8.0,
+                            false,
+                        );
+                        cached_irr = cached_irr + sun_color * s_trans * (sun_illuminance * ndotl_s / PI);
+                    }
+                } else {
+                    cached_irr = cached.xyz;
+                }
+            }
+            sample_rad = (cached_irr * tr.hit.albedo + tr.hit.emissive) * tr.transmission;
         } else {
-            sum = sum + sample_sky(rd);
+            sample_rad = sample_sky(rd) * tr.transmission;
         }
+        sum = sum + clamp_firefly_radiance(sample_rad, params.firefly_max_lum);
     }
 
     let valid_samples = f32(max(spp - backface_hits, 1u));

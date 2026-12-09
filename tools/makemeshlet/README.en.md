@@ -6,7 +6,7 @@
 
 - **Meshlet assets (`.meshlet_mesh`)**: degenerate-triangle sanitization, spatial grid chunking, per-batch triangle capping, automatic instancing deduplication, and offline static per-vertex AO baking.
 - **Standard multi-level LOD assets (`.mesh3d_lod`)**: automatic `meshopt` LOD generation for foliage, alpha-masked geometry (`AlphaMode::Mask`), and transmissive/translucent geometry (`AlphaMode::Blend`).
-- **Static Surface Virtual Lightmaps (`.vlm.bin`)**: UV2-free spatial-hashed `8×8` surface tile path-tracing baker with headless `wgpu` GPU Compute acceleration (with automatic multi-threaded CPU fallback), packing static local-light + multi-bounce indirect diffuse GI (`RGB`) and primary directional sun soft-shadow visibility (`A`).
+- **Static Surface Virtual Lightmaps (`.vlm.bin` v3)**: UV2-free spatial-hashed `8×8` surface tile path-tracing baker built on a **4-wide SAH QBVH (with spatial splits)**, **2D toroidal Blue Noise + Roberts `R2` sequences**, and headless `wgpu` GPU Compute acceleration (with multi-threaded CPU fallback), outputting `Rgba16Float` diffuse GI, companion `Rgb10a2Unorm` directional irradiance gradients (normal-mapped relighting), variance-sparse `R8Unorm 2DArray` fine sun shadows, and stochastic colored ray transmission through static glass/translucent meshes;
 - **Unified scene manifest (`.meshlet_scene.json`)**: deduplicated PBR materials, Meshlet & Mesh3d instances, spatial chunk metadata, punctual lights, `World HDRI`, gameplay markers, and `.vlm.bin` references for direct streaming in Bevy.
 
 ---
@@ -168,13 +168,22 @@ Enabled by default in `--scene` mode, or invoked standalone via `--vlm-only`.
 | `--vlm-only` | Flag | `false` | Bake only `<stem>.vlm.bin` (implies `--scene`, skips texture export, vertex AO, and Meshlet/LOD builds). Non-destructively updates `vlm_file` in an existing `.meshlet_scene.json` if present. |
 | `--vlm-texel-size <F32>` | `f32` | `0.06` | Level 0 texel world size (meters; default `0.06 m = 6 cm`, so one `8×8` tile covers `48 cm × 48 cm`). Automatically relaxed if scene surface area or generated tile count exceeds the hardware safety budget (`240,000` tiles). |
 | `--vlm-levels <U32>` | `u32` | `2` | Number of spatial LOD levels (`1..=3`). Default `2`: fine Level 0 near camera + `2×` coarser Level 1 for distance & fallback. |
-| `--vlm-samples <U32>` | `u32` | `32` | Hemisphere path-tracing samples per active texel per bounce (paired with a normal-aware tangent-plane `3×3` smoothing pass on RGB). |
+| `--vlm-samples <U32>` | `u32` | `32` | Hemisphere path-tracing samples per active texel per bounce (with 2D toroidal Blue Noise + `R2` sequences, shadow-edge sun retracing, and normal-aware tangent-plane `3×3` smoothing). |
 | `--vlm-bounces <U32>` | `u32` | `2` | Multi-bounce indirect diffuse iterations bootstrapped from the spatial-hash radiance cache (`0` bakes direct local lights & sun shadows only). |
-| `--vlm-sun-angle-deg <F32>` | `f32` | `0.8` | Primary directional sun angular half-cone radius in degrees (`> 0` casts 8 soft-shadow cone rays; `0` casts 1 hard-shadow ray). |
+| `--vlm-sun-angle-deg <F32>` | `f32` | `0.8` | Primary directional sun angular half-cone radius in degrees (`> 0` casts soft-shadow cone rays; `0` casts 1 hard-shadow ray). |
+| `--vlm-shadow-rays <U32>` | `u32` | `24` | Sun soft-shadow cone samples per texel. |
 | `--vlm-gi-scale <F32>` | `f32` | `1.0` | Multiplier applied to baked indirect diffuse bounce irradiance. |
+| `--vlm-shadow-texel-size <F32>` | `f32` | `0.035` | Dedicated fine Sun Shadow Level 0 texel size in meters (default `3.5 cm`; `<= 0` disables the dedicated shadow layer). |
+| `--vlm-shadow-levels <U32>` | `u32` | `1` | Spatial LOD levels for the dedicated Sun Shadow layer (`1..=2`). |
+| `--vlm-shadow-max-tiles <USIZE>` | `usize` | `800000` | Safety tile budget for the dedicated Sun Shadow layer. |
 | `--vlm-light-clearance <F32>` | `f32` | `0.35` | Occlusion clearance radius (meters) around static Point/Spot light positions to skip self-shadowing from lantern cages / light fixtures. |
 | `--vlm-light-radius <F32>` | `f32` | `0.15` | Spherical soft-shadow sampling radius (meters) for static Point/Spot lights (6 rays per light). |
-| `--vlm-cpu` | Flag | `false` | Force the multi-threaded CPU VLM baker. By default, headless `wgpu` GPU Compute acceleration is used first (with DX12 512 MB dual triangle buffers and TDR-safe chunked dispatch), falling back automatically to CPU if unavailable. |
+| `--no-vlm-alpha-mask-shadows` | Flag | `false` | Disable cutout shadow transmission for static `AlphaMode::Mask` geometry. |
+| `--vlm-alpha-mask-size <U32>` | `u32` | `256` | Maximum texture dimension (`64..=1024`) when downsampling `AlphaMode::Mask` alpha masks for VLM ray tracing. |
+| `--no-vlm-sparse-shadow` | Flag | `false` | Disable variance-driven sparse edge compaction on the dedicated Sun Shadow layer (enabled by default: drops uniform tiles and dilates penumbra edges by 1 tile + `±1 w_slice`). |
+| `--no-vlm-directional` | Flag | `false` | Disable baking the `.vlm.bin` v3 `Rgb10a2Unorm` directional irradiance gradient atlas (runtime falls back to HDRI ratio normal relighting). |
+| `--no-vlm-translucent` | Flag | `false` | Disable stochastic colored ray transmission and tinted shadow bleed through static `MESH3D_TRANS` / `AlphaMode::Blend` / glass surfaces. |
+| `--vlm-cpu` | Flag | `false` | Force the multi-threaded CPU VLM baker. By default, headless `wgpu` GPU Compute acceleration is used first (with DX12 512 MB quad triangle buffers and TDR-safe chunked dispatch), falling back automatically to CPU if unavailable. |
 
 ---
 
@@ -187,7 +196,7 @@ In `--scene` mode, `makemeshlet` parses and inherits custom properties from glTF
 | `MESHLET_STATIC` (default) | Opaque static high-poly meshes: merged by `(chunk, material_id, cast_shadows, batch_seq)` into `.meshlet_mesh` assets and included in global AO & VLM baking. |
 | `MESHLET_DYN` | Dynamic high-poly meshes: kept in local coordinates as deduplicated independent `.meshlet_mesh` instances; excluded from static merging and VLM baking. |
 | `MESH3D_LOD` | Standard multi-LOD meshes (foliage, cutouts, mid/low-poly props): simplified with `meshopt` into `.mesh3d_lod` (default ratios `1.0, 0.4, 0.15`; distances `18, 45, 120 m`). Opaque static `MESH3D_LOD` meshes still act as AO & VLM occluders. |
-| `MESH3D_TRANS` | Translucent/glass meshes: exported as single-level `.mesh3d_lod` with culling distance (default `18, 30 m`). |
+| `MESH3D_TRANS` | Translucent/glass meshes: exported as single-level `.mesh3d_lod` with culling distance (default `18, 30 m`), and traced as stochastic colored transmissive occluders during VLM baking (disable via `--no-vlm-translucent`). |
 | `GAME_SPAWN` | Records world transform and `bevy_spawn_group` into `gameplay_markers`; no render mesh exported. |
 | `GAME_COLLIDER` | Skipped from render mesh export. |
 
@@ -224,7 +233,7 @@ out/
 The **Surface Tangent-Plane SpatialHash Virtual Lightmap (VLM)** module in this tool and the companion Bevy rendering pipeline is **inspired by** the ideas and documentation of the following project, as described in its README:
 
 - **Reference Project**: [johanholwerda/virtualLightmaps — Irradiance cache with hashed lightmap tiles](https://github.com/johanholwerda/virtualLightmaps) by Johan Holwerda.
-- **Ideas taken from the reference**: indexing compact `8×8` lightmap tiles with open-addressing hashing; using the hash structure itself as a radiance cache to bootstrap multi-bounce indirect light; choosing texel density by distance (LOD).
+- **Ideas taken from the reference**: indexing compact `8×8` lightmap tiles with open-addressing hashing; using the hash structure itself as a radiance cache to bootstrap multi-bounce indirect light; choosing texel density by distance (LOD); and recent algorithmic concepts from the reference project including directional irradiance gradient maps with asymmetric rational normal relighting, variance-driven sparse shadow brick compaction, 2D toroidal Blue Noise + `R2` sampling, grazing-angle LOD expansion with smooth level blending, 4-wide SAH BVH with spatial splits, and stochastic colored translucent transmission.
 
 ### 6.2 Shared Elements (Disclosed)
 
@@ -249,9 +258,10 @@ The two projects have different goals and different indexing schemes:
 This tool does not copy the reference's source code. The offline baker, headless `wgpu` compute backend, `BVVLM001` format, and the Bevy runtime sampling path (`crates/bevy_pbr/src/light_probe/virtual_lightmap.rs`, `virtual_lightmap.wesl`) are written for Bevy's Meshlet pipeline. Key extensions include:
 
 - 6-axis surface tangent-plane rasterization with depth slicing (`w_slice`), outermost-shell filtering for high-poly 3D relief meshes, and cross-slice surface promotion;
-- `10×10` physical atlas tiles (`8×8` core + `1px` cross-tile neighbor border) packed into a hardware bilinearly filterable `Rgba16Float` 2D texture atlas;
-- Joint 4-channel encoding of static local-light + multi-bounce indirect diffuse irradiance (`RGB`) and primary directional sun soft-shadow visibility (`A`);
-- Dual triangle storage-buffer splitting and TDR-safe chunked GPU dispatch respecting DX12's 512 MB single storage-buffer limit.
+- `10×10` physical atlas tiles (`8×8` core + `1px` cross-tile neighbor border) packed into a hardware bilinearly filterable `Rgba16Float` GI 2D texture atlas, a companion `Rgb10a2Unorm` directional irradiance gradient atlas (v3), and a variance-sparse blue-noise-dithered `R8Unorm 2DArray` fine sun-shadow atlas (`1`-tile + `±1` slice bilinear dilation);
+- Joint 4-channel encoding (`RGB` GI + `A` sun visibility) with bounce-hit shadow-edge sun retracing (`0.02 < sun_vis < 0.98`), physical firefly luminance calibration, a 64-texel convergence self-check log, and stochastic colored transmission through translucent geometry;
+- Runtime (`virtual_lightmap.wesl`, `pbr_functions.wesl`) grazing-angle LOD compensation (`level_angle`), smooth adjacent-level blending, and normal-mapped v3 directional GI relighting with backward-compatible v1/v2 fallback;
+- 4-wide collapsed 32-bin SAH QBVH with spatial splitting (`25%` ref budget) and quad triangle storage-buffer splitting respecting DX12's 512 MB single storage-buffer limit.
 
 ### 6.5 License & Authorization Status
 

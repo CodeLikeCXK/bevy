@@ -372,6 +372,7 @@ pub enum AoDebugView {
     VlmIrradiance,
     VlmSunShadowMask,
     VlmTiles,
+    VlmDirectionalGi,
 }
 
 impl AoDebugView {
@@ -386,7 +387,8 @@ impl AoDebugView {
             Self::MeshletTriangleDensity => Self::VlmIrradiance,
             Self::VlmIrradiance => Self::VlmSunShadowMask,
             Self::VlmSunShadowMask => Self::VlmTiles,
-            Self::VlmTiles => Self::Lit,
+            Self::VlmTiles => Self::VlmDirectionalGi,
+            Self::VlmDirectionalGi => Self::Lit,
         }
     }
 
@@ -402,6 +404,7 @@ impl AoDebugView {
             Self::VlmIrradiance => "VLM Baked GI",
             Self::VlmSunShadowMask => "VLM Sun Shadow Mask",
             Self::VlmTiles => "VLM Spatial Tiles",
+            Self::VlmDirectionalGi => "VLM Directional GI",
         }
     }
 }
@@ -3247,6 +3250,7 @@ bitflags::bitflags! {
         const AO_DEBUG_VLM_IRRADIANCE = 7 << Self::AO_DEBUG_SHIFT_BITS;
         const AO_DEBUG_VLM_SUN_SHADOW = 8 << Self::AO_DEBUG_SHIFT_BITS;
         const AO_DEBUG_VLM_TILES = 9 << Self::AO_DEBUG_SHIFT_BITS;
+        const AO_DEBUG_VLM_DIRECTIONAL_GI = 10 << Self::AO_DEBUG_SHIFT_BITS;
         const ALL_RESERVED_BITS =
             Self::BLEND_RESERVED_BITS.bits() |
             Self::MSAA_RESERVED_BITS.bits() |
@@ -3304,6 +3308,7 @@ impl MeshPipelineKey {
             AoDebugView::VlmIrradiance => Self::AO_DEBUG_VLM_IRRADIANCE,
             AoDebugView::VlmSunShadowMask => Self::AO_DEBUG_VLM_SUN_SHADOW,
             AoDebugView::VlmTiles => Self::AO_DEBUG_VLM_TILES,
+            AoDebugView::VlmDirectionalGi => Self::AO_DEBUG_VLM_DIRECTIONAL_GI,
         }
     }
 
@@ -3327,6 +3332,8 @@ impl MeshPipelineKey {
             Some("AO_DEBUG_VLM_SUN_SHADOW")
         } else if mode == Self::AO_DEBUG_VLM_TILES {
             Some("AO_DEBUG_VLM_TILES")
+        } else if mode == Self::AO_DEBUG_VLM_DIRECTIONAL_GI {
+            Some("AO_DEBUG_VLM_DIRECTIONAL_GI")
         } else {
             None
         }

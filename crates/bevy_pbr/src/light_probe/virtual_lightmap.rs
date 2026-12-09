@@ -27,7 +27,7 @@ use bevy_render::{
         Sampler, SamplerBindingType, ShaderType, StorageBuffer, TextureSampleType, TextureView,
     },
     renderer::{RenderDevice, RenderQueue},
-    texture::GpuImage,
+    texture::{FallbackImage, GpuImage},
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 
@@ -91,6 +91,12 @@ pub struct VirtualLightmap {
     pub atlas_image: Handle<Image>,
     /// Hardware-filterable `R8Unorm` `Texture2DArray` Sun Shadow tile atlas.
     pub shadow_atlas_image: Handle<Image>,
+    /// Hardware-filterable `Rgb10a2Unorm` 2D directional irradiance gradient atlas matching `atlas_image` UVs.
+    pub gradient_atlas_image: Handle<Image>,
+    /// True when `.vlm.bin` v3 directional irradiance gradients are present in `gradient_atlas_image`.
+    pub has_directional_gradient: bool,
+    /// Grazing-angle VLM LOD distance clamp (`cos_view` floor in `0.05..=1.0`, default `0.5`).
+    pub level_angle: f32,
     /// Monotonic revision bumped whenever `tile_table` changes.
     pub revision: u64,
     /// Camera distance `[fade_start, fade_end]` (meters) for fading from near-field real-time
@@ -156,6 +162,8 @@ pub(crate) struct ExtractedVirtualLightmap {
     pub tile_table: Option<Arc<[[u32; 2]]>>,
     pub atlas_image_id: Option<AssetId<Image>>,
     pub shadow_atlas_image_id: Option<AssetId<Image>>,
+    pub gradient_atlas_image_id: Option<AssetId<Image>>,
+    pub has_directional_gradient: bool,
     pub revision: u64,
 }
 
@@ -167,6 +175,7 @@ pub struct GpuVirtualLightmap {
     uploaded_revision: u64,
     atlas_image_id: Option<AssetId<Image>>,
     shadow_atlas_image_id: Option<AssetId<Image>>,
+    gradient_atlas_image_id: Option<AssetId<Image>>,
     ready: bool,
 }
 
@@ -181,11 +190,13 @@ impl GpuVirtualLightmap {
     pub(crate) fn bindings<'a>(
         &'a self,
         images: &'a RenderAssets<GpuImage>,
+        fallback_image: &'a FallbackImage,
     ) -> Option<(
         BindingResource<'a>,
         BindingResource<'a>,
         &'a TextureView,
         &'a Sampler,
+        &'a TextureView,
         &'a TextureView,
     )> {
         if !self.ready {
@@ -197,23 +208,29 @@ impl GpuVirtualLightmap {
         let gpu_image = images.get(atlas_id)?;
         let shadow_atlas_id = self.shadow_atlas_image_id?;
         let shadow_gpu_image = images.get(shadow_atlas_id)?;
+        let gradient_atlas_view = self
+            .gradient_atlas_image_id
+            .and_then(|id| images.get(id))
+            .map_or(&fallback_image.d2.texture_view, |img| &img.texture_view);
         Some((
             params_binding,
             tile_buffer.as_entire_binding(),
             &gpu_image.texture_view,
             &gpu_image.sampler,
             &shadow_gpu_image.texture_view,
+            gradient_atlas_view,
         ))
     }
 }
 
-pub(crate) fn get_bind_group_layout_entries() -> [BindGroupLayoutEntryBuilder; 5] {
+pub(crate) fn get_bind_group_layout_entries() -> [BindGroupLayoutEntryBuilder; 6] {
     [
         storage_buffer_read_only::<GpuVirtualLightmapParams>(false),
         storage_buffer_read_only_sized(false, None),
         texture_2d(TextureSampleType::Float { filterable: true }),
         sampler(SamplerBindingType::Filtering),
         texture_2d_array(TextureSampleType::Float { filterable: true }),
+        texture_2d(TextureSampleType::Float { filterable: true }),
     ]
 }
 
@@ -248,6 +265,8 @@ fn extract_virtual_lightmap(
         extracted.tile_table = None;
         extracted.atlas_image_id = None;
         extracted.shadow_atlas_image_id = None;
+        extracted.gradient_atlas_image_id = None;
+        extracted.has_directional_gradient = false;
         return;
     };
 
@@ -255,10 +274,13 @@ fn extract_virtual_lightmap(
         extracted.valid = false;
         extracted.atlas_image_id = None;
         extracted.shadow_atlas_image_id = None;
+        extracted.gradient_atlas_image_id = None;
+        extracted.has_directional_gradient = false;
         return;
     }
 
     let has_shadow = vlm.shadow_used_tile_count > 0 && vlm.shadow_table_capacity > 0;
+    let has_grad = vlm.has_directional_gradient;
     let sun_dir = vlm.sun_dir_to_light.normalize_or(Vec3::Y);
 
     extracted.valid = true;
@@ -313,12 +335,14 @@ fn extract_virtual_lightmap(
         near_rt_shadow_fade: Vec4::new(
             vlm.near_rt_shadow_fade.x.max(0.0),
             vlm.near_rt_shadow_fade.y.max(0.0),
-            0.0,
-            0.0,
+            vlm.level_angle.clamp(0.05, 1.0),
+            if has_grad { 1.0 } else { 0.0 },
         ),
     };
     extracted.atlas_image_id = Some(vlm.atlas_image.id());
     extracted.shadow_atlas_image_id = Some(vlm.shadow_atlas_image.id());
+    extracted.gradient_atlas_image_id = has_grad.then(|| vlm.gradient_atlas_image.id());
+    extracted.has_directional_gradient = has_grad;
     if extracted.revision != vlm.revision || extracted.tile_table.is_none() {
         extracted.tile_table = Some(Arc::clone(&vlm.tile_table));
         extracted.revision = vlm.revision;
@@ -336,6 +360,7 @@ fn prepare_virtual_lightmap(
         gpu_vlm.ready = false;
         gpu_vlm.atlas_image_id = None;
         gpu_vlm.shadow_atlas_image_id = None;
+        gpu_vlm.gradient_atlas_image_id = None;
         return;
     }
 
@@ -345,13 +370,19 @@ fn prepare_virtual_lightmap(
         gpu_vlm.ready = false;
         gpu_vlm.atlas_image_id = None;
         gpu_vlm.shadow_atlas_image_id = None;
+        gpu_vlm.gradient_atlas_image_id = None;
         return;
     };
 
-    if images.get(atlas_id).is_none() || images.get(shadow_atlas_id).is_none() {
+    let grad_ready = !extracted.has_directional_gradient
+        || extracted
+            .gradient_atlas_image_id
+            .is_some_and(|id| images.get(id).is_some());
+    if images.get(atlas_id).is_none() || images.get(shadow_atlas_id).is_none() || !grad_ready {
         gpu_vlm.ready = false;
         gpu_vlm.atlas_image_id = Some(atlas_id);
         gpu_vlm.shadow_atlas_image_id = Some(shadow_atlas_id);
+        gpu_vlm.gradient_atlas_image_id = extracted.gradient_atlas_image_id;
         return;
     }
 
@@ -377,5 +408,6 @@ fn prepare_virtual_lightmap(
 
     gpu_vlm.atlas_image_id = Some(atlas_id);
     gpu_vlm.shadow_atlas_image_id = Some(shadow_atlas_id);
+    gpu_vlm.gradient_atlas_image_id = extracted.gradient_atlas_image_id;
     gpu_vlm.ready = gpu_vlm.params_buffer.binding().is_some() && gpu_vlm.tile_buffer.is_some();
 }

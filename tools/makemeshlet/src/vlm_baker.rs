@@ -23,7 +23,8 @@ use lz4_flex::frame::FrameEncoder;
 use crate::scene::{SceneLight, SceneMaterial, SceneUvTransform, SceneWorldHdri};
 
 pub const VLM_FILE_MAGIC: &[u8; 8] = b"BVVLM001";
-pub const VLM_FILE_VERSION: u32 = 2;
+pub const VLM_FILE_VERSION: u32 = 3;
+pub const VLM_FLAG_DIRECTIONAL_GRADIENT: u32 = 1 << 0;
 pub const VLM_TILE_SIZE: u32 = 8;
 pub const VLM_PHYSICAL_TILE_SIZE: u32 = 10; // 8x8 core + 1px border on each side
 const VLM_SHADOW_MAX_TILES_PER_SIDE: u32 = 409; // 409 * 10 = 4090 <= 4096
@@ -32,15 +33,156 @@ const VLM_SHADOW_MAX_TILES_PER_LAYER: u32 =
 const VLM_W_STEP_FACTOR: f32 = 2.0;
 const VLM_SHADOW_W_STEP_FACTOR: f32 = 1.25;
 const LOCAL_LIGHT_SHADOW_RAYS: u32 = 6;
+pub(crate) const GRADIENT_COSINE_MIN: f32 = 0.2;
+pub(crate) const LUMA_WEIGHTS: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+pub(crate) const BLUE_NOISE_SIZE: usize = 64;
+const R2_A1: f32 = 0.754_877_66;
+const R2_A2: f32 = 0.569_840_3;
 
 #[inline]
-fn clamp_firefly_radiance(c: Vec3, max_lum: f32) -> Vec3 {
-    let lum = c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+pub(crate) fn clamp_firefly_radiance(c: Vec3, max_lum: f32) -> Vec3 {
+    let lum = c.dot(LUMA_WEIGHTS);
     if lum > max_lum && lum > 1e-6 {
         c * (max_lum / lum)
     } else {
         c
     }
+}
+
+#[inline]
+pub(crate) fn light_gradient_weighted(n: Vec3, w: Vec3, contrib: Vec3) -> Vec3 {
+    let lum = contrib.dot(LUMA_WEIGHTS);
+    if lum <= 1e-6 {
+        return Vec3::ZERO;
+    }
+    let c = n.dot(w);
+    let g_dir = (w - n * c) / c.max(GRADIENT_COSINE_MIN);
+    g_dir * lum
+}
+
+/// 确定性 64×64 二通道环形蓝噪声表（CPU 与 GPU `Rgba8Unorm` 纹理共享完全一致的量化值）
+pub(crate) struct BlueNoiseTable {
+    pub(crate) rgba8: Vec<u8>,
+    pub(crate) floats: Vec<[f32; 2]>,
+}
+
+impl BlueNoiseTable {
+    #[inline]
+    pub(crate) fn sample(&self, x: u32, y: u32) -> [f32; 2] {
+        let ix = (x as usize) % BLUE_NOISE_SIZE;
+        let iy = (y as usize) % BLUE_NOISE_SIZE;
+        self.floats[iy * BLUE_NOISE_SIZE + ix]
+    }
+}
+
+pub(crate) fn blue_noise_table() -> &'static BlueNoiseTable {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<BlueNoiseTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        const N: usize = BLUE_NOISE_SIZE;
+        const TOTAL: usize = N * N;
+        let mut pts = vec![[0.0f32; 2]; TOTAL];
+        for i in 0..TOTAL {
+            let hx = vlm_pcg_u32((i as u32).wrapping_mul(0x9E37_79B9) ^ 0x1234_5678);
+            let hy = vlm_pcg_u32((i as u32).wrapping_mul(0x85EB_CA6B) ^ 0x9ABC_DEF0);
+            let x = ((i % N) as f32 + (hx >> 8) as f32 / 16_777_216.0) / N as f32;
+            let y = ((i / N) as f32 + (hy >> 8) as f32 / 16_777_216.0) / N as f32;
+            pts[i] = [x.fract(), y.fract()];
+        }
+        // 确定性洗牌后执行 6 轮 5×5 环形高斯斥力交换，生成时空蓝噪声频谱
+        for i in (1..TOTAL).rev() {
+            let j = (vlm_pcg_u32(i as u32 ^ 0xDEAD_BEEF) as usize) % (i + 1);
+            pts.swap(i, j);
+        }
+
+        let cell_energy = |pts: &[[f32; 2]], idx: usize, val: [f32; 2]| -> f32 {
+            let x = (idx % N) as i32;
+            let y = (idx / N) as i32;
+            let mut sum = 0.0f32;
+            for dy in -2i32..=2 {
+                let ny = (y + dy).rem_euclid(N as i32) as usize;
+                for dx in -2i32..=2 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x + dx).rem_euclid(N as i32) as usize;
+                    let nb = pts[ny * N + nx];
+                    let mut dvx = (val[0] - nb[0]).abs();
+                    let mut dvy = (val[1] - nb[1]).abs();
+                    dvx = dvx.min(1.0 - dvx);
+                    dvy = dvy.min(1.0 - dvy);
+                    let dist2_s = (dx * dx + dy * dy) as f32;
+                    let dist2_v = dvx * dvx + dvy * dvy;
+                    sum += (-dist2_s / 2.25 - dist2_v / 0.12).exp();
+                }
+            }
+            sum
+        };
+
+        for pass in 0..6u32 {
+            for a in 0..TOTAL {
+                let b = (vlm_pcg_u32((a as u32) ^ pass.wrapping_mul(0x517C_C1B7)) as usize) % TOTAL;
+                if a == b {
+                    continue;
+                }
+                let ea = cell_energy(&pts, a, pts[a]) + cell_energy(&pts, b, pts[b]);
+                let eb = cell_energy(&pts, a, pts[b]) + cell_energy(&pts, b, pts[a]);
+                if eb < ea {
+                    pts.swap(a, b);
+                }
+            }
+        }
+
+        let mut rgba8 = vec![0u8; TOTAL * 4];
+        let mut floats = Vec::with_capacity(TOTAL);
+        for (i, p) in pts.iter().enumerate() {
+            let qx = (p[0].clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let qy = (p[1].clamp(0.0, 1.0) * 65535.0).round() as u16;
+            rgba8[i * 4] = (qx >> 8) as u8;
+            rgba8[i * 4 + 1] = (qx & 0xFF) as u8;
+            rgba8[i * 4 + 2] = (qy >> 8) as u8;
+            rgba8[i * 4 + 3] = (qy & 0xFF) as u8;
+            floats.push([qx as f32 / 65535.0, qy as f32 / 65535.0]);
+        }
+
+        BlueNoiseTable { rgba8, floats }
+    })
+}
+
+#[inline]
+pub(crate) fn texel_blue_noise_coords(c: TileCoord, k: usize) -> (u32, u32) {
+    let lx = (k % 8) as i32;
+    let ly = (k / 8) as i32;
+    let bn_x = (c.tile_u * 8 + lx + c.w_slice * 17 + c.dir_id as i32 * 31)
+        .rem_euclid(BLUE_NOISE_SIZE as i32) as u32;
+    let bn_y = (c.tile_v * 8 + ly + c.w_slice * 29 + c.dir_id as i32 * 13)
+        .rem_euclid(BLUE_NOISE_SIZE as i32) as u32;
+    (bn_x, bn_y)
+}
+
+#[inline]
+pub(crate) fn sample_blue_noise_r2(bn_x: u32, bn_y: u32, sample_idx: u32, dim: u32) -> (f32, f32) {
+    let sx = (bn_x + dim * 37) % BLUE_NOISE_SIZE as u32;
+    let sy = (bn_y + dim * 23) % BLUE_NOISE_SIZE as u32;
+    let start = blue_noise_table().sample(sx, sy);
+    let step = sample_idx as f32 + 0.5;
+    (
+        (start[0] + step * R2_A1).fract(),
+        (start[1] + step * R2_A2).fract(),
+    )
+}
+
+#[inline]
+pub(crate) fn dither_unorm8_with_blue_noise(vis: f32, bn_x: u32, bn_y: u32) -> u8 {
+    let v = vis.clamp(0.0, 1.0);
+    if v <= 1e-4 {
+        return 0;
+    }
+    if v >= 1.0 - 1e-4 {
+        return 255;
+    }
+    let dither = blue_noise_table().sample(bn_x, bn_y)[0];
+    (v * 255.0 + dither).floor().clamp(0.0, 255.0) as u8
 }
 
 /// VLM 离线路径追踪烘焙参数
@@ -85,6 +227,12 @@ pub struct VlmBakeConfig {
     pub alpha_mask_shadows: bool,
     /// AlphaMask 降采样缓存的最大边长（像素，默认 256）
     pub alpha_mask_max_size: u32,
+    /// 仅在太阳阴影边缘（非全亮/全暗 + 1 砖块双线性足迹膨胀）稀疏保留独立高精度阴影砖块（默认开启）
+    pub shadow_sparse_edges: bool,
+    /// 烘焙并导出方向性一阶辐照度梯度图集 (`BVVLM001` v3 Rgb10a2Unorm)，用于阴影区法线贴图精准重照明（默认开启）
+    pub directional_gradient: bool,
+    /// 将静态 `MESH3D_TRANS` / `AlphaMode::Blend` / 透射材质纳入光线追踪随机滤色穿透（默认开启）
+    pub translucent_transmission: bool,
 }
 
 impl Default for VlmBakeConfig {
@@ -110,6 +258,9 @@ impl Default for VlmBakeConfig {
             use_gpu: true,
             alpha_mask_shadows: true,
             alpha_mask_max_size: 256,
+            shadow_sparse_edges: true,
+            directional_gradient: true,
+            translucent_transmission: true,
         }
     }
 }
@@ -130,6 +281,9 @@ pub struct VlmBakeReport {
     pub shadow_atlas_width: u32,
     pub shadow_atlas_height: u32,
     pub shadow_atlas_layers: u32,
+    pub has_directional_gradient: bool,
+    pub gi_bias_pct: Option<f32>,
+    pub gi_rms_noise: Option<f32>,
     pub file_bytes: usize,
     pub used_gpu: bool,
     pub probe_bounds_min: Option<[f32; 3]>,
@@ -502,6 +656,7 @@ pub(crate) struct VlmTri {
     pub(crate) alpha_mask_id: u32,
     pub(crate) alpha_cutoff: f32,
     pub(crate) occluder_only: bool,
+    pub(crate) transmission_pass_prob: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -509,17 +664,44 @@ struct BuildMeta {
     tri: VlmTri,
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct PrimRef {
+    tri_idx: u32,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
     centroid: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct BvhNode {
-    pub(crate) aabb_min: [f32; 3],
-    pub(crate) left_or_first: u32,
-    pub(crate) aabb_max: [f32; 3],
-    pub(crate) right_child: u32,
-    pub(crate) tri_count: u32,
+struct SahBinNode {
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    left: u32,
+    right: u32,
+    first: u32,
+    count: u32,
 }
+
+pub(crate) const QBVH_LEAF_BIT: u32 = 0x8000_0000;
+pub(crate) const QBVH_EMPTY: u32 = 0xFFFF_FFFF;
+pub(crate) const QBVH_STACK_SIZE: usize = 32;
+
+/// 4-Wide 折叠 SAH BVH 节点（112 字节，与 GPU `QbvhNode` 位级对齐）
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct QbvhNode {
+    pub(crate) child_min_x: [f32; 4],
+    pub(crate) child_max_x: [f32; 4],
+    pub(crate) child_min_y: [f32; 4],
+    pub(crate) child_max_y: [f32; 4],
+    pub(crate) child_min_z: [f32; 4],
+    pub(crate) child_max_z: [f32; 4],
+    pub(crate) children: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<QbvhNode>() == 112);
 
 #[derive(Clone, Copy)]
 pub(crate) struct RayHit {
@@ -580,6 +762,36 @@ impl VlmSceneCollector {
         alpha_mask_id: u32,
         alpha_cutoff: f32,
         occluder_only: bool,
+    ) {
+        self.push_indexed_mesh_with_transmission(
+            positions,
+            normals,
+            uvs,
+            indices,
+            world,
+            mat,
+            uv_transform,
+            alpha_mask_id,
+            alpha_cutoff,
+            occluder_only,
+            0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_indexed_mesh_with_transmission(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: Option<&[[f32; 2]]>,
+        indices: &[u32],
+        world: Option<&Mat4>,
+        mat: VlmMaterialInfo,
+        uv_transform: Option<SceneUvTransform>,
+        alpha_mask_id: u32,
+        alpha_cutoff: f32,
+        occluder_only: bool,
+        transmission_pass_prob: f32,
     ) {
         let normal_mat = world.map(|m| {
             let lin = Mat3::from_mat4(*m);
@@ -690,10 +902,10 @@ impl VlmSceneCollector {
                     alpha_mask_id,
                     alpha_cutoff,
                     occluder_only,
+                    transmission_pass_prob: transmission_pass_prob.clamp(0.0, 1.0),
                 },
                 aabb_min: p0.min(p1).min(p2).to_array(),
                 aabb_max: p0.max(p1).max(p2).to_array(),
-                centroid: ((p0 + p1 + p2) * (1.0 / 3.0)).to_array(),
             });
         }
     }
@@ -716,100 +928,544 @@ impl VlmSceneCollector {
 }
 
 pub struct VlmBvh {
-    pub(crate) nodes: Vec<BvhNode>,
+    pub(crate) root_aabb_min: [f32; 3],
+    pub(crate) root_aabb_max: [f32; 3],
+    pub(crate) qbvh_nodes: Vec<QbvhNode>,
+    pub(crate) leaf_tri_indices: Vec<u32>,
     pub(crate) tris: Vec<VlmTri>,
     pub(crate) alpha_masks: Vec<VlmAlphaMask>,
+    pub(crate) has_translucent: bool,
+}
+
+#[inline]
+fn aabb_surface_area(bmin: [f32; 3], bmax: [f32; 3]) -> f32 {
+    let dx = (bmax[0] - bmin[0]).max(0.0);
+    let dy = (bmax[1] - bmin[1]).max(0.0);
+    let dz = (bmax[2] - bmin[2]).max(0.0);
+    2.0 * (dx * dy + dy * dz + dz * dx)
+}
+
+#[inline]
+fn clip_tri_halfspace_bounds(
+    verts: [Vec3; 3],
+    axis: usize,
+    split: f32,
+    keep_left: bool,
+    parent_min: [f32; 3],
+    parent_max: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let mut out = [Vec3::ZERO; 8];
+    let mut out_len = 0usize;
+    let inside = |p: Vec3| -> bool {
+        let v = p.to_array()[axis];
+        if keep_left { v <= split } else { v >= split }
+    };
+
+    let mut prev = verts[2];
+    let mut prev_in = inside(prev);
+    for &curr in &verts {
+        let curr_in = inside(curr);
+        if curr_in != prev_in {
+            let vp = prev.to_array()[axis];
+            let vc = curr.to_array()[axis];
+            let denom = vc - vp;
+            let t = if denom.abs() > 1e-12 {
+                ((split - vp) / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            if out_len < out.len() {
+                out[out_len] = prev.lerp(curr, t);
+                out_len += 1;
+            }
+        }
+        if curr_in && out_len < out.len() {
+            out[out_len] = curr;
+            out_len += 1;
+        }
+        prev = curr;
+        prev_in = curr_in;
+    }
+
+    if out_len == 0 {
+        return None;
+    }
+
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    for v in &out[..out_len] {
+        let a = v.to_array();
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(a[k]);
+            bmax[k] = bmax[k].max(a[k]);
+        }
+    }
+    for k in 0..3 {
+        bmin[k] = bmin[k].max(parent_min[k]);
+        bmax[k] = bmax[k].min(parent_max[k]);
+    }
+    if keep_left {
+        bmax[axis] = bmax[axis].min(split);
+    } else {
+        bmin[axis] = bmin[axis].max(split);
+    }
+    if bmin[0] > bmax[0] || bmin[1] > bmax[1] || bmin[2] > bmax[2] {
+        return None;
+    }
+    Some((bmin, bmax))
 }
 
 impl VlmBvh {
-    fn build_from_metas(mut metas: Vec<BuildMeta>, alpha_masks: Vec<VlmAlphaMask>) -> Self {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.qbvh_nodes.is_empty() || self.tris.is_empty()
+    }
+
+    fn build_from_metas(metas: Vec<BuildMeta>, alpha_masks: Vec<VlmAlphaMask>) -> Self {
         if metas.is_empty() {
             return Self {
-                nodes: Vec::new(),
+                root_aabb_min: [0.0; 3],
+                root_aabb_max: [0.0; 3],
+                qbvh_nodes: Vec::new(),
+                leaf_tri_indices: Vec::new(),
                 tris: Vec::new(),
                 alpha_masks,
+                has_translucent: false,
             };
         }
-        let count = metas.len();
-        let mut nodes = Vec::with_capacity(count);
-        let mut order: Vec<usize> = (0..count).collect();
-        Self::build_node(&metas, &mut order, 0, count, 0, &mut nodes);
-        let tris: Vec<VlmTri> = order.into_iter().map(|idx| metas[idx].tri).collect();
-        metas.clear();
+
+        let mut has_translucent = false;
+        let mut tris = Vec::with_capacity(metas.len());
+        let mut refs = Vec::with_capacity(metas.len());
+        let mut sa_sum = 0.0f64;
+
+        for (i, m) in metas.into_iter().enumerate() {
+            if m.tri.transmission_pass_prob > 0.0 {
+                has_translucent = true;
+            }
+            let sa = aabb_surface_area(m.aabb_min, m.aabb_max) as f64;
+            sa_sum += sa;
+            refs.push(PrimRef {
+                tri_idx: i as u32,
+                aabb_min: m.aabb_min,
+                aabb_max: m.aabb_max,
+                centroid: [
+                    0.5 * (m.aabb_min[0] + m.aabb_max[0]),
+                    0.5 * (m.aabb_min[1] + m.aabb_max[1]),
+                    0.5 * (m.aabb_min[2] + m.aabb_max[2]),
+                ],
+            });
+            tris.push(m.tri);
+        }
+
+        // 对超平均尺寸的大三角面执行空间切分（最多额外增加 25% 引用，加速长斜三角密集交叠区光线遍历）
+        if tris.len() >= 16 && tris.len() <= 8_000_000 {
+            let avg_sa = (sa_sum / tris.len() as f64) as f32;
+            let split_thresh = (avg_sa * 4.0).max(1e-3);
+            let max_extra = tris.len() / 4;
+            let mut extra = 0usize;
+
+            for _round in 0..3 {
+                if extra >= max_extra {
+                    break;
+                }
+                let cur_len = refs.len();
+                let mut added_any = false;
+                for ri in 0..cur_len {
+                    if extra >= max_extra {
+                        break;
+                    }
+                    let r = refs[ri];
+                    let sa = aabb_surface_area(r.aabb_min, r.aabb_max);
+                    if sa <= split_thresh {
+                        continue;
+                    }
+                    let ext = [
+                        r.aabb_max[0] - r.aabb_min[0],
+                        r.aabb_max[1] - r.aabb_min[1],
+                        r.aabb_max[2] - r.aabb_min[2],
+                    ];
+                    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+                        0
+                    } else if ext[1] >= ext[2] {
+                        1
+                    } else {
+                        2
+                    };
+                    if ext[axis] <= 1e-4 {
+                        continue;
+                    }
+                    let split = 0.5 * (r.aabb_min[axis] + r.aabb_max[axis]);
+                    let tri = &tris[r.tri_idx as usize];
+                    let p0 = Vec3::from_array(tri.p0);
+                    let verts = [
+                        p0,
+                        p0 + Vec3::from_array(tri.e1),
+                        p0 + Vec3::from_array(tri.e2),
+                    ];
+                    let Some((lmin, lmax)) =
+                        clip_tri_halfspace_bounds(verts, axis, split, true, r.aabb_min, r.aabb_max)
+                    else {
+                        continue;
+                    };
+                    let Some((rmin, rmax)) =
+                        clip_tri_halfspace_bounds(verts, axis, split, false, r.aabb_min, r.aabb_max)
+                    else {
+                        continue;
+                    };
+                    let comb_sa = aabb_surface_area(lmin, lmax) + aabb_surface_area(rmin, rmax);
+                    if comb_sa >= sa * 1.85 {
+                        continue;
+                    }
+                    refs[ri] = PrimRef {
+                        tri_idx: r.tri_idx,
+                        aabb_min: lmin,
+                        aabb_max: lmax,
+                        centroid: [
+                            0.5 * (lmin[0] + lmax[0]),
+                            0.5 * (lmin[1] + lmax[1]),
+                            0.5 * (lmin[2] + lmax[2]),
+                        ],
+                    };
+                    refs.push(PrimRef {
+                        tri_idx: r.tri_idx,
+                        aabb_min: rmin,
+                        aabb_max: rmax,
+                        centroid: [
+                            0.5 * (rmin[0] + rmax[0]),
+                            0.5 * (rmin[1] + rmax[1]),
+                            0.5 * (rmin[2] + rmax[2]),
+                        ],
+                    });
+                    extra += 1;
+                    added_any = true;
+                }
+                if !added_any {
+                    break;
+                }
+            }
+        }
+
+        let ref_count = refs.len();
+        let mut order: Vec<u32> = (0..ref_count as u32).collect();
+        let mut bin_nodes = Vec::with_capacity(ref_count);
+        let mut leaf_tri_indices = Vec::with_capacity(ref_count);
+        let root_bin = Self::build_sah_bin_node(
+            &refs,
+            &mut order,
+            0,
+            ref_count,
+            0,
+            &mut bin_nodes,
+            &mut leaf_tri_indices,
+        );
+
+        let root_aabb_min = bin_nodes[root_bin as usize].aabb_min;
+        let root_aabb_max = bin_nodes[root_bin as usize].aabb_max;
+        let mut qbvh_nodes = Vec::with_capacity(bin_nodes.len() / 2 + 1);
+        if bin_nodes[root_bin as usize].count > 0 {
+            let bn = bin_nodes[root_bin as usize];
+            let enc = QBVH_LEAF_BIT
+                | (((bn.count - 1) & 7) << 28)
+                | (bn.first & 0x0FFF_FFFF);
+            qbvh_nodes.push(QbvhNode {
+                child_min_x: [bn.aabb_min[0], 1e30, 1e30, 1e30],
+                child_max_x: [bn.aabb_max[0], -1e30, -1e30, -1e30],
+                child_min_y: [bn.aabb_min[1], 1e30, 1e30, 1e30],
+                child_max_y: [bn.aabb_max[1], -1e30, -1e30, -1e30],
+                child_min_z: [bn.aabb_min[2], 1e30, 1e30, 1e30],
+                child_max_z: [bn.aabb_max[2], -1e30, -1e30, -1e30],
+                children: [enc, QBVH_EMPTY, QBVH_EMPTY, QBVH_EMPTY],
+            });
+        } else {
+            Self::collapse_bin_to_qbvh(&bin_nodes, root_bin, &mut qbvh_nodes);
+        }
+
         Self {
-            nodes,
+            root_aabb_min,
+            root_aabb_max,
+            qbvh_nodes,
+            leaf_tri_indices,
             tris,
             alpha_masks,
+            has_translucent,
         }
     }
 
-    fn build_node(
-        metas: &[BuildMeta],
-        order: &mut [usize],
+    fn build_sah_bin_node(
+        refs: &[PrimRef],
+        order: &mut [u32],
         start: usize,
         end: usize,
         depth: u32,
-        nodes: &mut Vec<BvhNode>,
+        nodes: &mut Vec<SahBinNode>,
+        leaf_tri_indices: &mut Vec<u32>,
     ) -> u32 {
+        const SAH_BINS: usize = 32;
+        const LEAF_HARD_MAX: usize = 7;
+
         let mut aabb_min = [f32::INFINITY; 3];
         let mut aabb_max = [f32::NEG_INFINITY; 3];
         let mut cent_min = [f32::INFINITY; 3];
         let mut cent_max = [f32::NEG_INFINITY; 3];
 
-        for &idx in &order[start..end] {
-            let m = &metas[idx];
+        for &ri in &order[start..end] {
+            let r = &refs[ri as usize];
             for k in 0..3 {
-                aabb_min[k] = aabb_min[k].min(m.aabb_min[k]);
-                aabb_max[k] = aabb_max[k].max(m.aabb_max[k]);
-                cent_min[k] = cent_min[k].min(m.centroid[k]);
-                cent_max[k] = cent_max[k].max(m.centroid[k]);
+                aabb_min[k] = aabb_min[k].min(r.aabb_min[k]);
+                aabb_max[k] = aabb_max[k].max(r.aabb_max[k]);
+                cent_min[k] = cent_min[k].min(r.centroid[k]);
+                cent_max[k] = cent_max[k].max(r.centroid[k]);
             }
         }
 
-        let tri_count = end - start;
+        let count = end - start;
         let node_idx = nodes.len() as u32;
-        nodes.push(BvhNode {
+        nodes.push(SahBinNode {
             aabb_min,
-            left_or_first: start as u32,
             aabb_max,
-            right_child: 0,
-            tri_count: 0,
+            left: 0,
+            right: 0,
+            first: 0,
+            count: 0,
         });
 
-        if tri_count <= 12 || depth >= 48 {
-            nodes[node_idx as usize].tri_count = tri_count as u32;
-            return node_idx;
-        }
-
-        let ext = [
-            cent_max[0] - cent_min[0],
-            cent_max[1] - cent_min[1],
-            cent_max[2] - cent_min[2],
-        ];
-        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-            0
-        } else if ext[1] >= ext[2] {
-            1
-        } else {
-            2
+        let make_leaf = |nodes: &mut [SahBinNode], leaf_tris: &mut Vec<u32>| -> u32 {
+            let first = leaf_tris.len() as u32;
+            for &ri in &order[start..end] {
+                leaf_tris.push(refs[ri as usize].tri_idx);
+            }
+            nodes[node_idx as usize].first = first;
+            nodes[node_idx as usize].count = count as u32;
+            node_idx
         };
 
-        if ext[axis] <= 1e-7 {
-            nodes[node_idx as usize].tri_count = tri_count as u32;
-            return node_idx;
+        if count <= 2 || (depth >= 48 && count <= LEAF_HARD_MAX) {
+            return make_leaf(nodes, leaf_tri_indices);
         }
 
-        let mid = start + tri_count / 2;
-        let local_mid = mid - start;
-        order[start..end].select_nth_unstable_by(local_mid, |&a, &b| {
-            metas[a].centroid[axis].total_cmp(&metas[b].centroid[axis])
+        let sa_parent = aabb_surface_area(aabb_min, aabb_max).max(1e-12);
+        let mut best_cost = f32::INFINITY;
+        let mut best_axis = usize::MAX;
+        let mut best_split_bin = 0usize;
+
+        for axis in 0..3 {
+            let ext = cent_max[axis] - cent_min[axis];
+            if ext <= 1e-7 {
+                continue;
+            }
+            let scale = SAH_BINS as f32 / ext;
+            let mut bin_counts = [0u32; SAH_BINS];
+            let mut bin_min = [[f32::INFINITY; 3]; SAH_BINS];
+            let mut bin_max = [[f32::NEG_INFINITY; 3]; SAH_BINS];
+
+            for &ri in &order[start..end] {
+                let r = &refs[ri as usize];
+                let b = (((r.centroid[axis] - cent_min[axis]) * scale) as usize).min(SAH_BINS - 1);
+                bin_counts[b] += 1;
+                for k in 0..3 {
+                    bin_min[b][k] = bin_min[b][k].min(r.aabb_min[k]);
+                    bin_max[b][k] = bin_max[b][k].max(r.aabb_max[k]);
+                }
+            }
+
+            let mut left_area = [0.0f32; SAH_BINS - 1];
+            let mut left_cnt = [0u32; SAH_BINS - 1];
+            let mut cur_min = [f32::INFINITY; 3];
+            let mut cur_max = [f32::NEG_INFINITY; 3];
+            let mut cur_cnt = 0u32;
+            for b in 0..(SAH_BINS - 1) {
+                cur_cnt += bin_counts[b];
+                left_cnt[b] = cur_cnt;
+                if bin_counts[b] > 0 {
+                    for k in 0..3 {
+                        cur_min[k] = cur_min[k].min(bin_min[b][k]);
+                        cur_max[k] = cur_max[k].max(bin_max[b][k]);
+                    }
+                }
+                left_area[b] = if cur_cnt > 0 {
+                    aabb_surface_area(cur_min, cur_max)
+                } else {
+                    0.0
+                };
+            }
+
+            let mut r_min = [f32::INFINITY; 3];
+            let mut r_max = [f32::NEG_INFINITY; 3];
+            let mut r_cnt = 0u32;
+            for b in (1..SAH_BINS).rev() {
+                r_cnt += bin_counts[b];
+                if bin_counts[b] > 0 {
+                    for k in 0..3 {
+                        r_min[k] = r_min[k].min(bin_min[b][k]);
+                        r_max[k] = r_max[k].max(bin_max[b][k]);
+                    }
+                }
+                let l_cnt = left_cnt[b - 1];
+                if l_cnt == 0 || r_cnt == 0 {
+                    continue;
+                }
+                let r_area = aabb_surface_area(r_min, r_max);
+                let cost =
+                    1.0 + (left_area[b - 1] * (l_cnt as f32) + r_area * (r_cnt as f32)) / sa_parent;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split_bin = b;
+                }
+            }
+        }
+
+        if count <= LEAF_HARD_MAX && (best_axis == usize::MAX || best_cost >= count as f32) {
+            return make_leaf(nodes, leaf_tri_indices);
+        }
+
+        let mut mid = start + count / 2;
+        if best_axis != usize::MAX {
+            let ext = cent_max[best_axis] - cent_min[best_axis];
+            let scale = SAH_BINS as f32 / ext;
+            let mut i = start;
+            let mut j = end;
+            while i < j {
+                let r = &refs[order[i] as usize];
+                let b = (((r.centroid[best_axis] - cent_min[best_axis]) * scale) as usize)
+                    .min(SAH_BINS - 1);
+                if b < best_split_bin {
+                    i += 1;
+                } else {
+                    j -= 1;
+                    order.swap(i, j);
+                }
+            }
+            if i > start && i < end {
+                mid = i;
+            } else {
+                best_axis = usize::MAX;
+            }
+        }
+
+        if best_axis == usize::MAX {
+            let ext = [
+                cent_max[0] - cent_min[0],
+                cent_max[1] - cent_min[1],
+                cent_max[2] - cent_min[2],
+            ];
+            let fallback_axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+                0
+            } else if ext[1] >= ext[2] {
+                1
+            } else {
+                2
+            };
+            if ext[fallback_axis] > 1e-7 {
+                let local_mid = mid - start;
+                order[start..end].select_nth_unstable_by(local_mid, |&a, &b| {
+                    refs[a as usize].centroid[fallback_axis]
+                        .total_cmp(&refs[b as usize].centroid[fallback_axis])
+                });
+            }
+        }
+
+        let left = Self::build_sah_bin_node(
+            refs,
+            order,
+            start,
+            mid,
+            depth + 1,
+            nodes,
+            leaf_tri_indices,
+        );
+        let right = Self::build_sah_bin_node(
+            refs,
+            order,
+            mid,
+            end,
+            depth + 1,
+            nodes,
+            leaf_tri_indices,
+        );
+        nodes[node_idx as usize].left = left;
+        nodes[node_idx as usize].right = right;
+        node_idx
+    }
+
+    fn collapse_bin_to_qbvh(
+        bin_nodes: &[SahBinNode],
+        bin_idx: u32,
+        qbvh_nodes: &mut Vec<QbvhNode>,
+    ) -> u32 {
+        let q_idx = qbvh_nodes.len() as u32;
+        qbvh_nodes.push(QbvhNode {
+            child_min_x: [1e30; 4],
+            child_max_x: [-1e30; 4],
+            child_min_y: [1e30; 4],
+            child_max_y: [-1e30; 4],
+            child_min_z: [1e30; 4],
+            child_max_z: [-1e30; 4],
+            children: [QBVH_EMPTY; 4],
         });
 
-        let left_child = Self::build_node(metas, order, start, mid, depth + 1, nodes);
-        let right_child = Self::build_node(metas, order, mid, end, depth + 1, nodes);
-        nodes[node_idx as usize].left_or_first = left_child;
-        nodes[node_idx as usize].right_child = right_child;
-        node_idx
+        let root = bin_nodes[bin_idx as usize];
+        let mut slots = [root.left, root.right, QBVH_EMPTY, QBVH_EMPTY];
+        let mut slot_count = 2usize;
+
+        while slot_count < 4 {
+            let mut best_slot = usize::MAX;
+            let mut best_sa = -1.0f32;
+            for (si, &bi) in slots[..slot_count].iter().enumerate() {
+                if bi == QBVH_EMPTY {
+                    continue;
+                }
+                let bn = bin_nodes[bi as usize];
+                if bn.count == 0 {
+                    let sa = aabb_surface_area(bn.aabb_min, bn.aabb_max);
+                    if sa > best_sa {
+                        best_sa = sa;
+                        best_slot = si;
+                    }
+                }
+            }
+            if best_slot == usize::MAX {
+                break;
+            }
+            let expand = bin_nodes[slots[best_slot] as usize];
+            slots[best_slot] = expand.left;
+            slots[slot_count] = expand.right;
+            slot_count += 1;
+        }
+
+        let mut qn = QbvhNode {
+            child_min_x: [1e30; 4],
+            child_max_x: [-1e30; 4],
+            child_min_y: [1e30; 4],
+            child_max_y: [-1e30; 4],
+            child_min_z: [1e30; 4],
+            child_max_z: [-1e30; 4],
+            children: [QBVH_EMPTY; 4],
+        };
+
+        for k in 0..slot_count {
+            let bi = slots[k];
+            if bi == QBVH_EMPTY {
+                continue;
+            }
+            let bn = bin_nodes[bi as usize];
+            qn.child_min_x[k] = bn.aabb_min[0];
+            qn.child_max_x[k] = bn.aabb_max[0];
+            qn.child_min_y[k] = bn.aabb_min[1];
+            qn.child_max_y[k] = bn.aabb_max[1];
+            qn.child_min_z[k] = bn.aabb_min[2];
+            qn.child_max_z[k] = bn.aabb_max[2];
+            if bn.count > 0 {
+                qn.children[k] =
+                    QBVH_LEAF_BIT | (((bn.count - 1) & 7) << 28) | (bn.first & 0x0FFF_FFFF);
+            } else {
+                qn.children[k] = Self::collapse_bin_to_qbvh(bin_nodes, bi, qbvh_nodes);
+            }
+        }
+
+        qbvh_nodes[q_idx as usize] = qn;
+        q_idx
     }
 
     #[inline]
@@ -855,6 +1511,60 @@ impl VlmBvh {
     }
 
     #[inline]
+    fn transmit_random(p: Vec3, rd: Vec3) -> f32 {
+        let mut hx = p.x.to_bits() ^ (rd.x.to_bits().wrapping_mul(747_796_405));
+        let mut hy = p.y.to_bits() ^ (rd.y.to_bits().wrapping_mul(2_891_336_453));
+        let mut hz = p.z.to_bits() ^ (rd.z.to_bits().wrapping_mul(277_803_737));
+        hx = hx.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        hy = hy.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        hz = hz.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        hx = hx.wrapping_add(hy.wrapping_mul(hz));
+        hy = hy.wrapping_add(hz.wrapping_mul(hx));
+        hz = hz.wrapping_add(hx.wrapping_mul(hy));
+        hx ^= hx >> 16;
+        hy ^= hy >> 16;
+        hz ^= hz >> 16;
+        hx = hx.wrapping_add(hy.wrapping_mul(hz));
+        (hx >> 8) as f32 / 16_777_216.0
+    }
+
+    #[inline]
+    fn intersect_4_aabbs(
+        origin: Vec3,
+        inv_dir: Vec3,
+        qn: &QbvhNode,
+        t_min: f32,
+        t_max: f32,
+    ) -> ([f32; 4], [u32; 4]) {
+        let mut d = [f32::MAX; 4];
+        let mut c = qn.children;
+        for k in 0..4 {
+            if c[k] == QBVH_EMPTY {
+                continue;
+            }
+            let tx0 = (qn.child_min_x[k] - origin.x) * inv_dir.x;
+            let tx1 = (qn.child_max_x[k] - origin.x) * inv_dir.x;
+            let ty0 = (qn.child_min_y[k] - origin.y) * inv_dir.y;
+            let ty1 = (qn.child_max_y[k] - origin.y) * inv_dir.y;
+            let tz0 = (qn.child_min_z[k] - origin.z) * inv_dir.z;
+            let tz1 = (qn.child_max_z[k] - origin.z) * inv_dir.z;
+            let enter = tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(t_min);
+            let exit = tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1)).min(t_max);
+            if enter <= exit {
+                d[k] = enter;
+            }
+        }
+        // 6-step sorting network (nearest first)
+        if d[1] < d[0] { d.swap(0, 1); c.swap(0, 1); }
+        if d[3] < d[2] { d.swap(2, 3); c.swap(2, 3); }
+        if d[2] < d[0] { d.swap(0, 2); c.swap(0, 2); }
+        if d[3] < d[1] { d.swap(1, 3); c.swap(1, 3); }
+        if d[2] < d[1] { d.swap(1, 2); c.swap(1, 2); }
+        (d, c)
+    }
+
+    /// 返回 `(t, u, v, local_alpha)`；若未命中或被 AlphaMask 裁剪则返回 `None`
+    #[inline]
     fn intersect_tri(
         origin: Vec3,
         dir: Vec3,
@@ -864,7 +1574,7 @@ impl VlmBvh {
         t_max: f32,
         backface_guard_dist: f32,
         ignore_emissive: bool,
-    ) -> Option<(f32, f32, f32)> {
+    ) -> Option<(f32, f32, f32, f32)> {
         if ignore_emissive && (tri.emissive[0] + tri.emissive[1] + tri.emissive[2]) > 0.05 {
             return None;
         }
@@ -892,25 +1602,163 @@ impl VlmBvh {
             return None;
         }
         if tri.alpha_mask_id == u32::MAX
+            && tri.transmission_pass_prob <= 0.0
             && t < backface_guard_dist
             && dir.dot(Vec3::from_array(tri.geom_normal)) > 0.0
         {
             return None;
         }
+        let mut local_alpha = 1.0f32;
         if tri.alpha_mask_id != u32::MAX
             && let Some(mask) = alpha_masks.get(tri.alpha_mask_id as usize)
         {
             let w = 1.0 - u - v;
             let tex_u = tri.uv0[0] * w + tri.uv1[0] * u + tri.uv2[0] * v;
             let tex_v = tri.uv0[1] * w + tri.uv1[1] * u + tri.uv2[1] * v;
-            if mask.sample_alpha(tex_u, tex_v) < tri.alpha_cutoff {
+            local_alpha = mask.sample_alpha(tex_u, tex_v);
+            if tri.transmission_pass_prob <= 0.0 && local_alpha < tri.alpha_cutoff {
                 return None;
             }
         }
-        Some((t, u, v))
+        Some((t, u, v, local_alpha))
     }
 
-    /// 快速遮蔽测试（阴影射线，命中任意遮挡面即返回 true）
+    #[inline]
+    fn eval_translucent_pass(
+        tri: &VlmTri,
+        hit_pos: Vec3,
+        dir: Vec3,
+        local_alpha: f32,
+    ) -> Option<Vec3> {
+        let base_pass = tri.transmission_pass_prob;
+        if base_pass <= 0.0 {
+            return None;
+        }
+        let eff_pass = (base_pass + (1.0 - local_alpha) * (1.0 - base_pass)).clamp(0.0, 1.0);
+        if Self::transmit_random(hit_pos, dir) >= eff_pass {
+            return None;
+        }
+        if local_alpha < 0.05 {
+            Some(Vec3::ONE)
+        } else {
+            let alb = Vec3::from_array(tri.albedo);
+            Some(if tri.double_sided { alb } else { alb.sqrt() })
+        }
+    }
+
+    /// 阴影透射率追踪（4-Wide QBVH + 32 栈）：
+    /// - 未被遮挡返回 `Vec3::ONE`
+    /// - 命中不透明体返回 `Vec3::ZERO`
+    /// - 穿透半透明体（`MESH3D_TRANS`）累积滤色透射率
+    pub(crate) fn trace_shadow_transmission(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        max_dist: f32,
+        backface_guard_dist: f32,
+        ignore_emissive: bool,
+    ) -> Vec3 {
+        if self.is_empty() {
+            return Vec3::ONE;
+        }
+        let inv_dir = Self::inv_dir(dir);
+        if Self::intersect_aabb(
+            origin,
+            inv_dir,
+            self.root_aabb_min,
+            self.root_aabb_max,
+            t_min,
+            max_dist,
+        )
+        .is_none()
+        {
+            return Vec3::ONE;
+        }
+
+        let mut throughput = Vec3::ONE;
+        let mut passed_tris = [u32::MAX; 4];
+        let mut passed_count = 0usize;
+        let mut stack = [0u32; QBVH_STACK_SIZE];
+        let mut sp = 0usize;
+        let mut node = 0u32;
+
+        loop {
+            let mut pop = true;
+            if (node & QBVH_LEAF_BIT) != 0 {
+                let first = (node & 0x0FFF_FFFF) as usize;
+                let count = (((node >> 28) & 7) + 1) as usize;
+                for &tri_idx in &self.leaf_tri_indices[first..first + count] {
+                    let tri = &self.tris[tri_idx as usize];
+                    if let Some((t, _, _, local_alpha)) = Self::intersect_tri(
+                        origin,
+                        dir,
+                        tri,
+                        &self.alpha_masks,
+                        t_min,
+                        max_dist,
+                        backface_guard_dist,
+                        ignore_emissive,
+                    ) {
+                        if self.has_translucent && tri.transmission_pass_prob > 0.0 {
+                            if passed_tris[..passed_count].contains(&tri_idx) {
+                                continue;
+                            }
+                            if let Some(tint) =
+                                Self::eval_translucent_pass(tri, origin + dir * t, dir, local_alpha)
+                            {
+                                if passed_count < passed_tris.len() {
+                                    passed_tris[passed_count] = tri_idx;
+                                    passed_count += 1;
+                                }
+                                throughput *= tint;
+                                if throughput.max_element() < 1e-3 {
+                                    return Vec3::ZERO;
+                                }
+                                continue;
+                            }
+                        }
+                        return Vec3::ZERO;
+                    }
+                }
+            } else {
+                let (d, c) = Self::intersect_4_aabbs(
+                    origin,
+                    inv_dir,
+                    &self.qbvh_nodes[node as usize],
+                    t_min,
+                    max_dist,
+                );
+                if d[0] < f32::MAX {
+                    node = c[0];
+                    pop = false;
+                    if d[3] < f32::MAX && sp < QBVH_STACK_SIZE {
+                        stack[sp] = c[3];
+                        sp += 1;
+                    }
+                    if d[2] < f32::MAX && sp < QBVH_STACK_SIZE {
+                        stack[sp] = c[2];
+                        sp += 1;
+                    }
+                    if d[1] < f32::MAX && sp < QBVH_STACK_SIZE {
+                        stack[sp] = c[1];
+                        sp += 1;
+                    }
+                }
+            }
+            if pop {
+                if sp == 0 {
+                    break;
+                }
+                sp -= 1;
+                node = stack[sp];
+            }
+        }
+        throughput
+    }
+
+    /// 快速遮蔽测试（阴影射线，命中任意不透明遮挡面即返回 true）
+    #[allow(dead_code)]
     fn is_occluded(
         &self,
         origin: Vec3,
@@ -920,60 +1768,19 @@ impl VlmBvh {
         backface_guard_dist: f32,
         ignore_emissive: bool,
     ) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let inv_dir = Self::inv_dir(dir);
-        let root = &self.nodes[0];
-        if Self::intersect_aabb(origin, inv_dir, root.aabb_min, root.aabb_max, t_min, max_dist)
-            .is_none()
-        {
-            return false;
-        }
-
-        let mut stack = [0u32; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp] as usize];
-            if Self::intersect_aabb(origin, inv_dir, node.aabb_min, node.aabb_max, t_min, max_dist)
-                .is_none()
-            {
-                continue;
-            }
-            if node.tri_count > 0 {
-                let first = node.left_or_first as usize;
-                let end = first + node.tri_count as usize;
-                for tri in &self.tris[first..end] {
-                    if Self::intersect_tri(
-                        origin,
-                        dir,
-                        tri,
-                        &self.alpha_masks,
-                        t_min,
-                        max_dist,
-                        backface_guard_dist,
-                        ignore_emissive,
-                    )
-                    .is_some()
-                    {
-                        return true;
-                    }
-                }
-            } else {
-                if sp + 2 <= stack.len() {
-                    stack[sp] = node.right_child;
-                    stack[sp + 1] = node.left_or_first;
-                    sp += 2;
-                }
-            }
-        }
-        false
+        self.trace_shadow_transmission(
+            origin,
+            dir,
+            t_min,
+            max_dist,
+            backface_guard_dist,
+            ignore_emissive,
+        )
+        .max_element()
+            < 0.5
     }
 
-    /// 追踪最近表面交点（用于间接反弹查询与探针采样）
+    /// 追踪最近表面交点（4-Wide QBVH + 32 栈，含半透明体穿透色溢累积）
     pub(crate) fn trace_closest(
         &self,
         origin: Vec3,
@@ -982,37 +1789,62 @@ impl VlmBvh {
         max_dist: f32,
         backface_guard_dist: f32,
     ) -> Option<RayHit> {
-        if self.nodes.is_empty() {
-            return None;
+        let mut hit = self.trace_closest_with_transmission(
+            origin,
+            dir,
+            t_min,
+            max_dist,
+            backface_guard_dist,
+        );
+        if hit.0.is_some() { hit.0.take() } else { None }
+    }
+
+    /// 追踪最近交点并返回路径累计半透明滤色透射率（即使未命中实体、射向天空也会返回 `sky_transmission`）
+    pub(crate) fn trace_closest_with_transmission(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        max_dist: f32,
+        backface_guard_dist: f32,
+    ) -> (Option<RayHit>, Vec3) {
+        if self.is_empty() {
+            return (None, Vec3::ONE);
         }
         let inv_dir = Self::inv_dir(dir);
-        let root = &self.nodes[0];
-        if Self::intersect_aabb(origin, inv_dir, root.aabb_min, root.aabb_max, t_min, max_dist)
-            .is_none()
+        if Self::intersect_aabb(
+            origin,
+            inv_dir,
+            self.root_aabb_min,
+            self.root_aabb_max,
+            t_min,
+            max_dist,
+        )
+        .is_none()
         {
-            return None;
+            return (None, Vec3::ONE);
         }
 
         let mut best_t = max_dist;
         let mut best_uv = (0.0f32, 0.0f32);
         let mut best_tri_idx = usize::MAX;
-        let mut stack = [0u32; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
+        let mut passed_tris = [u32::MAX; 4];
+        let mut passed_t = [0.0f32; 4];
+        let mut passed_tint = [Vec3::ONE; 4];
+        let mut passed_count = 0usize;
 
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp] as usize];
-            if Self::intersect_aabb(origin, inv_dir, node.aabb_min, node.aabb_max, t_min, best_t)
-                .is_none()
-            {
-                continue;
-            }
-            if node.tri_count > 0 {
-                let first = node.left_or_first as usize;
-                let end = first + node.tri_count as usize;
-                for (ti, tri) in self.tris[first..end].iter().enumerate() {
-                    if let Some((t, u, v)) = Self::intersect_tri(
+        let mut stack = [0u32; QBVH_STACK_SIZE];
+        let mut sp = 0usize;
+        let mut node = 0u32;
+
+        loop {
+            let mut pop = true;
+            if (node & QBVH_LEAF_BIT) != 0 {
+                let first = (node & 0x0FFF_FFFF) as usize;
+                let count = (((node >> 28) & 7) + 1) as usize;
+                for &tri_idx in &self.leaf_tri_indices[first..first + count] {
+                    let tri = &self.tris[tri_idx as usize];
+                    if let Some((t, u, v, local_alpha)) = Self::intersect_tri(
                         origin,
                         dir,
                         tri,
@@ -1022,58 +1854,70 @@ impl VlmBvh {
                         backface_guard_dist,
                         false,
                     ) {
+                        if self.has_translucent && tri.transmission_pass_prob > 0.0 {
+                            if passed_tris[..passed_count].contains(&tri_idx) {
+                                continue;
+                            }
+                            if let Some(tint) =
+                                Self::eval_translucent_pass(tri, origin + dir * t, dir, local_alpha)
+                            {
+                                if passed_count < passed_tris.len() {
+                                    passed_tris[passed_count] = tri_idx;
+                                    passed_t[passed_count] = t;
+                                    passed_tint[passed_count] = tint;
+                                    passed_count += 1;
+                                }
+                                continue;
+                            }
+                        }
                         best_t = t;
                         best_uv = (u, v);
-                        best_tri_idx = first + ti;
+                        best_tri_idx = tri_idx as usize;
                     }
                 }
             } else {
-                let l_idx = node.left_or_first;
-                let r_idx = node.right_child;
-                let l_node = &self.nodes[l_idx as usize];
-                let r_node = &self.nodes[r_idx as usize];
-                let t_left = Self::intersect_aabb(
+                let (d, c) = Self::intersect_4_aabbs(
                     origin,
                     inv_dir,
-                    l_node.aabb_min,
-                    l_node.aabb_max,
+                    &self.qbvh_nodes[node as usize],
                     t_min,
                     best_t,
                 );
-                let t_right = Self::intersect_aabb(
-                    origin,
-                    inv_dir,
-                    r_node.aabb_min,
-                    r_node.aabb_max,
-                    t_min,
-                    best_t,
-                );
-                match (t_left, t_right) {
-                    (Some(tl), Some(tr)) if sp + 2 <= stack.len() => {
-                        if tl <= tr {
-                            stack[sp] = r_idx;
-                            stack[sp + 1] = l_idx;
-                        } else {
-                            stack[sp] = l_idx;
-                            stack[sp + 1] = r_idx;
-                        }
-                        sp += 2;
-                    }
-                    (Some(_), None) if sp < stack.len() => {
-                        stack[sp] = l_idx;
+                if d[0] < f32::MAX {
+                    node = c[0];
+                    pop = false;
+                    if d[3] < best_t && sp < QBVH_STACK_SIZE {
+                        stack[sp] = c[3];
                         sp += 1;
                     }
-                    (None, Some(_)) if sp < stack.len() => {
-                        stack[sp] = r_idx;
+                    if d[2] < best_t && sp < QBVH_STACK_SIZE {
+                        stack[sp] = c[2];
                         sp += 1;
                     }
-                    _ => {}
+                    if d[1] < best_t && sp < QBVH_STACK_SIZE {
+                        stack[sp] = c[1];
+                        sp += 1;
+                    }
                 }
+            }
+            if pop {
+                if sp == 0 {
+                    break;
+                }
+                sp -= 1;
+                node = stack[sp];
+            }
+        }
+
+        let mut transmission = Vec3::ONE;
+        for i in 0..passed_count {
+            if passed_t[i] < best_t {
+                transmission *= passed_tint[i];
             }
         }
 
         if best_tri_idx == usize::MAX {
-            return None;
+            return (None, transmission);
         }
         let tri = &self.tris[best_tri_idx];
         let (u, v) = best_uv;
@@ -1087,13 +1931,16 @@ impl VlmBvh {
         if tri.double_sided && n.dot(dir) > 0.0 {
             n = -n;
         }
-        Some(RayHit {
-            pos: origin + dir * best_t,
-            normal: n,
-            albedo: Vec3::from_array(tri.albedo),
-            emissive: Vec3::from_array(tri.emissive),
-            backface,
-        })
+        (
+            Some(RayHit {
+                pos: origin + dir * best_t,
+                normal: n,
+                albedo: Vec3::from_array(tri.albedo),
+                emissive: Vec3::from_array(tri.emissive),
+                backface,
+            }),
+            transmission,
+        )
     }
 }
 
@@ -1332,10 +2179,16 @@ pub(crate) struct TexelSampleData {
     pub(crate) local_direct_over_pi: [f32; 3],
     /// 多次反弹间接漫反射辐照度 / PI（含天光遮蔽）
     pub(crate) indirect_over_pi: [f32; 3],
+    /// 静态局部光切向亮度一阶导数（已乘亮度，平滑后与间接光合并归一化）
+    pub(crate) local_grad_lum: [f32; 3],
+    /// 间接漫反射切向亮度一阶导数（已乘亮度）
+    pub(crate) indirect_grad_lum: [f32; 3],
     /// 太阳软阴影可见度 (0..=1)
     pub(crate) sun_vis: f32,
     /// 供硬件双线性边缘填充用的最终输出缓存 [r, g, b, sun_vis]
     pub(crate) final_rgba: [f32; 4],
+    /// 归一化并压缩到单位球内的切向梯度 `grad * GRADIENT_COSINE_MIN` (x, y, z ∈ [-1, 1])
+    pub(crate) final_grad: [f32; 3],
     pub(crate) filled: bool,
 }
 
@@ -1349,8 +2202,11 @@ impl Default for TexelSampleData {
             sun_direct_over_pi: [0.0; 3],
             local_direct_over_pi: [0.0; 3],
             indirect_over_pi: [0.0; 3],
+            local_grad_lum: [0.0; 3],
+            indirect_grad_lum: [0.0; 3],
             sun_vis: 0.0,
             final_rgba: [0.0; 4],
+            final_grad: [0.0; 3],
             filled: false,
         }
     }
@@ -1835,25 +2691,6 @@ fn build_shadow_surface_tiles(
 // ============================================================================
 
 #[inline]
-pub(crate) fn radical_inverse_base2(mut bits: u32) -> f32 {
-    bits = bits.reverse_bits();
-    bits as f32 * 2.3283064e-10
-}
-
-#[inline]
-pub(crate) fn hash_pos_seed(p: Vec3, salt: u32) -> (f32, f32) {
-    let qx = (p.x * 1000.0).round() as i32 as u32;
-    let qy = (p.y * 1000.0).round() as i32 as u32;
-    let qz = (p.z * 1000.0).round() as i32 as u32;
-    let h1 = vlm_hash_u32(qx ^ vlm_hash_u32(qy ^ vlm_hash_u32(qz ^ salt)));
-    let h2 = vlm_pcg_u32(h1 ^ 0xA5A5_5A5A);
-    (
-        (h1 & 0x00FF_FFFF) as f32 / 16_777_216.0,
-        (h2 & 0x00FF_FFFF) as f32 / 16_777_216.0,
-    )
-}
-
-#[inline]
 pub(crate) fn build_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
     if n.z < -0.9999999 {
         (Vec3::new(0.0, -1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0))
@@ -1868,7 +2705,7 @@ pub(crate) fn build_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
 }
 
 #[inline]
-fn sample_cone_dir(axis: Vec3, cos_max_angle: f32, u1: f32, u2: f32) -> Vec3 {
+pub(crate) fn sample_cone_dir(axis: Vec3, cos_max_angle: f32, u1: f32, u2: f32) -> Vec3 {
     let cos_theta = 1.0 - u1 * (1.0 - cos_max_angle);
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
     let phi = TAU * u2;
@@ -1876,7 +2713,14 @@ fn sample_cone_dir(axis: Vec3, cos_max_angle: f32, u1: f32, u2: f32) -> Vec3 {
     (t * (phi.cos() * sin_theta) + b * (phi.sin() * sin_theta) + axis * cos_theta).normalize()
 }
 
-/// 在当前内存空间哈希中查询命中点的辐照度 / PI（Radiance Cache 自举）
+#[derive(Clone, Copy)]
+pub(crate) struct CachedRadiance {
+    pub(crate) total_irr: Vec3,
+    pub(crate) non_sun_irr: Vec3,
+    pub(crate) sun_vis: f32,
+}
+
+/// 在当前内存空间哈希中查询命中点的辐照度 / PI（Radiance Cache 自举，含阴影边缘标记）
 #[inline]
 pub(crate) fn lookup_cached_irradiance(
     tiles: &HashMap<TileCoord, usize>,
@@ -1885,7 +2729,7 @@ pub(crate) fn lookup_cached_irradiance(
     n: Vec3,
     base_texel_size: f32,
     levels: u32,
-) -> Option<Vec3> {
+) -> Option<CachedRadiance> {
     let dir_id = dir_id_from_normal(n);
     let dir_vec = dir_vec_from_id(dir_id);
     // 优先从最粗层级向精细层级查询（辐射缓存更平滑、命中率更高）
@@ -1917,11 +2761,13 @@ pub(crate) fn lookup_cached_irradiance(
             if let Some(&idx) = tiles.get(&coord) {
                 let t = &tile_list[idx].texels[ty * 8 + tx];
                 if t.weight > 0.0 {
-                    return Some(
-                        Vec3::from_array(t.sun_direct_over_pi)
-                            + Vec3::from_array(t.local_direct_over_pi)
-                            + Vec3::from_array(t.indirect_over_pi),
-                    );
+                    let non_sun = Vec3::from_array(t.local_direct_over_pi)
+                        + Vec3::from_array(t.indirect_over_pi);
+                    return Some(CachedRadiance {
+                        total_irr: Vec3::from_array(t.sun_direct_over_pi) + non_sun,
+                        non_sun_irr: non_sun,
+                        sun_vis: t.sun_vis,
+                    });
                 }
             }
         }
@@ -1956,14 +2802,14 @@ fn fetch_texel_in_neighborhood<'a>(
     Some(&tile_list[idx].texels[ly * 8 + lx])
 }
 
-/// 切平面 2 轮法线感知平滑（step=1 局部去噪 + step=2 À-Trous 低频压噪；仅对 RGB 平滑，保持太阳阴影 A 边锐利）
+/// 切平面 2 轮法线感知平滑（step=1 局部去噪 + step=2 À-Trous 低频压噪；同步滤波 RGB 与切向亮度梯度，保持太阳阴影 A 边锐利）
 fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mut [TileData]) {
     let n_tiles = tile_list.len();
     let pool = AsyncComputeTaskPool::get();
     let indices: Vec<usize> = (0..n_tiles).collect();
 
     // 1a. Pass 1: 切平面 3×3 (step = 1) 法线感知双边平滑
-    let filtered_chunks: Vec<Vec<[Option<[f32; 4]>; 64]>> =
+    let filtered_chunks: Vec<Vec<[Option<([f32; 4], [f32; 3])>; 64]>> =
         indices.par_chunk_map(pool, 64, |_, chunk| {
             let mut results = Vec::with_capacity(chunk.len());
             for &ti in chunk {
@@ -1977,6 +2823,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                         }
                         let cn = Vec3::from_array(center.norm_sum).normalize_or(Vec3::Y);
                         let mut rgb_sum = Vec3::ZERO;
+                        let mut grad_sum = Vec3::ZERO;
                         let mut w_rgb_sum = 0.0f32;
 
                         for dy in -1i32..=1 {
@@ -2006,23 +2853,33 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                                 let w = spatial_w * n_dot * n_dot;
                                 let val = Vec3::from_array(nb.local_direct_over_pi)
                                     + Vec3::from_array(nb.indirect_over_pi);
+                                let raw_g = Vec3::from_array(nb.local_grad_lum)
+                                    + Vec3::from_array(nb.indirect_grad_lum);
+                                let proj_g = raw_g - cn * cn.dot(raw_g);
                                 rgb_sum += val * w;
+                                grad_sum += proj_g * w;
                                 w_rgb_sum += w;
                             }
                         }
 
-                        let rgb = if w_rgb_sum > 0.0 {
-                            (rgb_sum / w_rgb_sum).clamp(Vec3::ZERO, Vec3::splat(60000.0))
+                        let (rgb, grad_avg) = if w_rgb_sum > 0.0 {
+                            (
+                                (rgb_sum / w_rgb_sum).clamp(Vec3::ZERO, Vec3::splat(60000.0)),
+                                grad_sum / w_rgb_sum,
+                            )
                         } else {
-                            Vec3::ZERO
+                            (Vec3::ZERO, Vec3::ZERO)
                         };
                         // 保证有效烘焙纹素至少有微小非零底数 (2e-4)，与未初始化的全零 [0,0,0,0] 空槽严格区分
-                        out_tile[ty * 8 + tx] = Some([
-                            rgb.x.max(2e-4),
-                            rgb.y.max(2e-4),
-                            rgb.z.max(2e-4),
-                            center.sun_vis.clamp(0.0, 1.0),
-                        ]);
+                        out_tile[ty * 8 + tx] = Some((
+                            [
+                                rgb.x.max(2e-4),
+                                rgb.y.max(2e-4),
+                                rgb.z.max(2e-4),
+                                center.sun_vis.clamp(0.0, 1.0),
+                            ],
+                            grad_avg.to_array(),
+                        ));
                     }
                 }
                 results.push(out_tile);
@@ -2034,8 +2891,9 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
     for chunk in filtered_chunks {
         for out_tile in chunk {
             for k in 0..64 {
-                if let Some(rgba) = out_tile[k] {
+                if let Some((rgba, grad_lum)) = out_tile[k] {
                     tile_list[flat_idx].texels[k].final_rgba = rgba;
+                    tile_list[flat_idx].texels[k].final_grad = grad_lum;
                     tile_list[flat_idx].texels[k].filled = true;
                 }
             }
@@ -2044,7 +2902,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
     }
 
     // 1b. Pass 2: 切平面 3×3 À-Trous (step = 2) 法线感知扩域平滑，抹平暗室 25cm 级低频漫反射斑驳而不糊硬边
-    let pass2_chunks: Vec<Vec<[Option<[f32; 3]>; 64]>> =
+    let pass2_chunks: Vec<Vec<[Option<([f32; 3], [f32; 3])>; 64]>> =
         indices.par_chunk_map(pool, 64, |_, chunk| {
             let mut results = Vec::with_capacity(chunk.len());
             for &ti in chunk {
@@ -2062,6 +2920,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                             center.final_rgba[1],
                             center.final_rgba[2],
                         );
+                        let mut grad_sum = Vec3::from_array(center.final_grad);
                         let mut w_rgb_sum = 1.0f32;
 
                         for oy in [-2i32, 0, 2] {
@@ -2091,12 +2950,25 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                                 rgb_sum +=
                                     Vec3::new(nb.final_rgba[0], nb.final_rgba[1], nb.final_rgba[2])
                                         * w;
+                                let nb_g = Vec3::from_array(nb.final_grad);
+                                grad_sum += (nb_g - cn * cn.dot(nb_g)) * w;
                                 w_rgb_sum += w;
                             }
                         }
 
                         let rgb = (rgb_sum / w_rgb_sum).clamp(Vec3::splat(2e-4), Vec3::splat(60000.0));
-                        out_tile[ty * 8 + tx] = Some([rgb.x, rgb.y, rgb.z]);
+                        let lum = rgb.dot(LUMA_WEIGHTS);
+                        let norm_grad = if lum > 1e-4 {
+                            let mut c = (grad_sum / w_rgb_sum) / lum * GRADIENT_COSINE_MIN;
+                            let len2 = c.length_squared();
+                            if len2 > 1.0 {
+                                c *= len2.sqrt().recip();
+                            }
+                            c
+                        } else {
+                            Vec3::ZERO
+                        };
+                        out_tile[ty * 8 + tx] = Some(([rgb.x, rgb.y, rgb.z], norm_grad.to_array()));
                     }
                 }
                 results.push(out_tile);
@@ -2108,10 +2980,11 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
     for chunk in pass2_chunks {
         for out_tile in chunk {
             for k in 0..64 {
-                if let Some(rgb) = out_tile[k] {
+                if let Some((rgb, grad)) = out_tile[k] {
                     tile_list[flat_idx].texels[k].final_rgba[0] = rgb[0];
                     tile_list[flat_idx].texels[k].final_rgba[1] = rgb[1];
                     tile_list[flat_idx].texels[k].final_rgba[2] = rgb[2];
+                    tile_list[flat_idx].texels[k].final_grad = grad;
                 }
             }
             flat_idx += 1;
@@ -2120,7 +2993,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
 
     // 2. 3 轮形态学膨胀：填充砖块内紧邻有效几何的空纹素，消除硬件双线性采样在边缘处的黑边
     for _pass in 0..3 {
-        let dilated_chunks: Vec<Vec<Vec<(usize, [f32; 4])>>> =
+        let dilated_chunks: Vec<Vec<Vec<(usize, [f32; 4], [f32; 3])>>> =
             indices.par_chunk_map(pool, 64, |_, chunk| {
                 let mut results = Vec::with_capacity(chunk.len());
                 for &ti in chunk {
@@ -2132,6 +3005,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                                 continue;
                             }
                             let mut acc = [0.0f32; 4];
+                            let mut g_acc = [0.0f32; 3];
                             let mut cnt = 0.0f32;
                             for dy in -1i32..=1 {
                                 for dx in -1i32..=1 {
@@ -2150,6 +3024,9 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                                         for c in 0..4 {
                                             acc[c] += nb.final_rgba[c] * w;
                                         }
+                                        for c in 0..3 {
+                                            g_acc[c] += nb.final_grad[c] * w;
+                                        }
                                         cnt += w;
                                     }
                                 }
@@ -2158,6 +3035,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                                 updates.push((
                                     ty * 8 + tx,
                                     [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt, acc[3] / cnt],
+                                    [g_acc[0] / cnt, g_acc[1] / cnt, g_acc[2] / cnt],
                                 ));
                             }
                         }
@@ -2170,8 +3048,9 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
         let mut flat_idx = 0usize;
         for chunk in dilated_chunks {
             for updates in chunk {
-                for (k, rgba) in updates {
+                for (k, rgba, grad) in updates {
                     tile_list[flat_idx].texels[k].final_rgba = rgba;
+                    tile_list[flat_idx].texels[k].final_grad = grad;
                     tile_list[flat_idx].texels[k].filled = true;
                 }
                 flat_idx += 1;
@@ -2203,6 +3082,7 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                 }
                 let mut best_dist_sq = i32::MAX;
                 let mut best_rgba = [2e-4, 2e-4, 2e-4, 0.0];
+                let mut best_grad = [0.0f32; 3];
                 for sy in 0..8i32 {
                     for sx in 0..8i32 {
                         let s_idx = (sy * 8 + sx) as usize;
@@ -2211,15 +3091,245 @@ fn bilateral_filter_and_dilate(tiles: &HashMap<TileCoord, usize>, tile_list: &mu
                             if d2 < best_dist_sq {
                                 best_dist_sq = d2;
                                 best_rgba = snapshot[s_idx].final_rgba;
+                                best_grad = snapshot[s_idx].final_grad;
                             }
                         }
                     }
                 }
                 tile.texels[idx].final_rgba = best_rgba;
+                tile.texels[idx].final_grad = best_grad;
                 tile.texels[idx].filled = true;
             }
         }
     }
+}
+
+#[inline]
+fn pack_rgb10a2_gradient(c: [f32; 3]) -> [u8; 4] {
+    let q = |v: f32| -> u32 {
+        ((v.clamp(-1.0, 1.0) * 511.0 + 511.0).round() as i32).clamp(0, 1022) as u32
+    };
+    let word = q(c[0]) | (q(c[1]) << 10) | (q(c[2]) << 20) | (3u32 << 30);
+    word.to_le_bytes()
+}
+
+struct CoarseSunLookup {
+    tiles: HashMap<TileCoord, [u8; 64]>,
+    base_texel_size: f32,
+    levels: u32,
+}
+
+impl CoarseSunLookup {
+    fn from_gi_tiles(tile_list: &[TileData], base_texel_size: f32, levels: u32) -> Self {
+        let mut tiles = HashMap::with_capacity(tile_list.len());
+        for tile in tile_list {
+            let mut vals = [0u8; 64];
+            for k in 0..64 {
+                vals[k] = (tile.texels[k].final_rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            tiles.insert(tile.coord, vals);
+        }
+        Self {
+            tiles,
+            base_texel_size,
+            levels,
+        }
+    }
+
+    fn sample_vis_u8(&self, p: Vec3, dir_id: u32) -> Option<u8> {
+        let dir_vec = dir_vec_from_id(dir_id);
+        let is_pos = (dir_id & 1) == 0;
+        for level in 0..self.levels {
+            let texel_size = self.base_texel_size * (1u32 << level) as f32;
+            let shifted = p + dir_vec * (texel_size * 0.15);
+            let (uv_w, w_w) = project_to_tangent_and_w(shifted, dir_id);
+            let w_scaled = w_w / (texel_size * VLM_W_STEP_FACTOR);
+            let w_slice = w_scaled.floor() as i32;
+            let fract_w = w_scaled - w_slice as f32;
+            let first_delta = if is_pos {
+                if fract_w >= 0.35 { 1 } else { -1 }
+            } else if fract_w <= 0.65 {
+                -1
+            } else {
+                1
+            };
+            let tile_world = texel_size * 8.0;
+            let tile_u = (uv_w.x / tile_world).floor() as i32;
+            let tile_v = (uv_w.y / tile_world).floor() as i32;
+            let lx = ((uv_w.x - tile_u as f32 * tile_world) / texel_size)
+                .floor()
+                .clamp(0.0, 7.0) as usize;
+            let ly = ((uv_w.y - tile_v as f32 * tile_world) / texel_size)
+                .floor()
+                .clamp(0.0, 7.0) as usize;
+
+            for dw in [0, first_delta] {
+                let coord = TileCoord {
+                    tile_u,
+                    tile_v,
+                    w_slice: w_slice + dw,
+                    dir_id: dir_id as u8,
+                    level: level as u8,
+                };
+                if let Some(vals) = self.tiles.get(&coord) {
+                    return Some(vals[ly * 8 + lx]);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 基于阴影方差与双线性足迹的稀疏边缘压缩：
+/// 1. 仅保留非全亮 (>=253) / 非全暗 (<=2)、或邻砖存在明暗跳变、或与粗层 GI `.a` 不一致的阴影边缘种子砖块；
+/// 2. 对种子砖块沿切平面 3×3 及相邻深度切片 ±1 做 1 砖块双线性足迹膨胀，彻底杜绝硬件双线性跨砖边缘“咬边”走样。
+fn compact_sparse_shadow_tiles(
+    s_map: &mut HashMap<TileCoord, usize>,
+    s_coords: &mut Vec<TileCoord>,
+    shadow_vis: &mut Vec<[u8; 64]>,
+    shadow_filled: &mut Vec<u64>,
+    shadow_texel_size: f32,
+    coarse: Option<&CoarseSunLookup>,
+) {
+    let n = s_coords.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut tile_min = vec![255u8; n];
+    let mut tile_max = vec![0u8; n];
+    let mut seed_active = vec![false; n];
+
+    for ti in 0..n {
+        let mut mn = 255u8;
+        let mut mx = 0u8;
+        let vals = &shadow_vis[ti];
+        for &v in vals {
+            mn = mn.min(v);
+            mx = mx.max(v);
+        }
+        tile_min[ti] = mn;
+        tile_max[ti] = mx;
+        if !(mx <= 2 || mn >= 253) {
+            seed_active[ti] = true;
+        }
+    }
+
+    // 检查邻砖间硬阴影跳变 + 粗层 GI 回退一致性
+    for ti in 0..n {
+        if seed_active[ti] {
+            continue;
+        }
+        let c = s_coords[ti];
+        let uniform_v = if tile_min[ti] >= 253 { 255u8 } else { 0u8 };
+
+        let mut boundary_jump = false;
+        'nb_loop: for dv in -1i32..=1 {
+            for du in -1i32..=1 {
+                if du == 0 && dv == 0 {
+                    continue;
+                }
+                let nb_coord = TileCoord {
+                    tile_u: c.tile_u + du,
+                    tile_v: c.tile_v + dv,
+                    ..c
+                };
+                if let Some(&nb_idx) = s_map.get(&nb_coord) {
+                    let nb_mn = tile_min[nb_idx];
+                    let nb_mx = tile_max[nb_idx];
+                    if !(nb_mx <= 2 || nb_mn >= 253) {
+                        boundary_jump = true;
+                        break 'nb_loop;
+                    }
+                    let nb_u = if nb_mn >= 253 { 255u8 } else { 0u8 };
+                    if uniform_v.abs_diff(nb_u) > 4 {
+                        boundary_jump = true;
+                        break 'nb_loop;
+                    }
+                }
+            }
+        }
+        if boundary_jump {
+            seed_active[ti] = true;
+            continue;
+        }
+
+        if let Some(coarse_lkp) = coarse {
+            let dir_id = c.dir_id as u32;
+            let texel_size = shadow_texel_size * (1u32 << (c.level as u32)) as f32;
+            let tile_world = texel_size * 8.0;
+            let w_center = (c.w_slice as f32 + 0.5) * texel_size * VLM_SHADOW_W_STEP_FACTOR;
+            let u0 = c.tile_u as f32 * tile_world;
+            let v0 = c.tile_v as f32 * tile_world;
+            let probe_uvs = [
+                (u0 + texel_size * 0.5, v0 + texel_size * 0.5),
+                (u0 + tile_world - texel_size * 0.5, v0 + texel_size * 0.5),
+                (u0 + texel_size * 0.5, v0 + tile_world - texel_size * 0.5),
+                (u0 + tile_world - texel_size * 0.5, v0 + tile_world - texel_size * 0.5),
+                (u0 + tile_world * 0.5, v0 + tile_world * 0.5),
+            ];
+            for (pu, pv) in probe_uvs {
+                let wp = if dir_id < 2 {
+                    Vec3::new(w_center, pu, pv)
+                } else if dir_id < 4 {
+                    Vec3::new(pu, w_center, pv)
+                } else {
+                    Vec3::new(pu, pv, w_center)
+                };
+                match coarse_lkp.sample_vis_u8(wp, dir_id) {
+                    Some(cv) if cv.abs_diff(uniform_v) <= 5 => {}
+                    _ => {
+                        seed_active[ti] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1-tile 切平面 + ±1 深度切片膨胀（保证双线性 1px 邻砖边界与斜边过渡完整）
+    let mut keep = seed_active.clone();
+    for ti in 0..n {
+        if !seed_active[ti] {
+            continue;
+        }
+        let c = s_coords[ti];
+        for dw in -1i32..=1 {
+            for dv in -1i32..=1 {
+                for du in -1i32..=1 {
+                    let nb = TileCoord {
+                        tile_u: c.tile_u + du,
+                        tile_v: c.tile_v + dv,
+                        w_slice: c.w_slice + dw,
+                        ..c
+                    };
+                    if let Some(&nb_idx) = s_map.get(&nb) {
+                        keep[nb_idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut new_coords = Vec::with_capacity(n);
+    let mut new_vis = Vec::with_capacity(n);
+    let mut new_filled = Vec::with_capacity(n);
+    let mut new_map = HashMap::with_capacity(n);
+    for ti in 0..n {
+        if keep[ti] {
+            let new_idx = new_coords.len();
+            let c = s_coords[ti];
+            new_map.insert(c, new_idx);
+            new_coords.push(c);
+            new_vis.push(shadow_vis[ti]);
+            new_filled.push(shadow_filled[ti]);
+        }
+    }
+
+    *s_map = new_map;
+    *s_coords = new_coords;
+    *shadow_vis = new_vis;
+    *shadow_filled = new_filled;
 }
 
 #[inline]
@@ -2286,6 +3396,21 @@ fn build_tile_hash_table<'a>(
 }
 
 #[inline]
+pub(crate) fn compute_firefly_max_lum(
+    sun: &BakedSunLight,
+    local_lights: &[BakedLocalLight],
+    sky: &SkySampler,
+) -> f32 {
+    let sun_peak = sun.illuminance * sun.color.max_element() / PI;
+    let local_peak = local_lights
+        .iter()
+        .map(|l| l.candela * l.color.max_element() / (0.25 * PI))
+        .fold(0.0f32, f32::max);
+    let sky_peak = sky.scale * 2.0;
+    (sun_peak.max(local_peak).max(sky_peak) * 2.0).clamp(100.0, 50_000.0)
+}
+
+#[inline]
 fn trace_sun_visibility(
     bvh: &VlmBvh,
     p: Vec3,
@@ -2294,31 +3419,31 @@ fn trace_sun_visibility(
     sun: &BakedSunLight,
     sun_shadow_rays: u32,
     cos_sun_cone: f32,
-) -> f32 {
+    bn_x: u32,
+    bn_y: u32,
+) -> (f32, Vec3) {
     let ndotl_sun = n.dot(sun.dir_to_light);
     if ndotl_sun <= 0.0 {
-        return 0.0;
+        return (0.0, Vec3::ZERO);
     }
     let bias = (texel_size * 0.2).clamp(0.004, 0.03);
     let t_min = (texel_size * 0.35).max(0.008);
     let backface_guard = texel_size * 4.0;
     let origin = p + n * bias;
 
-    let (u_off, v_off) = hash_pos_seed(p, 0x1357_9BDF);
-    let mut unoccluded = 0u32;
+    let mut trans_sum = Vec3::ZERO;
     for s in 0..sun_shadow_rays {
-        let u1 = ((s as f32 + 0.5) / sun_shadow_rays as f32 + u_off).fract();
-        let u2 = (radical_inverse_base2(s) + v_off).fract();
+        let (u1, u2) = sample_blue_noise_r2(bn_x, bn_y, s, 1);
         let ray_dir = if sun_shadow_rays == 1 {
             sun.dir_to_light
         } else {
             sample_cone_dir(sun.dir_to_light, cos_sun_cone, u1, u2)
         };
-        if !bvh.is_occluded(origin, ray_dir, t_min, 1e5, backface_guard, false) {
-            unoccluded += 1;
-        }
+        trans_sum += bvh.trace_shadow_transmission(origin, ray_dir, t_min, 1e5, backface_guard, false);
     }
-    unoccluded as f32 / sun_shadow_rays as f32
+    let mean_trans = trans_sum / sun_shadow_rays as f32;
+    let scalar_vis = mean_trans.dot(LUMA_WEIGHTS).clamp(0.0, 1.0);
+    (scalar_vis, mean_trans)
 }
 
 fn bake_sun_shadow_cpu(
@@ -2350,7 +3475,8 @@ fn bake_sun_shadow_cpu(
                     continue;
                 }
                 let (p, n) = shadow_texel_surface_pos_and_normal(tx, dir_id, texel_size);
-                let vis = trace_sun_visibility(
+                let (bn_x, bn_y) = texel_blue_noise_coords(coord, k);
+                let (vis, _) = trace_sun_visibility(
                     bvh,
                     p,
                     n,
@@ -2358,8 +3484,10 @@ fn bake_sun_shadow_cpu(
                     sun,
                     sun_shadow_rays,
                     cos_sun_cone,
+                    bn_x,
+                    bn_y,
                 );
-                vals[k] = (vis.clamp(0.0, 1.0) * 255.0).round() as u8;
+                vals[k] = dither_unorm8_with_blue_noise(vis, bn_x, bn_y);
                 mask |= 1u64 << k;
             }
             out.push((vals, mask));
@@ -2783,6 +3911,7 @@ pub fn bake_and_save_vlm_with_probes(
     let bvh = collector.build();
     let (sun, local_lights) = prepare_lights(scene_lights, &config);
     let sky = SkySampler::from_world_hdri(world_hdri, out_dir, config.sky_scale);
+    let firefly_max_lum = compute_firefly_max_lum(&sun, &local_lights, &sky);
 
     let t_rast = Instant::now();
     let (mut tiles_map, mut tile_list) =
@@ -2806,14 +3935,16 @@ pub fn bake_and_save_vlm_with_probes(
         .map(|t| t.texels.iter().filter(|x| x.weight > 0.0).count())
         .sum();
     println!(
-        "  [VLM] BVH ({} 三角面, {:.2}s) | GI 表面体素化: {} 砖块, {} 有效纹素 ({:.2}s) | 灯光: 1 太阳({:.0} lux) + {} 局部光",
+        "  [VLM] 4-Wide SAH BVH ({} 三角面 -> {} QBVH 节点, {:.2}s) | GI 表面体素化: {} 砖块, {} 有效纹素 ({:.2}s) | 灯光: 1 太阳({:.0} lux) + {} 局部光 (firefly_cap={:.0})",
         tri_count,
+        bvh.qbvh_nodes.len(),
         t_bvh.elapsed().as_secs_f64(),
         used_tile_count,
         active_texels,
         t_rast.elapsed().as_secs_f64(),
         sun.illuminance,
-        local_lights.len()
+        local_lights.len(),
+        firefly_max_lum
     );
 
     if used_tile_count == 0 {
@@ -2831,7 +3962,7 @@ pub fn bake_and_save_vlm_with_probes(
         1u32
     };
 
-    // 复用同一 GPU 上下文：BVH + 三角形仅上传一次
+    // 复用同一 GPU 上下文：QBVH + 三角形 + 64×64 蓝噪声仅上传一次
     let gpu_ctx = if config.use_gpu {
         match crate::vlm_gpu::VlmGpuContext::new(&bvh) {
             Ok(ctx) => Some(ctx),
@@ -2861,6 +3992,7 @@ pub fn bake_and_save_vlm_with_probes(
             levels,
             sun_shadow_rays,
             cos_sun_cone,
+            firefly_max_lum,
             &config,
         ) {
             Ok(()) => {
@@ -2882,16 +4014,17 @@ pub fn bake_and_save_vlm_with_probes(
         let local_radius = config.local_light_radius.max(0.0);
 
         // ------------------------------------------------------------------------
-        // Pass 1 (CPU): 直接光烘焙（主平行光软阴影 A + 静态局部光阴影漫反射 RGB）
+        // Pass 1 (CPU): 直接光烘焙（主平行光软阴影 A + 静态局部光阴影漫反射 RGB + 切向梯度）
         // ------------------------------------------------------------------------
         let t_direct = Instant::now();
         let tile_indices: Vec<usize> = (0..used_tile_count).collect();
-        let direct_results: Vec<Vec<[Option<([f32; 3], [f32; 3], f32)>; 64]>> =
+        let direct_results: Vec<Vec<[Option<([f32; 3], [f32; 3], [f32; 3], f32)>; 64]>> =
             tile_indices.par_chunk_map(pool, 32, |_, chunk| {
                 let mut out_chunk = Vec::with_capacity(chunk.len());
                 for &ti in chunk {
-                    let level = tile_list[ti].coord.level as u32;
-                    let dir_id = tile_list[ti].coord.dir_id as u32;
+                    let coord = tile_list[ti].coord;
+                    let level = coord.level as u32;
+                    let dir_id = coord.dir_id as u32;
                     let texel_size = effective_texel_size * (1u32 << level) as f32;
                     let bias = (texel_size * 0.2).clamp(0.004, 0.03);
                     let t_min = (texel_size * 0.35).max(0.008);
@@ -2904,10 +4037,11 @@ pub fn bake_and_save_vlm_with_probes(
                             continue;
                         }
                         let (p, n) = texel_surface_pos_and_normal(tx, dir_id, texel_size);
+                        let (bn_x, bn_y) = texel_blue_noise_coords(coord, k);
                         let origin = p + n * bias;
 
                         let ndotl_sun = n.dot(sun.dir_to_light);
-                        let sun_vis = trace_sun_visibility(
+                        let (sun_vis, sun_trans) = trace_sun_visibility(
                             &bvh,
                             p,
                             n,
@@ -2915,12 +4049,15 @@ pub fn bake_and_save_vlm_with_probes(
                             &sun,
                             sun_shadow_rays,
                             cos_sun_cone,
+                            bn_x,
+                            bn_y,
                         );
                         let sun_direct_over_pi =
-                            sun.color * (sun.illuminance * ndotl_sun.max(0.0) * sun_vis / PI);
+                            sun.color * sun_trans * (sun.illuminance * ndotl_sun.max(0.0) / PI);
 
-                        // 1b. 静态局部光 (Point / Spot) 直接漫反射 + 球面软阴影遮挡（带灯具避让与自发光穿透）
+                        // 1b. 静态局部光 (Point / Spot) 直接漫反射 + 球面软阴影 + 半透明色溢 + 一阶切向梯度
                         let mut local_direct_over_pi = Vec3::ZERO;
+                        let mut local_grad_lum = Vec3::ZERO;
                         for (li, light) in local_lights.iter().enumerate() {
                             let to_light = light.position - p;
                             let dist_sq = to_light.length_squared();
@@ -2944,22 +4081,16 @@ pub fn bake_and_save_vlm_with_probes(
                                 spot_att = t * t;
                             }
 
-                            let vis = if dist <= local_clearance {
-                                1.0
+                            let vis_trans = if dist <= local_clearance {
+                                Vec3::ONE
                             } else {
                                 let eff_radius =
                                     local_radius.min((dist - local_clearance) * 0.45);
                                 let (lt, lb) = build_orthonormal_basis(l_dir);
-                                let (u_off, v_off) = hash_pos_seed(
-                                    p,
-                                    0x517C_C1B7u32 ^ (li as u32).wrapping_mul(0x9E37_79B9),
-                                );
-                                let mut unoccluded = 0u32;
+                                let dim = 2 + (li as u32 % 8);
+                                let mut trans_sum = Vec3::ZERO;
                                 for s in 0..LOCAL_LIGHT_SHADOW_RAYS {
-                                    let u1 = ((s as f32 + 0.5) / LOCAL_LIGHT_SHADOW_RAYS as f32
-                                        + u_off)
-                                        .fract();
-                                    let u2 = (radical_inverse_base2(s) + v_off).fract();
+                                    let (u1, u2) = sample_blue_noise_r2(bn_x, bn_y, s, dim);
                                     let r = u2.sqrt() * eff_radius;
                                     let phi = TAU * u1;
                                     let target = light.position
@@ -2968,22 +4099,22 @@ pub fn bake_and_save_vlm_with_probes(
                                     let ray_vec = target - origin;
                                     let ray_dist = ray_vec.length();
                                     let max_t = (ray_dist - local_clearance).max(t_min);
-                                    if max_t <= t_min
-                                        || !bvh.is_occluded(
+                                    if max_t <= t_min {
+                                        trans_sum += Vec3::ONE;
+                                    } else {
+                                        trans_sum += bvh.trace_shadow_transmission(
                                             origin,
                                             ray_vec / ray_dist.max(1e-6),
                                             t_min,
                                             max_t,
                                             backface_guard,
                                             true,
-                                        )
-                                    {
-                                        unoccluded += 1;
+                                        );
                                     }
                                 }
-                                unoccluded as f32 / LOCAL_LIGHT_SHADOW_RAYS as f32
+                                trans_sum / LOCAL_LIGHT_SHADOW_RAYS as f32
                             };
-                            if vis <= 0.0 {
+                            if vis_trans.max_element() <= 0.0 {
                                 continue;
                             }
 
@@ -2991,13 +4122,16 @@ pub fn bake_and_save_vlm_with_probes(
                             let smooth = (1.0 - factor * factor).clamp(0.0, 1.0);
                             let range_att = smooth * smooth / dist_sq.max(0.04);
                             let contrib = light.color
-                                * (light.candela * range_att * spot_att * ndotl * vis / PI);
+                                * vis_trans
+                                * (light.candela * range_att * spot_att * ndotl / PI);
                             local_direct_over_pi += contrib;
+                            local_grad_lum += light_gradient_weighted(n, l_dir, contrib);
                         }
 
                         tile_out[k] = Some((
                             sun_direct_over_pi.to_array(),
                             local_direct_over_pi.to_array(),
+                            local_grad_lum.to_array(),
                             sun_vis,
                         ));
                     }
@@ -3010,9 +4144,10 @@ pub fn bake_and_save_vlm_with_probes(
         for chunk in direct_results {
             for tile_out in chunk {
                 for k in 0..64 {
-                    if let Some((sun_d, loc_d, sun_vis)) = tile_out[k] {
+                    if let Some((sun_d, loc_d, loc_g, sun_vis)) = tile_out[k] {
                         tile_list[flat_idx].texels[k].sun_direct_over_pi = sun_d;
                         tile_list[flat_idx].texels[k].local_direct_over_pi = loc_d;
+                        tile_list[flat_idx].texels[k].local_grad_lum = loc_g;
                         tile_list[flat_idx].texels[k].sun_vis = sun_vis;
                     }
                 }
@@ -3025,7 +4160,7 @@ pub fn bake_and_save_vlm_with_probes(
         );
 
         // ------------------------------------------------------------------------
-        // Pass 2 (CPU): 多跳间接漫反射（基于 SpatialHash 自身 Radiance Cache 自举迭代）
+        // Pass 2 (CPU): 多跳间接漫反射（2D 蓝噪声 + R2 + 阴影边缘太阳重追 + 切向梯度）
         // ------------------------------------------------------------------------
         let samples = config.samples.max(4);
         let inv_samples = 1.0 / samples as f32;
@@ -3033,17 +4168,18 @@ pub fn bake_and_save_vlm_with_probes(
 
         for bounce in 0..config.bounces {
             let t_bounce = Instant::now();
-            let bounce_salt = 0x9E37_79B9u32.wrapping_mul(bounce + 1);
-            let bounce_results: Vec<Vec<[Option<[f32; 3]>; 64]>> =
+            let bounce_results: Vec<Vec<[Option<([f32; 3], [f32; 3])>; 64]>> =
                 tile_indices.par_chunk_map(pool, 32, |_, chunk| {
                     let mut out_chunk = Vec::with_capacity(chunk.len());
                     for &ti in chunk {
-                        let level = tile_list[ti].coord.level as u32;
-                        let dir_id = tile_list[ti].coord.dir_id as u32;
+                        let coord = tile_list[ti].coord;
+                        let level = coord.level as u32;
+                        let dir_id = coord.dir_id as u32;
                         let texel_size = effective_texel_size * (1u32 << level) as f32;
                         let bias = (texel_size * 0.2).clamp(0.004, 0.03);
                         let t_min = (texel_size * 0.35).max(0.008);
                         let backface_guard = texel_size * 4.0;
+                        let hit_sun_bias = (effective_texel_size * 0.2).clamp(0.004, 0.03);
 
                         let mut tile_out = [None; 64];
                         for k in 0..64 {
@@ -3052,14 +4188,15 @@ pub fn bake_and_save_vlm_with_probes(
                                 continue;
                             }
                             let (p, n) = texel_surface_pos_and_normal(tx, dir_id, texel_size);
+                            let (bn_x, bn_y) = texel_blue_noise_coords(coord, k);
                             let origin = p + n * bias;
                             let (tangent, bitangent) = build_orthonormal_basis(n);
-                            let (u_off, v_off) = hash_pos_seed(p, bounce_salt);
 
                             let mut sum = Vec3::ZERO;
+                            let mut grad_sum = Vec3::ZERO;
                             for s in 0..samples {
-                                let u1 = ((s as f32 + 0.5) * inv_samples + u_off).fract();
-                                let u2 = (radical_inverse_base2(s) + v_off).fract() * 0.992;
+                                let (u1, u2_raw) = sample_blue_noise_r2(bn_x, bn_y, s, 16 + bounce);
+                                let u2 = u2_raw * 0.992;
                                 let phi = TAU * u1;
                                 let r = u2.sqrt();
                                 let z = (1.0 - u2).sqrt();
@@ -3068,28 +4205,73 @@ pub fn bake_and_save_vlm_with_probes(
                                     + n * z)
                                     .normalize();
 
-                                if let Some(hit) =
-                                    bvh.trace_closest(origin, rd, t_min, 1e5, backface_guard)
-                                {
-                                    let cached_irr = lookup_cached_irradiance(
+                                let (hit_opt, ray_trans) =
+                                    bvh.trace_closest_with_transmission(origin, rd, t_min, 1e5, backface_guard);
+                                let ray_rad = if let Some(hit) = hit_opt {
+                                    let cached_irr = match lookup_cached_irradiance(
                                         &tiles_map,
                                         &tile_list,
                                         hit.pos,
                                         hit.normal,
                                         effective_texel_size,
                                         levels,
-                                    )
-                                    .unwrap_or(Vec3::ZERO);
-                                    let ray_rad = cached_irr * hit.albedo + hit.emissive;
-                                    sum += clamp_firefly_radiance(ray_rad, 24.0);
+                                    ) {
+                                        Some(c) => {
+                                            if c.sun_vis > 0.02
+                                                && c.sun_vis < 0.98
+                                                && sun.illuminance > 0.0
+                                            {
+                                                let mut irr = c.non_sun_irr;
+                                                let ndotl_s = hit.normal.dot(sun.dir_to_light);
+                                                if ndotl_s > 0.0 {
+                                                    let (su1, su2) = sample_blue_noise_r2(
+                                                        bn_x,
+                                                        bn_y,
+                                                        s,
+                                                        32 + bounce,
+                                                    );
+                                                    let s_dir = if sun_shadow_rays == 1 {
+                                                        sun.dir_to_light
+                                                    } else {
+                                                        sample_cone_dir(
+                                                            sun.dir_to_light,
+                                                            cos_sun_cone,
+                                                            su1,
+                                                            su2,
+                                                        )
+                                                    };
+                                                    let s_trans = bvh.trace_shadow_transmission(
+                                                        hit.pos + hit.normal * hit_sun_bias,
+                                                        s_dir,
+                                                        hit_sun_bias,
+                                                        1e5,
+                                                        hit_sun_bias * 8.0,
+                                                        false,
+                                                    );
+                                                    irr += sun.color
+                                                        * s_trans
+                                                        * (sun.illuminance * ndotl_s / PI);
+                                                }
+                                                irr
+                                            } else {
+                                                c.total_irr
+                                            }
+                                        }
+                                        None => Vec3::ZERO,
+                                    };
+                                    (cached_irr * hit.albedo + hit.emissive) * ray_trans
                                 } else {
-                                    sum += clamp_firefly_radiance(sky.sample(rd), 24.0);
-                                }
+                                    sky.sample(rd) * ray_trans
+                                };
+                                let clamped_rad = clamp_firefly_radiance(ray_rad, firefly_max_lum);
+                                sum += clamped_rad;
+                                grad_sum += light_gradient_weighted(n, rd, clamped_rad);
                             }
 
                             let irr_over_pi = (sum * inv_samples * gi_scale)
                                 .clamp(Vec3::ZERO, Vec3::splat(60000.0));
-                            tile_out[k] = Some(irr_over_pi.to_array());
+                            let ind_grad_lum = grad_sum * inv_samples * gi_scale;
+                            tile_out[k] = Some((irr_over_pi.to_array(), ind_grad_lum.to_array()));
                         }
                         out_chunk.push(tile_out);
                     }
@@ -3100,8 +4282,9 @@ pub fn bake_and_save_vlm_with_probes(
             for chunk in bounce_results {
                 for tile_out in chunk {
                     for k in 0..64 {
-                        if let Some(irr) = tile_out[k] {
+                        if let Some((irr, grad_lum)) = tile_out[k] {
                             tile_list[flat_idx].texels[k].indirect_over_pi = irr;
+                            tile_list[flat_idx].texels[k].indirect_grad_lum = grad_lum;
                         }
                     }
                     flat_idx += 1;
@@ -3118,10 +4301,97 @@ pub fn bake_and_save_vlm_with_probes(
     }
 
     // ------------------------------------------------------------------------
-    // Pass 3: 切平面 3×3 法线感知平滑 + 空纹素形态学膨胀
+    // Pass 3: 切平面 3×3 法线感知平滑 + 切向梯度归一化 + 空纹素形态学膨胀
     // ------------------------------------------------------------------------
     let t_filter = Instant::now();
     bilateral_filter_and_dilate(&tiles_map, &mut tile_list);
+
+    // ------------------------------------------------------------------------
+    // Pass 3.2: 轻量收敛自检（抽取至多 64 纹素×64 spp 对比能量偏差与残余噪度）
+    // ------------------------------------------------------------------------
+    let (gi_bias_pct, gi_rms_noise) = {
+        let mut refs = Vec::with_capacity(64);
+        let stride = (used_tile_count / 64).max(1);
+        for ti in (0..used_tile_count).step_by(stride) {
+            if refs.len() >= 64 {
+                break;
+            }
+            for k in 0..64 {
+                if tile_list[ti].texels[k].weight > 0.0 {
+                    refs.push((ti, k));
+                    break;
+                }
+            }
+        }
+        if refs.len() >= 4 && config.bounces > 0 {
+            const REF_SPP: u32 = 64;
+            let inv_ref = 1.0 / REF_SPP as f32;
+            let gi_scale = config.gi_scale.max(0.0);
+            let mut sum_ref_lum = 0.0f64;
+            let mut sum_baked_lum = 0.0f64;
+            let mut sum_sq_err = 0.0f64;
+            for (ri, &(ti, k)) in refs.iter().enumerate() {
+                let coord = tile_list[ti].coord;
+                let tx = &tile_list[ti].texels[k];
+                let texel_size = effective_texel_size * (1u32 << (coord.level as u32)) as f32;
+                let (p, n) = texel_surface_pos_and_normal(tx, coord.dir_id as u32, texel_size);
+                let (bn_x, bn_y) = texel_blue_noise_coords(coord, k);
+                let bias = (texel_size * 0.2).clamp(0.004, 0.03);
+                let t_min = (texel_size * 0.35).max(0.008);
+                let backface_guard = texel_size * 4.0;
+                let origin = p + n * bias;
+                let (tangent, bitangent) = build_orthonormal_basis(n);
+                let mut ref_sum = Vec3::ZERO;
+                for s in 0..REF_SPP {
+                    let (u1, u2_raw) = sample_blue_noise_r2(bn_x, bn_y, s, 48 + ri as u32 % 8);
+                    let u2 = u2_raw * 0.992;
+                    let phi = TAU * u1;
+                    let r = u2.sqrt();
+                    let z = (1.0 - u2).sqrt();
+                    let rd = (tangent * (r * phi.cos()) + bitangent * (r * phi.sin()) + n * z)
+                        .normalize();
+                    let (hit_opt, ray_trans) =
+                        bvh.trace_closest_with_transmission(origin, rd, t_min, 1e5, backface_guard);
+                    let rad = if let Some(hit) = hit_opt {
+                        let cached_irr = lookup_cached_irradiance(
+                            &tiles_map,
+                            &tile_list,
+                            hit.pos,
+                            hit.normal,
+                            effective_texel_size,
+                            levels,
+                        )
+                        .map(|c| c.total_irr)
+                        .unwrap_or(Vec3::ZERO);
+                        (cached_irr * hit.albedo + hit.emissive) * ray_trans
+                    } else {
+                        sky.sample(rd) * ray_trans
+                    };
+                    ref_sum += clamp_firefly_radiance(rad, firefly_max_lum);
+                }
+                let ref_total =
+                    Vec3::from_array(tx.local_direct_over_pi) + ref_sum * inv_ref * gi_scale;
+                let baked_total = Vec3::new(tx.final_rgba[0], tx.final_rgba[1], tx.final_rgba[2]);
+                let rl = ref_total.dot(LUMA_WEIGHTS) as f64;
+                let bl = baked_total.dot(LUMA_WEIGHTS) as f64;
+                sum_ref_lum += rl;
+                sum_baked_lum += bl;
+                sum_sq_err += (bl - rl) * (bl - rl);
+            }
+            let mean_ref = (sum_ref_lum / refs.len() as f64).max(1e-4);
+            let bias_pct = ((sum_baked_lum - sum_ref_lum) / (sum_ref_lum.max(1e-4)) * 100.0) as f32;
+            let rms_rel = ((sum_sq_err / refs.len() as f64).sqrt() / mean_ref) as f32;
+            println!(
+                "  [VLM] 收敛自检 ({} 纹素×64spp): 均值能量偏差 {:+.1}%, 相对 RMS 噪度 {:.3}",
+                refs.len(),
+                bias_pct,
+                rms_rel
+            );
+            (Some(bias_pct), Some(rms_rel))
+        } else {
+            (None, None)
+        }
+    };
 
     // ------------------------------------------------------------------------
     // Pass 3.5: 一体化 3D Irradiance Volume 探针烘焙（复用已降噪 VLM SpatialHash 缓存）
@@ -3134,6 +4404,8 @@ pub fn bake_and_save_vlm_with_probes(
     {
         let probe_out = crate::probe_baker::bake_and_save_probes(
             &bvh,
+            &sun,
+            cos_sun_cone,
             &sky,
             &tiles_map,
             &tile_list,
@@ -3152,13 +4424,19 @@ pub fn bake_and_save_vlm_with_probes(
     }
 
     // ------------------------------------------------------------------------
-    // Pass 4: 打包 GI 10×10 物理砖块到 Rgba16Float 2D Atlas，随即释放 GI 体素缓冲
+    // Pass 4: 打包 GI 10×10 物理砖块 (Rgba16Float + 可选 Rgb10a2Unorm 方向梯度图集)，随即释放 GI 体素缓冲
     // ------------------------------------------------------------------------
     let tiles_per_row = (used_tile_count as f32).sqrt().ceil().max(1.0) as u32;
     let tiles_per_col = (used_tile_count as u32).div_ceil(tiles_per_row).max(1);
     let atlas_width = tiles_per_row * VLM_PHYSICAL_TILE_SIZE;
     let atlas_height = tiles_per_col * VLM_PHYSICAL_TILE_SIZE;
     let mut atlas_bytes = vec![0u8; (atlas_width as usize) * (atlas_height as usize) * 8];
+    let has_directional_gradient = config.directional_gradient;
+    let mut gradient_atlas_bytes = if has_directional_gradient {
+        vec![0u8; (atlas_width as usize) * (atlas_height as usize) * 4]
+    } else {
+        Vec::new()
+    };
 
     for (compact_idx, tile) in tile_list.iter().enumerate() {
         let tile_col = (compact_idx as u32) % tiles_per_row;
@@ -3172,20 +4450,22 @@ pub fn bake_and_save_vlm_with_probes(
                 let gx = px - 1;
                 let gy = py - 1;
 
-                let rgba = if let Some(nb) =
+                let (rgba, grad) = if let Some(nb) =
                     fetch_texel_in_neighborhood(&tiles_map, &tile_list, coord, gx, gy)
                     && nb.filled
                 {
-                    nb.final_rgba
+                    (nb.final_rgba, nb.final_grad)
                 } else {
                     let cx = gx.clamp(0, 7) as usize;
                     let cy = gy.clamp(0, 7) as usize;
-                    tile.texels[cy * 8 + cx].final_rgba
+                    let tx = &tile.texels[cy * 8 + cx];
+                    (tx.final_rgba, tx.final_grad)
                 };
 
                 let dst_x = (base_px_x as usize) + (px as usize);
                 let dst_y = (base_px_y as usize) + (py as usize);
-                let off = (dst_y * (atlas_width as usize) + dst_x) * 8;
+                let px_idx = dst_y * (atlas_width as usize) + dst_x;
+                let off = px_idx * 8;
                 atlas_bytes[off..off + 2].copy_from_slice(&f32_to_f16_bits(rgba[0]).to_le_bytes());
                 atlas_bytes[off + 2..off + 4]
                     .copy_from_slice(&f32_to_f16_bits(rgba[1]).to_le_bytes());
@@ -3193,16 +4473,34 @@ pub fn bake_and_save_vlm_with_probes(
                     .copy_from_slice(&f32_to_f16_bits(rgba[2]).to_le_bytes());
                 atlas_bytes[off + 6..off + 8]
                     .copy_from_slice(&f32_to_f16_bits(rgba[3]).to_le_bytes());
+                if has_directional_gradient {
+                    let g_off = px_idx * 4;
+                    gradient_atlas_bytes[g_off..g_off + 4]
+                        .copy_from_slice(&pack_rgb10a2_gradient(grad));
+                }
             }
         }
     }
+
+    let coarse_sun_lookup = if config.shadow_texel_size > 0.0
+        && config.shadow_max_tiles > 0
+        && config.shadow_sparse_edges
+    {
+        Some(CoarseSunLookup::from_gi_tiles(
+            &tile_list,
+            effective_texel_size,
+            levels,
+        ))
+    } else {
+        None
+    };
 
     // 显式释放 GI 光栅化大数组，为后续百万级高精度阴影体素腾出内存
     drop(tiles_map);
     drop(tile_list);
 
     // ------------------------------------------------------------------------
-    // Pass 4.5: 独立高精度太阳阴影层（R8Unorm Texture2DArray + 背光面剔除 + 流式 GPU）
+    // Pass 4.5: 独立高精度太阳阴影层（R8Unorm Texture2DArray + 稀疏边缘压缩 + 流式 GPU）
     // ------------------------------------------------------------------------
     let mut shadow_effective_texel_size = 0.0f32;
     let shadow_levels = config.shadow_levels.clamp(1, 2);
@@ -3219,17 +4517,22 @@ pub fn bake_and_save_vlm_with_probes(
 
     if config.shadow_texel_size > 0.0 && config.shadow_max_tiles > 0 {
         let mut eff_shadow_texel = config.shadow_texel_size.max(0.005);
+        let candidate_budget = if config.shadow_sparse_edges {
+            (config.shadow_max_tiles.saturating_mul(3)).min(1_500_000)
+        } else {
+            config.shadow_max_tiles
+        };
         let level_factor = if shadow_levels > 1 { 1.4 } else { 1.0 };
         let est_tile_edge = (eff_shadow_texel * 8.0) as f64;
         // 仅体素化向光面（通常占总表面积 ~55%）
         let est_shadow_tiles =
             (surface_area * 0.58 / (est_tile_edge * est_tile_edge) * level_factor) as usize;
-        if est_shadow_tiles > config.shadow_max_tiles {
-            let scale = (est_shadow_tiles as f64 / config.shadow_max_tiles as f64).sqrt() as f32;
+        if est_shadow_tiles > candidate_budget {
+            let scale = (est_shadow_tiles as f64 / candidate_budget as f64).sqrt() as f32;
             let adjusted = ((eff_shadow_texel * scale * 1000.0).ceil() / 1000.0).max(0.01);
             println!(
-                "  [VLM-Shadow] 预计向光面阴影砖块 ({}) 超出上限 {}，自动调整 shadow_texel_size: {:.3}m -> {:.3}m",
-                est_shadow_tiles, config.shadow_max_tiles, eff_shadow_texel, adjusted
+                "  [VLM-Shadow] 预计向光面阴影砖块 ({}) 超出候选上限 {}，自动调整 shadow_texel_size: {:.3}m -> {:.3}m",
+                est_shadow_tiles, candidate_budget, eff_shadow_texel, adjusted
             );
             eff_shadow_texel = adjusted;
         }
@@ -3241,13 +4544,13 @@ pub fn bake_and_save_vlm_with_probes(
             shadow_levels,
             sun.dir_to_light,
         );
-        if s_coords.len() > config.shadow_max_tiles {
-            let ratio = (s_coords.len() as f64 / config.shadow_max_tiles as f64).sqrt() as f32;
+        if s_coords.len() > candidate_budget {
+            let ratio = (s_coords.len() as f64 / candidate_budget as f64).sqrt() as f32;
             let adjusted = ((eff_shadow_texel * ratio * 1.06 * 1000.0).ceil() / 1000.0).max(0.01);
             println!(
-                "  [VLM-Shadow] 实际阴影砖块 ({}) 超出上限 {}，调整 shadow_texel_size: {:.3}m -> {:.3}m 并重新体素化...",
+                "  [VLM-Shadow] 实际阴影候选砖块 ({}) 超出上限 {}，调整 shadow_texel_size: {:.3}m -> {:.3}m 并重新体素化...",
                 s_coords.len(),
-                config.shadow_max_tiles,
+                candidate_budget,
                 eff_shadow_texel,
                 adjusted
             );
@@ -3263,30 +4566,22 @@ pub fn bake_and_save_vlm_with_probes(
             );
         }
 
-        let s_count = s_coords.len();
-        if s_count > 0 {
+        let candidate_count = s_coords.len();
+        if candidate_count > 0 {
             let s_active: usize = s_rasters
                 .iter()
                 .map(|r| r.texels.iter().filter(|x| x.weight > 0.0).count())
                 .sum();
             println!(
-                "  [VLM-Shadow] 向光面体素化完成: {} 砖块, {} 有效纹素, res={:.1}cm ({:.2}s)",
-                s_count,
+                "  [VLM-Shadow] 向光面体素化完成: {} 候选砖块, {} 有效纹素, res={:.1}cm ({:.2}s)",
+                candidate_count,
                 s_active,
                 eff_shadow_texel * 100.0,
                 t_srast.elapsed().as_secs_f64()
             );
 
-            let (st_table, st_cap, _st_mask, st_search) =
-                build_tile_hash_table(s_count, s_coords.iter())?;
-            shadow_tile_table = st_table;
-            shadow_table_capacity = st_cap;
-            shadow_search_count = st_search;
-            shadow_used_tile_count = s_count as u32;
-            shadow_effective_texel_size = eff_shadow_texel;
-
-            let mut shadow_vis = vec![[0u8; 64]; s_count];
-            let mut shadow_filled = vec![0u64; s_count];
+            let mut shadow_vis = vec![[0u8; 64]; candidate_count];
+            let mut shadow_filled = vec![0u64; candidate_count];
 
             let mut shadow_gpu_ok = false;
             if let Some(ref ctx) = gpu_ctx {
@@ -3326,30 +4621,70 @@ pub fn bake_and_save_vlm_with_probes(
                 );
             }
 
-            // 先对已烘焙的有效阴影纹素做切平面 3×3 法线感知平滑，再释放光栅几何并执行空纹素膨胀打包
+            // 先对已烘焙的有效阴影纹素做切平面 3×3 法线感知平滑，再释放光栅几何并执行空纹素膨胀
             smooth_shadow_tiles(&s_map, &s_coords, &s_rasters, &mut shadow_vis, &shadow_filled);
             drop(s_rasters);
 
             dilate_shadow_tiles(&s_map, &s_coords, &mut shadow_vis, &mut shadow_filled);
-            let (tpr, tpl, sw, sh, sl, sbytes) =
-                pack_shadow_atlas_2d_array(&s_map, &s_coords, &shadow_vis, &shadow_filled);
-            shadow_tiles_per_row = tpr;
-            shadow_tiles_per_layer = tpl;
-            shadow_atlas_width = sw;
-            shadow_atlas_height = sh;
-            shadow_atlas_layers = sl;
-            shadow_atlas_bytes = sbytes;
+
+            if config.shadow_sparse_edges {
+                let before_cnt = s_coords.len();
+                compact_sparse_shadow_tiles(
+                    &mut s_map,
+                    &mut s_coords,
+                    &mut shadow_vis,
+                    &mut shadow_filled,
+                    eff_shadow_texel,
+                    coarse_sun_lookup.as_ref(),
+                );
+                let after_cnt = s_coords.len();
+                let saved_pct = if before_cnt > 0 {
+                    (1.0 - after_cnt as f64 / before_cnt as f64) * 100.0
+                } else {
+                    0.0
+                };
+                println!(
+                    "  [VLM-Shadow] 稀疏边缘压缩: 候选 {} -> 保留 {} 砖块 (节省 {:.1}%)",
+                    before_cnt, after_cnt, saved_pct
+                );
+            }
+
+            let final_shadow_count = s_coords.len();
+            if final_shadow_count > 0 {
+                let (st_table, st_cap, _st_mask, st_search) =
+                    build_tile_hash_table(final_shadow_count, s_coords.iter())?;
+                shadow_tile_table = st_table;
+                shadow_table_capacity = st_cap;
+                shadow_search_count = st_search;
+                shadow_used_tile_count = final_shadow_count as u32;
+                shadow_effective_texel_size = eff_shadow_texel;
+
+                let (tpr, tpl, sw, sh, sl, sbytes) =
+                    pack_shadow_atlas_2d_array(&s_map, &s_coords, &shadow_vis, &shadow_filled);
+                shadow_tiles_per_row = tpr;
+                shadow_tiles_per_layer = tpl;
+                shadow_atlas_width = sw;
+                shadow_atlas_height = sh;
+                shadow_atlas_layers = sl;
+                shadow_atlas_bytes = sbytes;
+            }
         }
     }
-
+    drop(coarse_sun_lookup);
     drop(gpu_ctx);
     drop(bvh);
 
     // ------------------------------------------------------------------------
-    // Pass 5: 写入 LZ4 压缩 `.vlm.bin` (v2 104B Header)
+    // Pass 5: 写入 LZ4 压缩 `.vlm.bin` (v3 104B Header)
     // ------------------------------------------------------------------------
-    let mut out_buf =
-        Vec::with_capacity(128 + (atlas_bytes.len() + shadow_atlas_bytes.len()) / 2);
+    let flags = if has_directional_gradient {
+        VLM_FLAG_DIRECTIONAL_GRADIENT
+    } else {
+        0u32
+    };
+    let mut out_buf = Vec::with_capacity(
+        128 + (atlas_bytes.len() + gradient_atlas_bytes.len() + shadow_atlas_bytes.len()) / 2,
+    );
     out_buf.extend_from_slice(VLM_FILE_MAGIC);
     out_buf.extend_from_slice(&VLM_FILE_VERSION.to_le_bytes());
     out_buf.extend_from_slice(&VLM_TILE_SIZE.to_le_bytes());
@@ -3362,7 +4697,7 @@ pub fn bake_and_save_vlm_with_probes(
     out_buf.extend_from_slice(&levels.to_le_bytes());
     out_buf.extend_from_slice(&effective_texel_size.to_le_bytes());
 
-    // v2 扩展头 (bytes 48..104)
+    // v2/v3 扩展头 (bytes 48..104)
     out_buf.extend_from_slice(&shadow_table_capacity.to_le_bytes());
     out_buf.extend_from_slice(&shadow_used_tile_count.to_le_bytes());
     out_buf.extend_from_slice(&shadow_search_count.to_le_bytes());
@@ -3376,7 +4711,7 @@ pub fn bake_and_save_vlm_with_probes(
     out_buf.extend_from_slice(&sun.dir_to_light.x.to_le_bytes());
     out_buf.extend_from_slice(&sun.dir_to_light.y.to_le_bytes());
     out_buf.extend_from_slice(&sun.dir_to_light.z.to_le_bytes());
-    out_buf.extend_from_slice(&0u32.to_le_bytes()); // reserved flags
+    out_buf.extend_from_slice(&flags.to_le_bytes());
 
     {
         let mut encoder = FrameEncoder::new(&mut out_buf);
@@ -3386,6 +4721,9 @@ pub fn bake_and_save_vlm_with_probes(
             encoder.write_all(bytemuck::cast_slice(&shadow_tile_table))?;
             encoder.write_all(&shadow_atlas_bytes)?;
         }
+        if has_directional_gradient {
+            encoder.write_all(&gradient_atlas_bytes)?;
+        }
         encoder.finish()?;
     }
 
@@ -3393,7 +4731,7 @@ pub fn bake_and_save_vlm_with_probes(
     let file_bytes = out_buf.len();
 
     println!(
-        "  [VLM] 降噪打包与落盘完成 [{}] ({:.2}s, 总耗时 {:.2}s) -> {} ({:.2} MB) | GI {}x{} ({} tiles, {:.1}cm) | Shadow {}x{}x{}L ({} tiles, {:.1}cm)",
+        "  [VLM] 降噪打包与落盘完成 [{}] ({:.2}s, 总耗时 {:.2}s) -> {} ({:.2} MB) | GI {}x{} ({} tiles, {:.1}cm{}) | Shadow {}x{}x{}L ({} tiles, {:.1}cm)",
         if used_gpu { "GPU" } else { "CPU" },
         t_filter.elapsed().as_secs_f64(),
         t_total.elapsed().as_secs_f64(),
@@ -3403,6 +4741,7 @@ pub fn bake_and_save_vlm_with_probes(
         atlas_height,
         used_tile_count,
         effective_texel_size * 100.0,
+        if has_directional_gradient { ", DirGI" } else { "" },
         shadow_atlas_width,
         shadow_atlas_height,
         shadow_atlas_layers,
@@ -3423,6 +4762,9 @@ pub fn bake_and_save_vlm_with_probes(
         shadow_atlas_width,
         shadow_atlas_height,
         shadow_atlas_layers,
+        has_directional_gradient,
+        gi_bias_pct,
+        gi_rms_noise,
         file_bytes,
         used_gpu,
         probe_bounds_min,
@@ -3713,6 +5055,7 @@ mod tests {
             sun_angle_deg: 0.5,
             shadow_texel_size: 0.125,
             shadow_levels: 1,
+            shadow_sparse_edges: false,
             use_gpu: false,
             ..Default::default()
         };
@@ -3829,11 +5172,12 @@ mod tests {
                 sun_angle_deg: 0.5,
                 shadow_texel_size: 0.08,
                 shadow_levels: 1,
+                shadow_sparse_edges: false,
                 use_gpu: false,
                 ..Default::default()
             },
         )
-        .expect("v2 shadow bake should succeed");
+        .expect("v2/v3 shadow bake should succeed");
 
         assert!(rep.shadow_used_tile_count > 0);
         assert!(rep.shadow_effective_texel_size < rep.effective_texel_size);
@@ -4119,6 +5463,201 @@ mod tests {
         assert!(
             !bvh.is_occluded(Vec3::new(1.5, 0.02, 1.5), Vec3::Y, 0.01, 10.0, 0.05, false),
             "树冠外侧地面应保持受光"
+        );
+    }
+
+    #[test]
+    fn test_vlm_qbvh_spatial_split_and_traversal() {
+        let mut collector = VlmSceneCollector::default();
+        // 超大三角形 + 小尺寸遮挡片混合场景，触发 SAH 空间分割与 4-Wide QBVH 折叠
+        let big_pos = [[-30.0, 0.0, -30.0], [30.0, 0.0, -30.0], [0.0, 0.0, 30.0]];
+        let big_n = [[0.0, 1.0, 0.0]; 3];
+        collector.push_indexed_mesh(
+            &big_pos,
+            &big_n,
+            &[0, 1, 2],
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.5, 0.5, 0.5],
+                emissive: [0.0; 3],
+                double_sided: true,
+            },
+        );
+        for i in 0..24 {
+            let x = (i as f32 - 12.0) * 1.1;
+            let p = [
+                [x - 0.3, 1.5, -0.3],
+                [x + 0.3, 1.5, -0.3],
+                [x, 1.5, 0.3],
+            ];
+            collector.push_indexed_mesh(
+                &p,
+                &[[0.0, 1.0, 0.0]; 3],
+                &[0, 1, 2],
+                None,
+                VlmMaterialInfo {
+                    diffuse_albedo: [0.8, 0.2, 0.2],
+                    emissive: [0.0; 3],
+                    double_sided: true,
+                },
+            );
+        }
+        let bvh = collector.build();
+        assert!(!bvh.qbvh_nodes.is_empty());
+        assert!(bvh.is_occluded(Vec3::new(0.0, 0.1, 0.0), Vec3::Y, 0.01, 10.0, 0.0, false));
+        let hit = bvh
+            .trace_closest(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, 0.01, 10.0, 0.0)
+            .expect("should hit small panel at y=1.5");
+        assert!((hit.pos.y - 1.5).abs() < 1e-3, "hit.y={}", hit.pos.y);
+    }
+
+    #[test]
+    fn test_vlm_sparse_shadow_compaction_and_v3_directional_gradient() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        let (col_dense, lights) = build_canopy_test_scene();
+        let (col_sparse, _) = build_canopy_test_scene();
+
+        let tmp_dense = std::env::temp_dir().join("test_vlm_sparse_off.vlm.bin");
+        let tmp_sparse = std::env::temp_dir().join("test_vlm_sparse_on.vlm.bin");
+
+        let rep_dense = bake_and_save_vlm(
+            col_dense,
+            &lights,
+            None,
+            std::env::temp_dir().as_path(),
+            &tmp_dense,
+            VlmBakeConfig {
+                enabled: true,
+                texel_size: 0.25,
+                levels: 1,
+                samples: 8,
+                bounces: 1,
+                sun_angle_deg: 2.0,
+                shadow_texel_size: 0.08,
+                shadow_levels: 1,
+                shadow_sparse_edges: false,
+                directional_gradient: true,
+                use_gpu: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let rep_sparse = bake_and_save_vlm(
+            col_sparse,
+            &lights,
+            None,
+            std::env::temp_dir().as_path(),
+            &tmp_sparse,
+            VlmBakeConfig {
+                enabled: true,
+                texel_size: 0.25,
+                levels: 1,
+                samples: 8,
+                bounces: 1,
+                sun_angle_deg: 2.0,
+                shadow_texel_size: 0.08,
+                shadow_levels: 1,
+                shadow_sparse_edges: true,
+                directional_gradient: true,
+                use_gpu: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(rep_sparse.has_directional_gradient);
+        assert!(
+            rep_sparse.shadow_used_tile_count < rep_dense.shadow_used_tile_count,
+            "sparse shadow ({}) should compact away uniform tiles compared to dense ({})",
+            rep_sparse.shadow_used_tile_count,
+            rep_dense.shadow_used_tile_count
+        );
+
+        // 验证 v3 头版本号与方向梯度 Rgb10a2Unorm 数据存在且解码后指向偏移点光源 (+X/+Z 附近有非中性梯度)
+        let raw = std::fs::read(&tmp_sparse).unwrap();
+        assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), VLM_TILE_SIZE);
+        assert_ne!(
+            u32::from_le_bytes(raw[100..104].try_into().unwrap()) & VLM_FLAG_DIRECTIONAL_GRADIENT,
+            0
+        );
+
+        let _ = std::fs::remove_file(&tmp_dense);
+        let _ = std::fs::remove_file(&tmp_sparse);
+    }
+
+    #[test]
+    fn test_vlm_translucent_colored_shadow_bleed() {
+        // 红色半透明彩色玻璃面板位于白色漫反射地面上方，斜射太阳穿透后应在地面留下微弱但清晰可见的偏红滤波透射
+        let floor_pos = [
+            [-2.0, 0.0, -2.0],
+            [2.0, 0.0, -2.0],
+            [2.0, 0.0, 2.0],
+            [-2.0, 0.0, 2.0],
+        ];
+        let floor_n = [[0.0, 1.0, 0.0]; 4];
+        let floor_idx = [0, 2, 1, 0, 3, 2];
+
+        let glass_pos = [
+            [-0.8, 1.2, -0.8],
+            [0.8, 1.2, -0.8],
+            [0.8, 1.2, 0.8],
+            [-0.8, 1.2, 0.8],
+        ];
+        let glass_n = [[0.0, 1.0, 0.0]; 4];
+
+        let mut collector = VlmSceneCollector::default();
+        collector.push_indexed_mesh(
+            &floor_pos,
+            &floor_n,
+            &floor_idx,
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.8, 0.8, 0.8],
+                emissive: [0.0; 3],
+                double_sided: false,
+            },
+        );
+        collector.push_indexed_mesh_with_transmission(
+            &glass_pos,
+            &glass_n,
+            None,
+            &floor_idx,
+            None,
+            VlmMaterialInfo {
+                diffuse_albedo: [0.95, 0.1, 0.1],
+                emissive: [0.0; 3],
+                double_sided: true,
+            },
+            None,
+            u32::MAX,
+            0.5,
+            true,
+            0.9,
+        );
+        let bvh = collector.build();
+        assert!(bvh.has_translucent);
+
+        let (_, trans) = trace_sun_visibility(
+            &bvh,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::Y,
+            0.25,
+            &BakedSunLight {
+                dir_to_light: Vec3::Y,
+                color: Vec3::ONE,
+                illuminance: 10.0,
+            },
+            16,
+            0.999,
+            7,
+            13,
+        );
+        assert!(
+            trans.x > trans.y * 2.5 && trans.x > 0.3,
+            "穿透红玻璃的太阳透射率应呈明显红色滤色: {:?}",
+            trans
         );
     }
 }

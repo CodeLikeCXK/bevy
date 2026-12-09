@@ -21,6 +21,7 @@ use bevy_render::{
     renderer::{RenderAdapterInfo, RenderDevice, RenderQueue},
 };
 use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering};
 use tracing::warn;
 
 /// Outcome of requesting GPU buffer allocation/upload for a [`MeshletMesh`] asset.
@@ -49,6 +50,15 @@ pub struct MeshletMeshManager {
     overflowed_assets: HashSet<AssetId<MeshletMesh>>,
 }
 
+/// 启动时一次性预留的 GPU 几何缓冲总量（MiB，0 表示不预留、按需逐步扩容）。
+static GPU_RESERVE_MB: AtomicU32 = AtomicU32::new(0);
+
+/// 设置 Meshlet 持久 GPU 缓冲的启动预留总量（MiB）。需在渲染世界初始化前调用。
+/// 预留可避免运行期逐步扩容时新旧缓冲同时驻留导致的显存峰值（Out of Memory）与单帧卡顿。
+pub fn set_meshlet_gpu_reserve_mb(mb: u32) {
+    GPU_RESERVE_MB.store(mb, Ordering::Relaxed);
+}
+
 pub fn init_meshlet_mesh_manager(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -66,7 +76,7 @@ pub fn init_meshlet_mesh_manager(
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    commands.insert_resource(MeshletMeshManager {
+    let mut manager = MeshletMeshManager {
         vertex_positions: PersistentGpuBuffer::new_with_max_size(
             "meshlet_vertex_positions",
             &render_device,
@@ -102,7 +112,30 @@ pub fn init_meshlet_mesh_manager(
         ),
         meshlet_mesh_slices: HashMap::default(),
         overflowed_assets: HashSet::default(),
-    });
+    };
+
+    let reserve_mb = GPU_RESERVE_MB.load(Ordering::Relaxed) as u64;
+    if reserve_mb > 0 {
+        // 按实测的各缓冲占比拆分总预留量（positions/normals/uvs/indices 占约 96%）
+        let total = reserve_mb * 1024 * 1024;
+        let part = |frac: f64| ((total as f64) * frac) as u64;
+        manager.vertex_positions.reserve(&render_device, part(0.200));
+        manager.vertex_normals.reserve(&render_device, part(0.290));
+        manager.vertex_uvs.reserve(&render_device, part(0.290));
+        manager.indices.reserve(&render_device, part(0.180));
+        manager.bvh_nodes.reserve(&render_device, part(0.004));
+        manager.meshlets.reserve(&render_device, part(0.016));
+        manager.meshlet_cull_data.reserve(&render_device, part(0.020));
+        tracing::info!(
+            "Meshlet GPU 缓冲已预留 {} MiB (positions {:.0} / normals {:.0} / uvs {:.0} / indices {:.0} MiB)，运行期不再逐步扩容",
+            reserve_mb,
+            total as f64 * 0.200 / 1048576.0,
+            total as f64 * 0.290 / 1048576.0,
+            total as f64 * 0.290 / 1048576.0,
+            total as f64 * 0.180 / 1048576.0,
+        );
+    }
+    commands.insert_resource(manager);
 }
 
 /// Packs `Vec2<f32>` UVs into `u32` (2x `u16` per vertex) using per-meshlet `[min_u, min_v, scale_u, scale_v]` bounds.

@@ -30,6 +30,7 @@ use crate::irradiance::IrradianceConfig;
 const VLM_FILE_MAGIC: &[u8; 8] = b"BVVLM001";
 const VLM_V1_HEADER_BYTES: usize = 48;
 const VLM_V2_HEADER_BYTES: usize = 104;
+const VLM_FLAG_DIRECTIONAL_GRADIENT: u32 = 1 << 0;
 
 #[derive(Asset, TypePath, Clone)]
 pub struct VirtualLightmapAsset {
@@ -52,11 +53,14 @@ pub struct VirtualLightmapAsset {
     pub shadow_atlas_height: u32,
     pub shadow_atlas_layers: u32,
     pub sun_dir_to_light: Vec3,
+    pub has_directional_gradient: bool,
     pub tile_table: Arc<[[u32; 2]]>,
     pub pending_atlas_image: Arc<Mutex<Option<Image>>>,
     pub pending_shadow_atlas_image: Arc<Mutex<Option<Image>>>,
+    pub pending_gradient_atlas_image: Arc<Mutex<Option<Image>>>,
     pub atlas_image: Arc<Mutex<Option<Handle<Image>>>>,
     pub shadow_atlas_image: Arc<Mutex<Option<Handle<Image>>>>,
+    pub gradient_atlas_image: Arc<Mutex<Option<Handle<Image>>>>,
 }
 
 #[derive(Default, TypePath)]
@@ -102,7 +106,7 @@ impl AssetLoader for VirtualLightmapLoader {
         };
 
         let version = read_u32(8);
-        if version != 1 && version != 2 {
+        if version != 1 && version != 2 && version != 3 {
             return Err(VirtualLightmapLoaderError::UnsupportedVersion(version));
         }
         let header_bytes = if version >= 2 {
@@ -144,6 +148,7 @@ impl AssetLoader for VirtualLightmapLoader {
             shadow_level_count,
             shadow_texel_size_min,
             sun_dir_to_light,
+            has_directional_gradient,
         ) = if version >= 2 {
             let s_cap = read_u32(48);
             let s_used = read_u32(52);
@@ -156,6 +161,7 @@ impl AssetLoader for VirtualLightmapLoader {
             let s_levels = read_u32(80);
             let s_texel = read_f32(84);
             let sun_dir = Vec3::new(read_f32(88), read_f32(92), read_f32(96)).normalize_or(Vec3::Y);
+            let flags = if version >= 3 { read_u32(100) } else { 0 };
             if s_used > 0
                 && (s_cap == 0
                     || !s_cap.is_power_of_two()
@@ -179,9 +185,10 @@ impl AssetLoader for VirtualLightmapLoader {
                 s_levels,
                 s_texel,
                 sun_dir,
+                version >= 3 && (flags & VLM_FLAG_DIRECTIONAL_GRADIENT) != 0,
             )
         } else {
-            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, Vec3::Y)
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, Vec3::Y, false)
         };
 
         let mut decoder = FrameDecoder::new(&bytes[header_bytes..]);
@@ -207,6 +214,15 @@ impl AssetLoader for VirtualLightmapLoader {
             sh_bytes
         } else {
             vec![255u8]
+        };
+
+        let gradient_atlas_bytes = if has_directional_gradient {
+            let grad_len = (atlas_width as usize) * (atlas_height as usize) * 4;
+            let mut g_bytes = vec![0u8; grad_len];
+            decoder.read_exact(&mut g_bytes)?;
+            g_bytes
+        } else {
+            vec![0xFFu8, 0xDF, 0xFD, 0xDF]
         };
 
         // 显式使用 ClampToEdge + Linear 硬件双线性采样（配合 10x10 物理砖块 1px 邻居边框实现单次无缝采样）
@@ -243,7 +259,20 @@ impl AssetLoader for VirtualLightmapLoader {
             dimension: Some(TextureViewDimension::D2Array),
             ..Default::default()
         });
-        shadow_img.sampler = ImageSampler::Descriptor(sampler_desc);
+        shadow_img.sampler = ImageSampler::Descriptor(sampler_desc.clone());
+
+        let mut gradient_img = Image::new(
+            Extent3d {
+                width: if has_directional_gradient { atlas_width } else { 1 },
+                height: if has_directional_gradient { atlas_height } else { 1 },
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            gradient_atlas_bytes,
+            TextureFormat::Rgb10a2Unorm,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        gradient_img.sampler = ImageSampler::Descriptor(sampler_desc);
 
         Ok(VirtualLightmapAsset {
             texel_size_min,
@@ -265,11 +294,14 @@ impl AssetLoader for VirtualLightmapLoader {
             shadow_atlas_height,
             shadow_atlas_layers,
             sun_dir_to_light,
+            has_directional_gradient,
             tile_table: tile_table_vec.into(),
             pending_atlas_image: Arc::new(Mutex::new(Some(atlas_img))),
             pending_shadow_atlas_image: Arc::new(Mutex::new(Some(shadow_img))),
+            pending_gradient_atlas_image: Arc::new(Mutex::new(Some(gradient_img))),
             atlas_image: Arc::new(Mutex::new(None)),
             shadow_atlas_image: Arc::new(Mutex::new(None)),
+            gradient_atlas_image: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -342,6 +374,7 @@ pub struct VlmStatus {
     pub shadow_texel_size_cm: f32,
     pub shadow_atlas_layers: u32,
     pub intensity: f32,
+    pub has_directional_gradient: bool,
     pub active_zone_id: Option<String>,
     pub zone_count: usize,
 }
@@ -363,6 +396,13 @@ enum VlmUploadStage {
         handle: Handle<VirtualLightmapAsset>,
         atlas_handle: Handle<Image>,
         shadow_atlas_handle: Handle<Image>,
+        wait_frames: u8,
+    },
+    GradientUploaded {
+        handle: Handle<VirtualLightmapAsset>,
+        atlas_handle: Handle<Image>,
+        shadow_atlas_handle: Handle<Image>,
+        gradient_atlas_handle: Handle<Image>,
         wait_frames: u8,
     },
 }
@@ -691,6 +731,60 @@ fn activate_vlm_when_ready(
                 return;
             }
             let Some(asset) = vlm_assets.get(&handle) else {
+                status.uploading = true;
+                runtime.upload_stage = VlmUploadStage::ShadowUploaded {
+                    handle,
+                    atlas_handle,
+                    shadow_atlas_handle,
+                    wait_frames: 0,
+                };
+                return;
+            };
+            let gradient_atlas_handle = {
+                let mut cached = asset.gradient_atlas_image.lock().unwrap();
+                if let Some(ref h) = *cached {
+                    h.clone()
+                } else {
+                    let Some(grad_img) = asset.pending_gradient_atlas_image.lock().unwrap().take() else {
+                        return;
+                    };
+                    let h = images.add(grad_img);
+                    *cached = Some(h.clone());
+                    h
+                }
+            };
+            status.uploading = true;
+            runtime.upload_stage = VlmUploadStage::GradientUploaded {
+                handle,
+                atlas_handle,
+                shadow_atlas_handle,
+                gradient_atlas_handle,
+                wait_frames: if asset.has_directional_gradient { 4 } else { 0 },
+            };
+        }
+        VlmUploadStage::GradientUploaded {
+            handle,
+            atlas_handle,
+            shadow_atlas_handle,
+            gradient_atlas_handle,
+            wait_frames,
+        } => {
+            if handle != target_handle {
+                status.uploading = false;
+                return;
+            }
+            if wait_frames > 0 {
+                status.uploading = true;
+                runtime.upload_stage = VlmUploadStage::GradientUploaded {
+                    handle,
+                    atlas_handle,
+                    shadow_atlas_handle,
+                    gradient_atlas_handle,
+                    wait_frames: wait_frames - 1,
+                };
+                return;
+            }
+            let Some(asset) = vlm_assets.get(&handle) else {
                 return;
             };
 
@@ -724,18 +818,22 @@ fn activate_vlm_when_ready(
                 tile_table: Arc::clone(&asset.tile_table),
                 atlas_image: atlas_handle,
                 shadow_atlas_image: shadow_atlas_handle,
+                gradient_atlas_image: gradient_atlas_handle,
+                has_directional_gradient: asset.has_directional_gradient,
+                level_angle: 0.5,
                 revision: runtime.revision,
                 near_rt_shadow_fade: config.near_rt_shadow_fade,
             };
 
             info!(
-                "Virtual Lightmap 就绪: GI {} 砖块 (表长={}, Atlas {}x{}, Level0={:.1}cm, levels={}) | Shadow {} 砖块 ({}x{}x{}L, Level0={:.1}cm)",
+                "Virtual Lightmap 就绪: GI {} 砖块 (表长={}, Atlas {}x{}, Level0={:.1}cm, levels={}{}) | Shadow {} 砖块 ({}x{}x{}L, Level0={:.1}cm)",
                 asset.used_tile_count,
                 asset.table_capacity,
                 asset.atlas_width,
                 asset.atlas_height,
                 asset.texel_size_min * 100.0,
                 asset.level_count,
+                if asset.has_directional_gradient { ", DirGI" } else { "" },
                 asset.shadow_used_tile_count,
                 asset.shadow_atlas_width,
                 asset.shadow_atlas_height,
@@ -753,6 +851,7 @@ fn activate_vlm_when_ready(
             status.shadow_texel_size_cm = asset.shadow_texel_size_min * 100.0;
             status.shadow_atlas_layers = asset.shadow_atlas_layers;
             status.intensity = config.intensity;
+            status.has_directional_gradient = asset.has_directional_gradient;
             status.active_zone_id = runtime.pending_zone_id.clone();
             status.zone_count = config.zones.len();
 

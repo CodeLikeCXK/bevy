@@ -31,6 +31,8 @@ pub struct SemanticTextureExporter<'a> {
     out_dir: &'a Path,
     stem: &'a str,
     max_texture_size: u32,
+    max_normal_size: u32,
+    max_orm_size: u32,
     pack_orm: bool,
     enabled: bool,
     resume: bool,
@@ -59,6 +61,8 @@ impl<'a> SemanticTextureExporter<'a> {
             out_dir,
             stem,
             max_texture_size,
+            max_normal_size: max_texture_size,
+            max_orm_size: max_texture_size,
             pack_orm,
             enabled,
             resume: false,
@@ -91,6 +95,8 @@ impl<'a> SemanticTextureExporter<'a> {
             out_dir,
             stem,
             max_texture_size,
+            max_normal_size: max_texture_size,
+            max_orm_size: max_texture_size,
             pack_orm,
             enabled,
             resume,
@@ -104,6 +110,13 @@ impl<'a> SemanticTextureExporter<'a> {
             passthrough_count: 0,
             mip_stripped_count: 0,
         }
+    }
+
+    /// 独立配置法线与 ORM 通道的最大贴图边长（像素，0 表示不限制）。
+    pub fn with_role_limits(mut self, max_normal_size: u32, max_orm_size: u32) -> Self {
+        self.max_normal_size = max_normal_size;
+        self.max_orm_size = max_orm_size;
+        self
     }
 
     fn classify(&self, idx: usize) -> Option<ImageSourceRef> {
@@ -174,6 +187,7 @@ impl<'a> SemanticTextureExporter<'a> {
         ext: &str,
         role_tag: &str,
         idx: usize,
+        max_size: u32,
     ) -> Option<String> {
         if let Err(err) = self.ensure_textures_dir() {
             eprintln!("  [警告] 创建 textures 目录失败: {err}");
@@ -189,7 +203,7 @@ impl<'a> SemanticTextureExporter<'a> {
         }
 
         if ext.eq_ignore_ascii_case("ktx2") {
-            match export_compressed_ktx2(src_path, &abs_path, self.max_texture_size, self.resume) {
+            match export_compressed_ktx2(src_path, &abs_path, max_size, self.resume) {
                 Ok(stripped) => {
                     self.exported_count += 1;
                     self.passthrough_count += 1;
@@ -250,7 +264,7 @@ impl<'a> SemanticTextureExporter<'a> {
 
         let result = match src_ref {
             ImageSourceRef::ExternalCompressed { abs_path, ext } => {
-                self.export_compressed_passthrough(&abs_path, &ext, "tex", idx)
+                self.export_compressed_passthrough(&abs_path, &ext, "tex", idx, self.max_texture_size)
             }
             ImageSourceRef::Legacy { image_index } => {
                 if let Err(err) = self.ensure_textures_dir() {
@@ -306,7 +320,7 @@ impl<'a> SemanticTextureExporter<'a> {
 
         let result = match src_ref {
             ImageSourceRef::ExternalCompressed { abs_path, ext } => {
-                self.export_compressed_passthrough(&abs_path, &ext, "normal", idx)
+                self.export_compressed_passthrough(&abs_path, &ext, "normal", idx, self.max_normal_size)
             }
             ImageSourceRef::Legacy { image_index } => {
                 if let Err(err) = self.ensure_textures_dir() {
@@ -321,7 +335,7 @@ impl<'a> SemanticTextureExporter<'a> {
                 {
                     Some(rel_path)
                 } else {
-                    let max_sz = self.max_texture_size;
+                    let max_sz = self.max_normal_size;
                     let res = self.with_legacy_image(image_index, |img_data| {
                         save_normal_png(img_data, &abs_path, max_sz)
                     });
@@ -373,14 +387,14 @@ impl<'a> SemanticTextureExporter<'a> {
                 && o == m
                 && let Some(ImageSourceRef::ExternalCompressed { abs_path, ext }) = occ_src
             {
-                let path = self.export_compressed_passthrough(&abs_path, &ext, "orm", o);
+                let path = self.export_compressed_passthrough(&abs_path, &ext, "orm", o, self.max_orm_size);
                 let result = (path.clone(), path);
                 self.orm_cache.insert(cache_key, result.clone());
                 return result;
             }
             let occ_path = match (occ_idx, occ_src) {
                 (Some(o), Some(ImageSourceRef::ExternalCompressed { abs_path, ext })) => {
-                    self.export_compressed_passthrough(&abs_path, &ext, "ao", o)
+                    self.export_compressed_passthrough(&abs_path, &ext, "ao", o, self.max_orm_size)
                 }
                 (Some(o), Some(ImageSourceRef::Legacy { image_index })) => {
                     self.export_legacy_occlusion_only(o, image_index)
@@ -389,7 +403,7 @@ impl<'a> SemanticTextureExporter<'a> {
             };
             let mr_path = match (mr_idx, mr_src) {
                 (Some(m), Some(ImageSourceRef::ExternalCompressed { abs_path, ext })) => {
-                    self.export_compressed_passthrough(&abs_path, &ext, "mr", m)
+                    self.export_compressed_passthrough(&abs_path, &ext, "mr", m, self.max_orm_size)
                 }
                 (Some(m), Some(ImageSourceRef::Legacy { image_index })) => {
                     self.export_legacy_mr_only(m, image_index)
@@ -406,7 +420,7 @@ impl<'a> SemanticTextureExporter<'a> {
             return (None, None);
         }
 
-        let max_sz = self.max_texture_size;
+        let max_sz = self.max_orm_size;
         let result = match (occ_idx, mr_idx) {
             // 1. glTF 中本就是同一张 ORM 贴图
             (Some(o), Some(m)) if o == m => {
@@ -478,7 +492,7 @@ impl<'a> SemanticTextureExporter<'a> {
         if self.resume && abs.metadata().is_ok_and(|m| m.len() > 0) {
             return Some(rel);
         }
-        let max_sz = self.max_texture_size;
+        let max_sz = self.max_orm_size;
         match self.with_legacy_image(image_index, |img| save_occlusion_png(img, &abs, max_sz)) {
             Some(Ok(was_resized)) => {
                 self.exported_count += 1;
@@ -502,7 +516,7 @@ impl<'a> SemanticTextureExporter<'a> {
         if self.resume && abs.metadata().is_ok_and(|mt| mt.len() > 0) {
             return Some(rel);
         }
-        let max_sz = self.max_texture_size;
+        let max_sz = self.max_orm_size;
         match self.with_legacy_image(image_index, |img| {
             save_orm_png(None, Some(img), &abs, max_sz)
         }) {
@@ -1384,5 +1398,42 @@ mod tests {
         assert_eq!(out_levels[0].uncompressed_byte_length, 262_144);
         assert_eq!(out_levels[1].data, mip2.as_slice());
         assert_eq!(out_levels[1].uncompressed_byte_length, 65_536);
+    }
+
+    #[test]
+    fn test_role_limits_resize_normal_and_orm_independently() {
+        let srgb = gltf::image::Data {
+            pixels: vec![200u8; 4 * 4 * 3],
+            format: Format::R8G8B8,
+            width: 4,
+            height: 4,
+        };
+        let normal = gltf::image::Data {
+            pixels: [128u8, 128, 255].repeat(4 * 4),
+            format: Format::R8G8B8,
+            width: 4,
+            height: 4,
+        };
+        let orm = gltf::image::Data {
+            pixels: [255u8, 180, 0].repeat(4 * 4),
+            format: Format::R8G8B8,
+            width: 4,
+            height: 4,
+        };
+        let images = vec![srgb, normal, orm];
+        let dir = temp_test_dir("role_limits");
+        let mut exporter =
+            SemanticTextureExporter::new(&images, &dir, "role", 4, true, true).with_role_limits(2, 1);
+
+        let srgb_path = exporter.export_srgb(Some(0)).unwrap();
+        let norm_path = exporter.export_normal(Some(1)).unwrap();
+        let (occ_path, mr_path) = exporter.export_orm_pair(Some(2), Some(2));
+        let orm_path = occ_path.unwrap();
+        assert_eq!(orm_path, mr_path.unwrap());
+
+        assert_eq!(image::open(dir.join(srgb_path)).unwrap().to_rgb8().dimensions(), (4, 4));
+        assert_eq!(image::open(dir.join(norm_path)).unwrap().to_rgb8().dimensions(), (2, 2));
+        assert_eq!(image::open(dir.join(orm_path)).unwrap().to_rgb8().dimensions(), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

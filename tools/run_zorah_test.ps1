@@ -26,11 +26,26 @@ param(
 
     [int]$MaxTextureSize = 1024,
 
+    # 0 表示按 Preset 自动分配：ThroneRoom/CourtyardCore=1024，FullZorah=512
+    [int]$MaxNormalSize = 0,
+
+    [int]$MaxOrmSize = 512,
+
     [switch]$SkipBake,
     [switch]$VlmOnly,
     [switch]$MeshesOnly,
     [switch]$Resume,
-    [switch]$LaunchRenderer
+    [switch]$LaunchRenderer,
+
+    # 仅对 CourtyardCore / FullZorah 的分区 VLM 生效 (ThroneRoom 固定使用高质量单区参数)。
+    # High   : 8.5cm / 40spp / 2 反弹 / 16 射线 (与 ThroneRoom 一致，单分区约 35-40 分钟，实测)
+    # Medium : 8.5cm / 32spp / 1 反弹 / 16 射线 (约为 High 的 55-60%，按实测阶段耗时折算的估计值)
+    # Fast   : 11cm  / 16spp / 1 反弹 / 8 射线  (约为 High 的 40%，估计值，仅用于流程验证)
+    [ValidateSet("High", "Medium", "Fast")]
+    [string]$VlmQuality = "Medium",
+
+    # 全场景预设磁盘空间预检下限 (GB)；ThroneRoom 不检查
+    [int]$MinFreeGB = 60
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,16 +68,58 @@ if (-not (Test-Path $RendererExe)) {
     }
 }
 
+$EffectiveNormalSize = if ($MaxNormalSize -gt 0) {
+    $MaxNormalSize
+} elseif ($Preset -eq "FullZorah") {
+    512
+} else {
+    $MaxTextureSize
+}
+$EffectiveOrmSize = if ($MaxOrmSize -gt 0) {
+    $MaxOrmSize
+} else {
+    [math]::Min($MaxTextureSize, 512)
+}
+
+$PresetCfg = switch ($Preset) {
+    "ThroneRoom" {
+        @{
+            MaxPrimTris = "32000"; MaxBatchTris = "48000"; ProxyMaxTris = "6000"; FoliageLodDists = "18,45,90"
+            LoadDist = "45"; UnloadDist = "65"; DetailDist = "22"; DetailUnloadDist = "32"
+        }
+    }
+    "CourtyardCore" {
+        @{
+            MaxPrimTris = "32000"; MaxBatchTris = "48000"; ProxyMaxTris = "6000"; FoliageLodDists = "15,38,80"
+            LoadDist = "45"; UnloadDist = "62"; DetailDist = "20"; DetailUnloadDist = "28"
+        }
+    }
+    "FullZorah" {
+        @{
+            MaxPrimTris = "28000"; MaxBatchTris = "44000"; ProxyMaxTris = "5000"; FoliageLodDists = "12,32,68"
+            LoadDist = "42"; UnloadDist = "58"; DetailDist = "18"; DetailUnloadDist = "26"
+        }
+    }
+}
+
 Write-Host "=======================================================" -ForegroundColor Cyan
-Write-Host " Scope A Zorah 预处理与 540p@60fps 基准测试 ($Preset)" -ForegroundColor Cyan
+Write-Host " Scope A Zorah 预处理与 30->60fps 弹性缩放基准测试 ($Preset)" -ForegroundColor Cyan
 Write-Host "=======================================================" -ForegroundColor Cyan
 Write-Host "输入 glTF : $GltfPath"
 Write-Host "输出目录  : $OutDir"
-Write-Host "贴图上限  : $MaxTextureSize px"
+Write-Host "贴图上限  : Albedo $MaxTextureSize px / Normal $EffectiveNormalSize px / ORM $EffectiveOrmSize px"
 
 if (-not $SkipBake) {
     if (-not (Test-Path $GltfPath)) {
         throw "未找到 Zorah glTF 文件: $GltfPath"
+    }
+    if ($Preset -ne "ThroneRoom") {
+        $driveName = (Split-Path -Path $OutRoot -Qualifier).TrimEnd(':')
+        $freeGB = [math]::Round((Get-PSDrive -Name $driveName).Free / 1GB, 1)
+        Write-Host "磁盘预检: $driveName 盘剩余 $freeGB GB (要求 >= $MinFreeGB GB; 全场景产物按 ThroneRoom 外推约 15-40 GB, 为估计值)"
+        if ($freeGB -lt $MinFreeGB) {
+            throw "磁盘剩余空间 $freeGB GB 小于 $MinFreeGB GB，已中止 (可用 -MinFreeGB 调整)"
+        }
     }
     if (-not (Test-Path $MakemeshletExe)) {
         Write-Host "`n[Prep] 未检测到 release 版 makemeshlet.exe，正在编译..." -ForegroundColor Yellow
@@ -78,18 +135,20 @@ if (-not $SkipBake) {
         "--scene",
         "--export-textures",
         "--max-texture-size", "$MaxTextureSize",
+        "--max-normal-size", "$EffectiveNormalSize",
+        "--max-orm-size", "$EffectiveOrmSize",
         "--no-ao",
         "--skip-mesh", "SM_Courtyard_Kite_Frame_A01_01.*|SM_Kite_VAT.*",
         "--presimplify-rule", "SM_LeafPile=0.25",
-        "--max-prim-tris", "28000",
-        "--max-batch-tris", "44000",
-        "--proxy-max-tris", "6000",
+        "--max-prim-tris", $PresetCfg.MaxPrimTris,
+        "--max-batch-tris", $PresetCfg.MaxBatchTris,
+        "--proxy-max-tris", $PresetCfg.ProxyMaxTris,
         "--detail-boost-rule", "WallArchGrate=400000:3",
         "--detail-boost-rule", "SmallDoor=150000:3",
         "--detail-boost-rule", "SM_ThroneRoom_Wall_A5=150000:4",
         "--detail-boost-rule", "Column_Grate_B1=150000:4",
         "--vlm-max-tris", "11500000",
-        "--foliage-lod-dists", "18,45,90",
+        "--foliage-lod-dists", $PresetCfg.FoliageLodDists,
         "--sun-dir", "0.6,0.7,0.36",
         "--sun-color", "1.0,0.8,0.5",
         "--sun-illuminance", "22000"
@@ -113,6 +172,22 @@ if (-not $SkipBake) {
         $BakeArgs += "--resume"
     }
 
+    # 分区 VLM 质量档位 (仅 CourtyardCore / FullZorah 使用)
+    $VlmTier = switch ($VlmQuality) {
+        "High"   { @{ Texel = "0.085"; Tiles = "480000"; Spp = "40"; Bounces = "2"; Rays = "16"; ShTexel = "0.067"; ShTiles = "620000" } }
+        "Medium" { @{ Texel = "0.085"; Tiles = "480000"; Spp = "32"; Bounces = "1"; Rays = "16"; ShTexel = "0.067"; ShTiles = "620000" } }
+        "Fast"   { @{ Texel = "0.11";  Tiles = "360000"; Spp = "16"; Bounces = "1"; Rays = "8";  ShTexel = "0.085"; ShTiles = "480000" } }
+    }
+    $VlmZoneArgs = @(
+        "--vlm-texel-size", $VlmTier.Texel,
+        "--vlm-max-tiles", $VlmTier.Tiles,
+        "--vlm-samples", $VlmTier.Spp,
+        "--vlm-bounces", $VlmTier.Bounces,
+        "--vlm-shadow-rays", $VlmTier.Rays,
+        "--vlm-shadow-texel-size", $VlmTier.ShTexel,
+        "--vlm-shadow-max-tiles", $VlmTier.ShTiles
+    )
+
     switch ($Preset) {
         "ThroneRoom" {
             $BakeArgs += @(
@@ -134,8 +209,9 @@ if (-not $SkipBake) {
         "CourtyardCore" {
             $BakeArgs += @(
                 "--crop-aabb", "-120,-5,-120,120,45,120",
-                "--zone-size", "40",
-                "--zone-overlap", "6",
+                "--zone-size", "32",
+                "--zone-overlap", "6"
+            ) + $VlmZoneArgs + @(
                 "--probe-res", "20,8,20",
                 "--probe-spp", "48",
                 "--probe-height-band", "0.0,16.0"
@@ -144,11 +220,8 @@ if (-not $SkipBake) {
         "FullZorah" {
             $BakeArgs += @(
                 "--zone-size", "32",
-                "--zone-overlap", "6",
-                "--vlm-texel-size", "0.055",
-                "--vlm-max-tiles", "280000",
-                "--vlm-samples", "36",
-                "--vlm-shadow-texel-size", "0.04",
+                "--zone-overlap", "6"
+            ) + $VlmZoneArgs + @(
                 "--probe-res", "20,8,20",
                 "--probe-spp", "48"
             )
@@ -157,9 +230,17 @@ if (-not $SkipBake) {
 
     Write-Host "`n[Step 1] 执行 makemeshlet:" -ForegroundColor Green
     Write-Host "$MakemeshletExe $($BakeArgs -join ' ')"
-    & $MakemeshletExe @BakeArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "makemeshlet 执行失败 (退出码: $LASTEXITCODE)"
+    $LogMode = if ($VlmOnly) { "vlm" } elseif ($MeshesOnly) { "meshes" } else { "all" }
+    $LogPath = Join-Path $OutDir ("bake_{0}_{1}.log" -f $LogMode, (Get-Date -Format "yyyyMMdd_HHmmss"))
+    Write-Host "日志文件: $LogPath"
+    Start-Transcript -Path $LogPath -Append | Out-Null
+    try {
+        & $MakemeshletExe @BakeArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "makemeshlet 执行失败 (退出码: $LASTEXITCODE)"
+        }
+    } finally {
+        Stop-Transcript | Out-Null
     }
 }
 
@@ -168,21 +249,28 @@ $RendererArgs = @(
     "--width", "2560",
     "--height", "1600",
     "--scale-factor", "1.0",
-    "--render-scale", "0.4",
-    "--load-distance", "45",
-    "--unload-distance", "65",
-    "--meshlet-budget-mb", "2200",
-    "--detail-budget-mb", "1400",
-    "--detail-distance", "22",
-    "--detail-unload-distance", "32",
+    "--render-scale", "0.50",
+    "--dynamic-render-scale",
+    "--min-render-scale", "0.35",
+    "--max-render-scale", "0.50",
+    "--load-distance", $PresetCfg.LoadDist,
+    "--unload-distance", $PresetCfg.UnloadDist,
+    "--meshlet-budget-mb", "950",
+    "--gpu-reserve-mb", "2600",
+    "--detail-budget-mb", "1350",
+    "--detail-distance", $PresetCfg.DetailDist,
+    "--detail-unload-distance", $PresetCfg.DetailUnloadDist,
     "--max-spawns-per-frame", "8",
     "--shadow-size", "1024",
     "--shadow-cascades", "2",
     "--shadow-distance", "36",
     "--first-cascade-distance", "12",
-    "--meshlet-shadow-lod-error", "1.0",
-    "--meshlet-lod-error", "0.1",
-    "--meshlet-lod-far-error", "2.5",
+    "--meshlet-shadow-lod-error", "1.2",
+    "--target-fps", "58",
+    "--meshlet-lod-error", "0.20",
+    "--meshlet-lod-far-error", "2.2",
+    "--auto-lod-max-near", "1.40",
+    "--auto-lod-max-far", "4.80",
     "--meshlet-lod-near-dist", "4",
     "--meshlet-lod-far-dist", "32",
     "--vlm-level0-distance", "28",
@@ -193,7 +281,7 @@ if ($Preset -eq "ThroneRoom") {
     $RendererArgs += @("--camera-pos", "-36,5,0")
 }
 
-Write-Host "`n[Step 2] 2560x1600@0.4x (1024x640) 动作游戏渲染启动命令:" -ForegroundColor Green
+Write-Host "`n[Step 2] 2560x1600 (DRS 0.35x-0.50x + AutoLOD 58fps) 动作游戏渲染启动命令:" -ForegroundColor Green
 Write-Host "$RendererExe $($RendererArgs -join ' ')"
 
 if ($LaunchRenderer) {

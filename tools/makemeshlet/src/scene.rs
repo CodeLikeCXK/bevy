@@ -364,6 +364,8 @@ pub struct SceneExportOptions<'a> {
     pub dynamic_prefixes: &'a [String],
     pub export_textures: bool,
     pub max_texture_size: u32,
+    pub max_normal_size: u32,
+    pub max_orm_size: u32,
     /// 是否将分离的 Occlusion 与 MetallicRoughness 自动打包为单张标准 ORM 贴图
     pub pack_orm: bool,
     /// 空间自动分块网格尺寸（米，0 表示不启用空间切分）
@@ -429,6 +431,7 @@ struct VlmPlacement {
     alpha_mask_id: u32,
     alpha_cutoff: f32,
     occluder_only: bool,
+    transmission_pass_prob: f32,
 }
 
 enum PendingAssetJob {
@@ -1002,16 +1005,22 @@ pub fn run_scene_export(
         options.pack_orm,
         export_textures_active,
         options.resume,
-    );
+    )
+    .with_role_limits(options.max_normal_size, options.max_orm_size);
     if export_textures_active {
-        println!(
-            "\n[2/5] 已启用流式语义贴图导出 (源贴图={}, max_texture_size={}, pack_orm={}, resume={})...",
-            img_count,
-            if options.max_texture_size == 0 {
+        let fmt_limit = |v: u32| -> String {
+            if v == 0 {
                 "unlimited".to_string()
             } else {
-                options.max_texture_size.to_string()
-            },
+                v.to_string()
+            }
+        };
+        println!(
+            "\n[2/5] 已启用流式语义贴图导出 (源贴图={}, albedo_max={}, normal_max={}, orm_max={}, pack_orm={}, resume={})...",
+            img_count,
+            fmt_limit(options.max_texture_size),
+            fmt_limit(options.max_normal_size),
+            fmt_limit(options.max_orm_size),
             options.pack_orm,
             options.resume
         );
@@ -1245,6 +1254,7 @@ pub fn run_scene_export(
                     alpha_mask_id: u32::MAX,
                     alpha_cutoff: 0.5,
                     occluder_only: key.3 == StaticBatchVlmMode::OccluderOnly,
+                    transmission_pass_prob: 0.0,
                 });
             }
         }
@@ -1261,7 +1271,7 @@ pub fn run_scene_export(
             let mut ao_placements: Vec<VlmPlacement> = ctx
                 .vlm_placements
                 .iter()
-                .filter(|p| p.alpha_mask_id == u32::MAX)
+                .filter(|p| p.alpha_mask_id == u32::MAX && p.transmission_pass_prob <= 0.0)
                 .cloned()
                 .collect();
             apply_proxy_decimation_sloppy(&mut ao_placements, options.ao_max_tris, "AO-Proxy");
@@ -2028,6 +2038,7 @@ fn visit_node(
                             alpha_mask_id: u32::MAX,
                             alpha_cutoff: 0.5,
                             occluder_only: tags.vlm_occluder_only,
+                            transmission_pass_prob: 0.0,
                         });
                     }
                     if tags.vlm_occluder_only && ctx.options.vlm.enabled {
@@ -2265,6 +2276,7 @@ fn visit_node(
                             alpha_mask_id: u32::MAX,
                             alpha_cutoff: 0.5,
                             occluder_only: true,
+                            transmission_pass_prob: 0.0,
                         });
                     }
                     ctx.vlm_opaque_occluder_prims += active_worlds.len();
@@ -2308,11 +2320,22 @@ fn visit_node(
                     .collect::<Vec<_>>()
                     .join("_");
 
+                let is_vlm_translucent = ctx.options.vlm.enabled
+                    && ctx.options.vlm.translucent_transmission
+                    && !is_dynamic_by_prefix
+                    && tags.bevy_tag != "MESHLET_DYN"
+                    && tags.bevy_tag != "MESH3D_DYN"
+                    && node.skin().is_none()
+                    && tags.vlm_shadow != Some(false)
+                    && (is_transmissive
+                        || tags.bevy_tag == "MESH3D_TRANS"
+                        || (alpha_mode == gltf::material::AlphaMode::Blend && !force_lod_alpha_mask));
+
                 let vlm_excluded = is_dynamic_by_prefix
                     || tags.bevy_tag == "MESHLET_DYN"
                     || tags.bevy_tag == "MESH3D_DYN"
                     || tags.vlm_shadow == Some(false)
-                    || is_transmissive
+                    || (is_transmissive && !is_vlm_translucent)
                     || node.skin().is_some();
 
                 let effective_is_mask =
@@ -2323,7 +2346,7 @@ fn visit_node(
                         if ctx.options.vlm.enabled {
                             ctx.vlm_excluded_foliage_prims += active_worlds.len();
                         }
-                    } else if alpha_mode == gltf::material::AlphaMode::Opaque {
+                    } else if alpha_mode == gltf::material::AlphaMode::Opaque && !is_vlm_translucent {
                         let local_n = ensure_local_normals(&positions, normals.as_deref(), &indices);
                         let mat_info = ctx
                             .vlm_materials
@@ -2354,46 +2377,60 @@ fn visit_node(
                                 alpha_mask_id: u32::MAX,
                                 alpha_cutoff: 0.5,
                                 occluder_only: tags.vlm_occluder_only,
+                                transmission_pass_prob: 0.0,
                             });
                         }
                         if tags.vlm_occluder_only {
                             ctx.vlm_opaque_occluder_prims += active_worlds.len();
                         }
-                    } else if ctx.options.vlm.alpha_mask_shadows && effective_is_mask {
+                    } else if is_vlm_translucent || (ctx.options.vlm.alpha_mask_shadows && effective_is_mask) {
                         let base_alpha = gltf_mat.pbr_metallic_roughness().base_color_factor()[3];
                         let raw_cutoff = gltf_mat.alpha_cutoff().unwrap_or(0.5);
-                        if base_alpha > 1e-4 && raw_cutoff <= base_alpha {
+                        let pass_prob = if is_vlm_translucent {
+                            if is_transmissive {
+                                transmission.clamp(0.15, 0.95)
+                            } else {
+                                (1.0 - base_alpha).clamp(0.2, 0.92)
+                            }
+                        } else {
+                            0.0
+                        };
+                        if is_vlm_translucent || (base_alpha > 1e-4 && raw_cutoff <= base_alpha) {
                             let base_info = gltf_mat.pbr_metallic_roughness().base_color_texture();
-                            let mask_id_opt = if let Some(ref info) = base_info {
-                                let img_idx = info.texture().source().index();
-                                let sampler = info.texture().sampler();
-                                let wrap_u = gltf_wrap_to_vlm_code(sampler.wrap_s());
-                                let wrap_v = gltf_wrap_to_vlm_code(sampler.wrap_t());
-                                *ctx.alpha_mask_cache
-                                    .entry((img_idx, wrap_u, wrap_v))
-                                    .or_insert_with(|| {
-                                        if let Some(ImageSourceRef::Legacy { image_index }) =
-                                            ctx.gltf.classify_image(img_idx)
-                                        {
-                                            ctx.gltf.decode_legacy_image(image_index).ok().and_then(
-                                                |img| {
-                                                    build_alpha_mask_from_gltf_image(
-                                                        &img,
-                                                        ctx.options.vlm.alpha_mask_max_size,
-                                                        wrap_u,
-                                                        wrap_v,
-                                                    )
-                                                    .map(|m| {
-                                                        let id = ctx.vlm_alpha_masks.len() as u32;
-                                                        ctx.vlm_alpha_masks.push(m);
-                                                        id
-                                                    })
-                                                },
-                                            )
-                                        } else {
-                                            None
-                                        }
-                                    })
+                            let mask_id_opt = if ctx.options.vlm.alpha_mask_shadows {
+                                if let Some(ref info) = base_info {
+                                    let img_idx = info.texture().source().index();
+                                    let sampler = info.texture().sampler();
+                                    let wrap_u = gltf_wrap_to_vlm_code(sampler.wrap_s());
+                                    let wrap_v = gltf_wrap_to_vlm_code(sampler.wrap_t());
+                                    *ctx.alpha_mask_cache
+                                        .entry((img_idx, wrap_u, wrap_v))
+                                        .or_insert_with(|| {
+                                            if let Some(ImageSourceRef::Legacy { image_index }) =
+                                                ctx.gltf.classify_image(img_idx)
+                                            {
+                                                ctx.gltf.decode_legacy_image(image_index).ok().and_then(
+                                                    |img| {
+                                                        build_alpha_mask_from_gltf_image(
+                                                            &img,
+                                                            ctx.options.vlm.alpha_mask_max_size,
+                                                            wrap_u,
+                                                            wrap_v,
+                                                        )
+                                                        .map(|m| {
+                                                            let id = ctx.vlm_alpha_masks.len() as u32;
+                                                            ctx.vlm_alpha_masks.push(m);
+                                                            id
+                                                        })
+                                                    },
+                                                )
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             };
@@ -2411,7 +2448,11 @@ fn visit_node(
                                     emissive: [0.0, 0.0, 0.0],
                                     double_sided: true,
                                 });
-                            let eff_cutoff = (raw_cutoff / base_alpha).clamp(0.0, 1.001);
+                            let eff_cutoff = if is_vlm_translucent {
+                                0.5
+                            } else {
+                                (raw_cutoff / base_alpha).clamp(0.0, 1.001)
+                            };
                             let geom = get_or_insert_vlm_geom(
                                 &mut ctx.vlm_unique_geoms,
                                 (mesh.index(), prim_idx, mask_id_opt.is_some()),
@@ -2433,9 +2474,12 @@ fn visit_node(
                                     alpha_mask_id: mask_id_opt.unwrap_or(u32::MAX),
                                     alpha_cutoff: eff_cutoff,
                                     occluder_only: true,
+                                    transmission_pass_prob: pass_prob,
                                 });
                             }
-                            ctx.vlm_alpha_mask_prims += active_worlds.len();
+                            if !is_vlm_translucent {
+                                ctx.vlm_alpha_mask_prims += active_worlds.len();
+                            }
                         }
                     }
                 }
@@ -2635,6 +2679,7 @@ fn visit_node(
                                         alpha_mask_id: u32::MAX,
                                         alpha_cutoff: 0.5,
                                         occluder_only: tags.vlm_occluder_only,
+                                        transmission_pass_prob: 0.0,
                                     });
                                 }
                                 if tags.vlm_occluder_only {
@@ -3588,19 +3633,24 @@ fn push_zone_placement(
     core_xz: Option<[f32; 4]>,
     expanded_xz: Option<[f32; 4]>,
 ) {
-    let (Some(core), Some(expanded)) = (core_xz, expanded_xz) else {
-        collector.push_indexed_mesh_ex(
+    let push_slice = |col: &mut VlmSceneCollector, idxs: &[u32], occluder_only: bool| {
+        col.push_indexed_mesh_with_transmission(
             &p.geom.positions,
             &p.geom.normals,
             p.geom.uvs.as_deref(),
-            &p.geom.indices,
+            idxs,
             p.world.as_ref(),
             p.mat_info,
             p.uv_tf,
             p.alpha_mask_id,
             p.alpha_cutoff,
-            p.occluder_only,
+            occluder_only,
+            p.transmission_pass_prob,
         );
+    };
+
+    let (Some(core), Some(expanded)) = (core_xz, expanded_xz) else {
+        push_slice(collector, &p.geom.indices, p.occluder_only);
         return;
     };
 
@@ -3617,18 +3667,7 @@ fn push_zone_placement(
         && p.aabb_min[2] >= tile_xz[2]
         && p.aabb_max[2] <= tile_xz[3]
     {
-        collector.push_indexed_mesh_ex(
-            &p.geom.positions,
-            &p.geom.normals,
-            p.geom.uvs.as_deref(),
-            &p.geom.indices,
-            p.world.as_ref(),
-            p.mat_info,
-            p.uv_tf,
-            p.alpha_mask_id,
-            p.alpha_cutoff,
-            p.occluder_only,
-        );
+        push_slice(collector, &p.geom.indices, p.occluder_only);
         return;
     }
 
@@ -3657,32 +3696,10 @@ fn push_zone_placement(
     }
 
     if !core_indices.is_empty() {
-        collector.push_indexed_mesh_ex(
-            &p.geom.positions,
-            &p.geom.normals,
-            p.geom.uvs.as_deref(),
-            &core_indices,
-            p.world.as_ref(),
-            p.mat_info,
-            p.uv_tf,
-            p.alpha_mask_id,
-            p.alpha_cutoff,
-            p.occluder_only,
-        );
+        push_slice(collector, &core_indices, p.occluder_only);
     }
     if !margin_indices.is_empty() {
-        collector.push_indexed_mesh_ex(
-            &p.geom.positions,
-            &p.geom.normals,
-            p.geom.uvs.as_deref(),
-            &margin_indices,
-            p.world.as_ref(),
-            p.mat_info,
-            p.uv_tf,
-            p.alpha_mask_id,
-            p.alpha_cutoff,
-            true,
-        );
+        push_slice(collector, &margin_indices, true);
     }
 }
 

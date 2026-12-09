@@ -66,6 +66,14 @@ struct Args {
     #[arg(long, default_value_t = 1024)]
     max_texture_size: u32,
 
+    /// 法线贴图最大边长（像素）；未指定时默认跟随 --max-texture-size，0 表示不限制
+    #[arg(long)]
+    max_normal_size: Option<u32>,
+
+    /// ORM / Occlusion / MetallicRoughness 贴图最大边长（像素）；未指定时默认跟随 --max-texture-size，0 表示不限制
+    #[arg(long)]
+    max_orm_size: Option<u32>,
+
     /// 禁用将分离的 Occlusion 与 MetallicRoughness 贴图自动打包为单张标准 ORM 贴图（默认开启自动打包）
     #[arg(long, default_value_t = false)]
     no_pack_orm: bool,
@@ -181,6 +189,18 @@ struct Args {
     /// VLM AlphaMask 透射遮罩降采样最大边长（像素，默认 256，范围 64..=1024）
     #[arg(long, default_value_t = 256)]
     vlm_alpha_mask_size: u32,
+
+    /// 禁用 VLM 独立太阳阴影层的方差稀疏边缘压缩（退化为全砖块密集阴影层）
+    #[arg(long, default_value_t = false)]
+    no_vlm_sparse_shadow: bool,
+
+    /// 禁用 `.vlm.bin` v3 方向辐射照度梯度图集生成
+    #[arg(long, default_value_t = false)]
+    no_vlm_directional: bool,
+
+    /// 禁用静态半透明物体（玻璃/AlphaBlend）对 VLM 的彩色透射色溢阴影烘焙
+    #[arg(long, default_value_t = false)]
+    no_vlm_translucent: bool,
 
     /// 启用植被/离散叶片 Meshlet 构建模式（空间邻近聚类 + sloppy 远景兜底简化；场景模式下也可由节点 extras bevy_foliage=true 逐物体触发）
     #[arg(long, default_value_t = false)]
@@ -360,6 +380,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use_gpu: !args.vlm_cpu,
         alpha_mask_shadows: !args.no_vlm_alpha_mask_shadows,
         alpha_mask_max_size: args.vlm_alpha_mask_size.clamp(64, 1024),
+        shadow_sparse_edges: !args.no_vlm_sparse_shadow,
+        directional_gradient: !args.no_vlm_directional,
+        translucent_transmission: !args.no_vlm_translucent,
         ..Default::default()
     };
 
@@ -556,6 +579,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dynamic_prefixes: &args.dynamic_prefixes,
             export_textures: args.export_textures,
             max_texture_size: args.max_texture_size,
+            max_normal_size: args.max_normal_size.unwrap_or(args.max_texture_size),
+            max_orm_size: args.max_orm_size.unwrap_or(args.max_texture_size),
             pack_orm: !args.no_pack_orm,
             grid_size: args.grid_size,
             max_batch_tris: args.max_batch_tris,

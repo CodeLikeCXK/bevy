@@ -6,7 +6,7 @@
 
 - **Meshlet 资产（`.meshlet_mesh`）**：支持自动退化三角面清洗、空间网格分块、批次面数上限拆分、自动实例化去重与离线逐顶点 AO 烘焙；
 - **标准多级 LOD 资产（`.mesh3d_lod`）**：针对植被、镂空（`AlphaMode::Mask`）及玻璃/半透明件（`AlphaMode::Blend`）自动使用 `meshopt` 生成多级 LOD；
-- **静态表面虚拟光照贴图（`.vlm.bin`）**：免 UV2 的空间哈希 8×8 表面砖块离线路径追踪烘焙器，支持 headless `wgpu` GPU 加速（自动回退多线程 CPU），同时输出间接漫反射 GI + 局部光阴影（RGB）与主平行光软阴影遮罩（A）；
+- **静态表面虚拟光照贴图（`.vlm.bin` v3）**：免 UV2 的空间哈希 8×8 表面砖块离线路径追踪烘焙器，内置 **4-Wide SAH QBVH（含空间分割）**、**2D 环形蓝噪声 + R2 低差异序列**与 **headless `wgpu` Compute 加速**（自动回退多线程 CPU）；支持联合输出间接漫反射 GI（`Rgba16Float`）、方向辐射照度梯度图集（`Rgb10a2Unorm` 法线贴图逐像素重光照）、稀疏边缘高精度太阳软阴影层（`R8Unorm 2DArray`）及静态半透明玻璃/材质的彩色滤光透射阴影；
 - **统一场景清单（`.meshlet_scene.json`）**：记录去重 PBR 材质、Meshlet / Mesh3d 实例、空间分块、灯光、`World HDRI`、Gameplay 标记点与 `.vlm.bin` 引用，供渲染器直接流送加载。
 
 ---
@@ -169,13 +169,22 @@ cargo build --release --package makemeshlet --features gui --bins
 | `--vlm-only` | Flag | `false` | 仅烘焙 `<stem>.vlm.bin`，自动隐含 `--scene` 并关闭贴图导出、逐顶点 AO 与 Meshlet/LOD 构建；若输出目录已有 `.meshlet_scene.json`，仅无损更新其 `vlm_file` 字段。 |
 | `--vlm-texel-size <F32>` | `f32` | `0.06` | Level 0 单纹素物理尺寸（米，默认 `0.06 m = 6 cm`，单个 `8×8` 砖块覆盖 `48 cm × 48 cm`）。当场景静态总表面积或实际体素化砖块数超出硬件安全上限（`240,000` 砖块）时，工具会自动按比例放宽实际 `texel_size`。 |
 | `--vlm-levels <U32>` | `u32` | `2` | 空间多级 LOD 层数（有效范围 `1..=3`）。默认 `2` 层：Level 0 近景精细采样 + Level 1（`2×` 纹素尺寸）远景与兜底回退。 |
-| `--vlm-samples <U32>` | `u32` | `32` | 每个有效纹素在单次间接反弹中的半球路径追踪采样数（配合切平面 `3×3` 法线感知平滑，仅作用于 RGB）。 |
+| `--vlm-samples <U32>` | `u32` | `32` | 每个有效纹素在单次间接反弹中的半球路径追踪采样数（配合 `2D` 环形蓝噪声 + `R2` 序列、阴影边缘精确重追与切平面 `3×3` 法线感知双边平滑）。 |
 | `--vlm-bounces <U32>` | `u32` | `2` | 基于空间哈希缓存自举的多跳间接漫反射迭代次数（`0` 表示仅烘焙直接局部光与太阳软阴影，不计算间接反弹）。 |
-| `--vlm-sun-angle-deg <F32>` | `f32` | `0.8` | 主平行光（Sun）软阴影视锥角半径（度）。`> 0` 时发射 8 条锥形软阴影射线，`0` 时退化为单条硬阴影射线。 |
+| `--vlm-sun-angle-deg <F32>` | `f32` | `0.8` | 主平行光（Sun）软阴影视锥角半径（度）。`> 0` 时发射锥形软阴影射线（默认 `--vlm-shadow-rays 24`），`0` 时退化为单条硬阴影射线。 |
+| `--vlm-shadow-rays <U32>` | `u32` | `24` | 每个纹素的太阳软阴影锥形采样射线数。 |
 | `--vlm-gi-scale <F32>` | `f32` | `1.0` | 间接漫反射反弹强度倍率。 |
+| `--vlm-shadow-texel-size <F32>` | `f32` | `0.035` | 独立高精度太阳软阴影层的 Level 0 纹素尺寸（米，默认 `3.5 cm`；设为 `<= 0` 关闭独立阴影层）。 |
+| `--vlm-shadow-levels <U32>` | `u32` | `1` | 独立高精度太阳阴影层的空间 LOD 层数（`1..=2`）。 |
+| `--vlm-shadow-max-tiles <USIZE>` | `usize` | `800000` | 独立太阳阴影层的安全砖块上限。 |
 | `--vlm-light-clearance <F32>` | `f32` | `0.35` | 静态点光源 / 聚光灯阴影射线终点处的灯具避让半径（米），用于跳过铁艺灯笼/灯罩自身几何体，消除灯架遮挡产生的圆点走样。 |
 | `--vlm-light-radius <F32>` | `f32` | `0.15` | 静态点光源 / 聚光灯球面软阴影采样半径（米，6-ray 采样生成柔和半影）。 |
-| `--vlm-cpu` | Flag | `false` | 强制使用多线程 CPU 后端烘焙 VLM。默认优先启用 headless `wgpu` Compute Shader GPU 加速（支持 DX12 512 MB 双三角形分片缓冲与分批提交防 TDR），当硬件不满足条件或初始化失败时自动回退至 CPU。 |
+| `--no-vlm-alpha-mask-shadows` | Flag | `false` | 禁用静态 `AlphaMode::Mask` 物件（如树叶/镂空栏杆）的 VLM 透明穿透阴影烘焙。 |
+| `--vlm-alpha-mask-size <U32>` | `u32` | `256` | VLM AlphaMask 透射遮罩降采样最大边长（像素，范围 `64..=1024`）。 |
+| `--no-vlm-sparse-shadow` | Flag | `false` | 禁用独立太阳阴影层的方差稀疏边缘压缩（默认开启：剔除全亮/全暗一致砖块并对半影边缘砖块做 1 砖块+`±1` 切片双线性足迹膨胀）。 |
+| `--no-vlm-directional` | Flag | `false` | 禁用 `.vlm.bin` v3 方向辐射照度梯度图集生成（保留兼容 v1/v2 运行时环境光比值法线重光照）。 |
+| `--no-vlm-translucent` | Flag | `false` | 禁用静态半透明物件（`MESH3D_TRANS` / `AlphaMode::Blend` / 玻璃透射材质）的随机彩色滤光透射阴影与色溢烘焙。 |
+| `--vlm-cpu` | Flag | `false` | 强制使用多线程 CPU 后端烘焙 VLM。默认优先启用 headless `wgpu` Compute Shader GPU 加速（支持 DX12 512 MB 四三角形分片缓冲与分批提交防 TDR），当硬件不满足条件或初始化失败时自动回退至 CPU。 |
 
 ---
 
@@ -188,7 +197,7 @@ cargo build --release --package makemeshlet --features gui --bins
 | `MESHLET_STATIC`（默认） | 不透明静态高模：按 `(chunk, material_id, cast_shadows, batch_seq)` 合并为静态 `.meshlet_mesh`，并参与全局 AO 与 VLM 烘焙。 |
 | `MESHLET_DYN` | 动态独立高模：保留局部坐标与节点独立实例，去重构建 `.meshlet_mesh`，不参与静态合并与静态 VLM 烘焙。 |
 | `MESH3D_LOD` | 标准多级 LOD 网格（植被/镂空/中低模件）：使用 `meshopt` 自动生成多级 `.mesh3d_lod`（默认比例 `1.0, 0.4, 0.15`，距离 `18, 45, 120 m`）。不透明静态 `MESH3D_LOD` 同样会参与全局 AO 与 VLM 遮挡。 |
-| `MESH3D_TRANS` | 半透明/玻璃件：保存为单级 `.mesh3d_lod` 并附带剔除距离（默认 `18, 30 m`）。 |
+| `MESH3D_TRANS` | 半透明/玻璃件：保存为单级 `.mesh3d_lod` 并附带剔除距离（默认 `18, 30 m`）；开启 VLM 时还会作为静态滤色透射遮挡体参与彩色阴影与色溢烘焙（可用 `--no-vlm-translucent` 关闭）。 |
 | `GAME_SPAWN` | 仅提取世界位姿与 `bevy_spawn_group` 写入 `gameplay_markers`，不导出渲染网格。 |
 | `GAME_COLLIDER` | 跳过渲染网格导出。 |
 
@@ -225,7 +234,7 @@ out/
 本工具及配套 Bevy 渲染管线中的 **Surface Tangent-Plane SpatialHash Virtual Lightmap（VLM）** 模块，受到以下项目及其 README 与文档中所述思路的启发：
 
 - **参考项目**：[johanholwerda/virtualLightmaps — Irradiance cache with hashed lightmap tiles](https://github.com/johanholwerda/virtualLightmaps)（作者：Johan Holwerda）
-- **受启发的思路**：用开放寻址哈希表索引紧凑的 8×8 光照砖块；哈希结构本身充当 Radiance Cache，用于多跳间接光自举；按距离选择不同的纹素密度（LOD）。
+- **受启发的思路**：用开放寻址哈希表索引紧凑的 8×8 光照砖块；哈希结构本身充当 Radiance Cache，用于多跳间接光自举；按距离选择不同的纹素密度（LOD）；以及原项目后续演进的方向性辐照度梯度图集（Directional Irradiance Gradient）+ 非对称有理函数重光照、方差稀疏边缘阴影砖块压缩、2D 环形蓝噪声 + R2 序列收敛采样、掠射角 LOD 距离修正与层间混合、4-Wide SAH BVH（含大三角形空间分割）和半透明物体随机滤色透射思路。
 
 ### 6.2 相同之处（如实披露）
 
@@ -250,9 +259,10 @@ out/
 本工具并非原样复制原项目代码。离线烘焙器、headless `wgpu` 计算后端、`BVVLM001` 文件格式以及 Bevy 运行时采样路径（`crates/bevy_pbr/src/light_probe/virtual_lightmap.rs`、`virtual_lightmap.wesl`）均针对 Bevy Meshlet 管线编写。主要扩展包括：
 
 - 6 主轴法向切平面 + 深度切片（`w_slice`）表面光栅化，以及面向高模 3D 浮雕网格的最外层表皮择优与跨切片提升机制；
-- 带 1px 跨邻块无缝边框的 `10×10` 物理砖块与硬件双线性 `Rgba16Float` 2D 图集打包；
-- `RGB`（局部光阴影漫反射 + 多跳间接 GI）与 `A`（主平行光软阴影遮罩 Shadow Mask）四通道联合编码；
-- 适配 DX12 512 MB 单 Storage Buffer 上限的双三角形分片缓冲与分批提交调度。
+- 带 1px 跨邻块无缝边框的 `10×10` 物理砖块与硬件双线性 `Rgba16Float` GI 2D 图集、同伴 `Rgb10a2Unorm` 方向梯度图集（v3），以及方差稀疏边缘压缩（1 砖块+`±1` 切片足迹膨胀）+ 蓝噪声抖动 `R8Unorm 2DArray` 独立高精度太阳软阴影层；
+- `RGB`（局部光阴影漫反射 + 多跳间接 GI）与 `A`（主平行光软阴影遮罩 Shadow Mask）四通道联合编码，配合烘焙期阴影边缘太阳射线精确重追（`0.02 < sun_vis < 0.98`）、物理 Firefly 亮度标定、64 纹素收敛自检以及半透明材质彩色透射阴影；
+- 运行时（`virtual_lightmap.wesl` / `pbr_functions.wesl`）支持掠射角 LOD 距离校正、相邻层级平滑混叠（`0.72×..1.0×`）与 v3 切向法线贴图逐像素有理重光照（兼容 v1/v2 资产）；
+- 4-Wide 折叠 32-bin SAH QBVH（含 25% 引用预算的大三角形空间分割）与适配 DX12 512 MB 单 Storage Buffer 上限的四三角形分片缓冲。
 
 ### 6.5 许可与授权状态
 

@@ -11,12 +11,12 @@ use bevy_math::{Vec2, Vec3};
 use bytemuck::{Pod, Zeroable};
 
 use crate::vlm_baker::{
-    BakedLocalLight, BakedSunLight, ShadowTileRaster, SkySampler, TileCoord, TileData,
-    VlmBakeConfig, VlmBvh, f32_to_f16_bits, shadow_texel_surface_pos_and_normal,
-    texel_surface_pos_and_normal,
+    BLUE_NOISE_SIZE, BakedLocalLight, BakedSunLight, QBVH_EMPTY, QbvhNode, ShadowTileRaster,
+    SkySampler, TileCoord, TileData, VlmBakeConfig, VlmBvh, blue_noise_table,
+    compute_firefly_max_lum, dither_unorm8_with_blue_noise, f32_to_f16_bits,
+    shadow_texel_surface_pos_and_normal, texel_blue_noise_coords, texel_surface_pos_and_normal,
 };
 
-const BVH_LEAF_BIT: u32 = 0x8000_0000;
 const WORKGROUP_SIZE: u32 = 64;
 const DIRECT_CHUNK_TEXELS: u32 = 8192;
 const SHADOW_CHUNK_TEXELS: u32 = 16384;
@@ -29,10 +29,15 @@ const BOUNCE_SAMPLE_BATCH: u32 = 16;
 const DX12_SAFE_MAX_STORAGE_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
 /// 单个三角形 Storage Buffer 容量上限 (6,291,456 tris × 64B = 384 MB < 512 MB)，超出部分放入 tris_1 双缓冲
 const TRIS_PER_BUFFER: usize = 6_291_456;
-/// 单次常驻显存的有效纹素窗口上限 (104.8 万纹素 × 80B = 80 MB)
-const MAX_ACTIVE_SLICE_TEXELS: usize = 1_048_576;
+/// 单次常驻显存的有效纹素窗口上限 (786,432 纹素 × 112B = 84 MB)
+const MAX_ACTIVE_SLICE_TEXELS: usize = 786_432;
 /// 独立阴影 Pass 单次滑窗纹素上限 (104.8 万纹素 × 32B = 32 MB)
 const MAX_SHADOW_SLICE_TEXELS: usize = 1_048_576;
+
+#[inline]
+fn pack_level_and_bn(level: u32, bn_x: u32, bn_y: u32) -> u32 {
+    (bn_x & 63) | ((bn_y & 63) << 6) | (level << 12)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -66,18 +71,9 @@ struct GpuBakeParams {
     sky_scale: f32,
 
     has_alpha_masks: u32,
-    _pad0: u32,
-    _pad1: u32,
+    firefly_max_lum: f32,
+    has_translucent: u32,
     _pad2: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuBvhNode {
-    aabb_min: [f32; 3],
-    left_or_first: u32,
-    aabb_max: [f32; 3],
-    right_or_count: u32,
 }
 
 #[repr(C)]
@@ -89,7 +85,7 @@ struct GpuTri {
     n1_oct: u32,
     e2: [f32; 3],
     n2_oct: u32,
-    /// x = oct geom_normal, y = rgba8unorm(albedo, double_sided), z = f16x2(emissive.rg), w = f16x2(emissive.b, 0)
+    /// x = oct geom_normal, y = rgba8unorm(albedo, double_sided), z = f16x2(emissive.rg), w = f16x2(emissive.b, transmission_pass_prob)
     meta: [u32; 4],
 }
 
@@ -108,10 +104,12 @@ struct GpuActiveTexel {
     pos: [f32; 3],
     tile_texel_idx: u32,
     normal: [f32; 3],
-    level: u32,
+    level_and_bn: u32,
     sun_direct_and_vis: [f32; 4],
     local_direct_and_pad: [f32; 4],
     indirect_and_pad: [f32; 4],
+    local_grad_and_pad: [f32; 4],
+    indirect_grad_and_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -120,14 +118,14 @@ struct GpuShadowTexel {
     pos: [f32; 3],
     vis_out: f32,
     normal: [f32; 3],
-    level: u32,
+    level_and_bn: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<GpuBakeParams>() == 128);
-const _: () = assert!(std::mem::size_of::<GpuBvhNode>() == 32);
+const _: () = assert!(std::mem::size_of::<QbvhNode>() == 112);
 const _: () = assert!(std::mem::size_of::<GpuTri>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuLocalLight>() == 64);
-const _: () = assert!(std::mem::size_of::<GpuActiveTexel>() == 80);
+const _: () = assert!(std::mem::size_of::<GpuActiveTexel>() == 112);
 const _: () = assert!(std::mem::size_of::<GpuShadowTexel>() == 32);
 
 #[inline]
@@ -239,6 +237,19 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn texture_2d_unfilterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 fn pop_error_scopes(
     validation_scope: wgpu::ErrorScopeGuard,
     oom_scope: wgpu::ErrorScopeGuard,
@@ -301,6 +312,7 @@ pub(crate) struct VlmGpuContext {
     limits: wgpu::Limits,
     node_count: u32,
     has_alpha_masks: bool,
+    has_translucent: bool,
     scene_gpu_bytes: usize,
     params_buf: wgpu::Buffer,
     bvh_buf: wgpu::Buffer,
@@ -309,6 +321,7 @@ pub(crate) struct VlmGpuContext {
     tris_2_buf: wgpu::Buffer,
     tris_3_buf: wgpu::Buffer,
     alpha_data_buf: wgpu::Buffer,
+    blue_noise_view: wgpu::TextureView,
     direct_bgl: wgpu::BindGroupLayout,
     direct_pipeline: wgpu::ComputePipeline,
     bounce_bgl: wgpu::BindGroupLayout,
@@ -383,22 +396,18 @@ impl VlmGpuContext {
         let limits = device.limits();
         let adapter_label = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
 
-        let gpu_nodes: Vec<GpuBvhNode> = if bvh.nodes.is_empty() {
-            vec![GpuBvhNode::zeroed()]
+        let gpu_nodes: &[QbvhNode] = if bvh.is_empty() {
+            &[QbvhNode {
+                child_min_x: [0.0; 4],
+                child_max_x: [0.0; 4],
+                child_min_y: [0.0; 4],
+                child_max_y: [0.0; 4],
+                child_min_z: [0.0; 4],
+                child_max_z: [0.0; 4],
+                children: [QBVH_EMPTY; 4],
+            }]
         } else {
-            bvh.nodes
-                .iter()
-                .map(|n| GpuBvhNode {
-                    aabb_min: n.aabb_min,
-                    left_or_first: n.left_or_first,
-                    aabb_max: n.aabb_max,
-                    right_or_count: if n.tri_count > 0 {
-                        (n.tri_count & 0x7FFF_FFFF) | BVH_LEAF_BIT
-                    } else {
-                        n.right_child
-                    },
-                })
-                .collect()
+            &bvh.qbvh_nodes
         };
 
         let gpu_tris: Vec<GpuTri> = if bvh.tris.is_empty() {
@@ -422,7 +431,7 @@ impl VlmGpuContext {
                             if t.double_sided { 1.0 } else { 0.0 },
                         ),
                         pack_f16x2(t.emissive[0], t.emissive[1]),
-                        pack_f16x2(t.emissive[2], 0.0),
+                        pack_f16x2(t.emissive[2], t.transmission_pass_prob),
                     ],
                 })
                 .collect()
@@ -442,7 +451,7 @@ impl VlmGpuContext {
         let bvh_buf = create_buffer_with_bytes(
             &device,
             "vlm_bvh_nodes",
-            bytemuck::cast_slice(&gpu_nodes),
+            bytemuck::cast_slice(gpu_nodes),
             wgpu::BufferUsages::STORAGE,
             true,
             &limits,
@@ -491,30 +500,34 @@ impl VlmGpuContext {
         )?;
 
         let mut has_alpha_masks = false;
-        let alpha_words: Vec<u32> = if !bvh.alpha_masks.is_empty()
-            && bvh.tris.iter().any(|t| t.alpha_mask_id != u32::MAX)
-        {
+        // words[0] = alpha_table_offset (0xFFFF_FFFF = 无遮罩); 紧随 leaf_tri_indices; 其后为 alpha table + mask data
+        let mut alpha_words: Vec<u32> = Vec::with_capacity(1 + bvh.leaf_tri_indices.len());
+        alpha_words.push(u32::MAX);
+        alpha_words.extend_from_slice(&bvh.leaf_tri_indices);
+        if !bvh.alpha_masks.is_empty() && bvh.tris.iter().any(|t| t.alpha_mask_id != u32::MAX) {
             has_alpha_masks = true;
             let tri_count = bvh.tris.len();
-            let mut words = vec![u32::MAX; tri_count];
+            let alpha_table_offset = alpha_words.len() as u32;
+            alpha_words[0] = alpha_table_offset;
+            alpha_words.resize(alpha_words.len() + tri_count, u32::MAX);
 
             let mut mask_desc_offsets = Vec::with_capacity(bvh.alpha_masks.len());
             for mask in &bvh.alpha_masks {
-                let desc_off = words.len() as u32;
+                let desc_off = alpha_words.len() as u32;
                 mask_desc_offsets.push(desc_off);
                 let pixel_off = desc_off + 4;
                 let wrap_packed =
                     (mask.wrap_u as u32 & 3) | ((mask.wrap_v as u32 & 3) << 2);
-                words.push(pixel_off);
-                words.push(mask.width);
-                words.push(mask.height);
-                words.push(wrap_packed);
+                alpha_words.push(pixel_off);
+                alpha_words.push(mask.width);
+                alpha_words.push(mask.height);
+                alpha_words.push(wrap_packed);
                 for chunk in mask.pixels.chunks(4) {
                     let mut w = 0u32;
                     for (bi, &b) in chunk.iter().enumerate() {
                         w |= (b as u32) << (bi * 8);
                     }
-                    words.push(w);
+                    alpha_words.push(w);
                 }
             }
 
@@ -522,22 +535,22 @@ impl VlmGpuContext {
                 if tri.alpha_mask_id != u32::MAX
                     && let Some(&desc_off) = mask_desc_offsets.get(tri.alpha_mask_id as usize)
                 {
-                    let rec_off = words.len() as u32;
-                    words[ti] = rec_off;
-                    words.push(tri.uv0[0].to_bits());
-                    words.push(tri.uv0[1].to_bits());
-                    words.push(tri.uv1[0].to_bits());
-                    words.push(tri.uv1[1].to_bits());
-                    words.push(tri.uv2[0].to_bits());
-                    words.push(tri.uv2[1].to_bits());
-                    words.push(desc_off);
-                    words.push(tri.alpha_cutoff.to_bits());
+                    let rec_off = alpha_words.len() as u32;
+                    alpha_words[alpha_table_offset as usize + ti] = rec_off;
+                    alpha_words.push(tri.uv0[0].to_bits());
+                    alpha_words.push(tri.uv0[1].to_bits());
+                    alpha_words.push(tri.uv1[0].to_bits());
+                    alpha_words.push(tri.uv1[1].to_bits());
+                    alpha_words.push(tri.uv2[0].to_bits());
+                    alpha_words.push(tri.uv2[1].to_bits());
+                    alpha_words.push(desc_off);
+                    alpha_words.push(tri.alpha_cutoff.to_bits());
                 }
             }
-            words
-        } else {
-            vec![u32::MAX; 4]
-        };
+        }
+        if alpha_words.len() < 4 {
+            alpha_words.resize(4, u32::MAX);
+        }
 
         let alpha_data_buf = create_buffer_with_bytes(
             &device,
@@ -547,6 +560,43 @@ impl VlmGpuContext {
             true,
             &limits,
         )?;
+
+        let bn_table = blue_noise_table();
+        let bn_size = BLUE_NOISE_SIZE as u32;
+        let blue_noise_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vlm_blue_noise_tex"),
+            size: wgpu::Extent3d {
+                width: bn_size,
+                height: bn_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &blue_noise_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bn_table.rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bn_size * 4),
+                rows_per_image: Some(bn_size),
+            },
+            wgpu::Extent3d {
+                width: bn_size,
+                height: bn_size,
+                depth_or_array_layers: 1,
+            },
+        );
+        let blue_noise_view = blue_noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vlm_bake_wgsl"),
@@ -577,6 +627,7 @@ impl VlmGpuContext {
                 storage_entry(11, true),
                 storage_entry(13, true),
                 storage_entry(14, true),
+                texture_2d_unfilterable_entry(15),
             ],
         });
         let direct_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -608,6 +659,7 @@ impl VlmGpuContext {
                 storage_entry(11, true),
                 storage_entry(13, true),
                 storage_entry(14, true),
+                texture_2d_unfilterable_entry(15),
             ],
         });
         let bounce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -635,6 +687,7 @@ impl VlmGpuContext {
                 storage_entry(11, true),
                 storage_entry(13, true),
                 storage_entry(14, true),
+                texture_2d_unfilterable_entry(15),
             ],
         });
         let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -665,6 +718,7 @@ impl VlmGpuContext {
                 storage_entry(12, false),
                 storage_entry(13, true),
                 storage_entry(14, true),
+                texture_2d_unfilterable_entry(15),
             ],
         });
         let probe_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -683,11 +737,11 @@ impl VlmGpuContext {
 
         pop_error_scopes(validation_scope, oom_scope, "GPU 上下文与管线初始化")?;
 
-        let scene_gpu_bytes = std::mem::size_of_val(gpu_nodes.as_slice())
+        let scene_gpu_bytes = std::mem::size_of_val(gpu_nodes)
             + std::mem::size_of_val(gpu_tris.as_slice())
             + std::mem::size_of_val(alpha_words.as_slice());
         println!(
-            "  [VLM-GPU] 已启用硬件加速: {} (场景 BVH+Tri+Alpha 显存 {:.1} MB, 初始化 {:.2}s)",
+            "  [VLM-GPU] 已启用硬件加速: {} (场景 QBVH+Tri+Alpha 显存 {:.1} MB, 初始化 {:.2}s)",
             adapter_label,
             scene_gpu_bytes as f64 / (1024.0 * 1024.0),
             t_init.elapsed().as_secs_f64()
@@ -697,8 +751,9 @@ impl VlmGpuContext {
             device,
             queue,
             limits,
-            node_count: bvh.nodes.len() as u32,
+            node_count: if bvh.is_empty() { 0 } else { bvh.qbvh_nodes.len() as u32 },
             has_alpha_masks,
+            has_translucent: bvh.has_translucent,
             scene_gpu_bytes,
             params_buf,
             bvh_buf,
@@ -707,6 +762,7 @@ impl VlmGpuContext {
             tris_2_buf,
             tris_3_buf,
             alpha_data_buf,
+            blue_noise_view,
             direct_bgl,
             direct_pipeline,
             bounce_bgl,
@@ -733,6 +789,7 @@ impl VlmGpuContext {
         levels: u32,
         sun_shadow_rays: u32,
         cos_sun_cone: f32,
+        firefly_max_lum: f32,
         config: &VlmBakeConfig,
     ) -> Result<(), String> {
         let mut active_texels: Vec<GpuActiveTexel> = Vec::new();
@@ -745,14 +802,17 @@ impl VlmGpuContext {
                     continue;
                 }
                 let (p, n) = texel_surface_pos_and_normal(tx, dir_id, texel_size);
+                let (bn_x, bn_y) = texel_blue_noise_coords(tile.coord, k);
                 active_texels.push(GpuActiveTexel {
                     pos: p.to_array(),
                     tile_texel_idx: (ti as u32) * 64 + (k as u32),
                     normal: n.to_array(),
-                    level,
+                    level_and_bn: pack_level_and_bn(level, bn_x, bn_y),
                     sun_direct_and_vis: [0.0; 4],
                     local_direct_and_pad: [0.0; 4],
                     indirect_and_pad: [0.0; 4],
+                    local_grad_and_pad: [0.0; 4],
+                    indirect_grad_and_pad: [0.0; 4],
                 });
             }
         }
@@ -895,6 +955,10 @@ impl VlmGpuContext {
                     binding: 14,
                     resource: self.tris_3_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(&self.blue_noise_view),
+                },
             ],
         });
 
@@ -951,6 +1015,10 @@ impl VlmGpuContext {
                         binding: 14,
                         resource: self.tris_3_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: wgpu::BindingResource::TextureView(&self.blue_noise_view),
+                    },
                 ],
             })
         };
@@ -1000,8 +1068,8 @@ impl VlmGpuContext {
             sky_yaw_rad: sky.yaw_rad,
             sky_scale: sky.scale,
             has_alpha_masks: u32::from(self.has_alpha_masks),
-            _pad0: 0,
-            _pad1: 0,
+            firefly_max_lum,
+            has_translucent: u32::from(self.has_translucent),
             _pad2: 0,
         };
 
@@ -1055,7 +1123,7 @@ impl VlmGpuContext {
         let mut read_is_a = true;
         for bounce in 0..config.bounces {
             let t_bounce = Instant::now();
-            base_params.bounce_salt = 0x9E37_79B9u32.wrapping_mul(bounce + 1);
+            base_params.bounce_salt = bounce;
             let bounce_bg = if read_is_a {
                 &bounce_bg_a_to_b
             } else {
@@ -1146,6 +1214,16 @@ impl VlmGpuContext {
                     item.indirect_and_pad[1],
                     item.indirect_and_pad[2],
                 ];
+                dst.local_grad_lum = [
+                    item.local_grad_and_pad[0],
+                    item.local_grad_and_pad[1],
+                    item.local_grad_and_pad[2],
+                ];
+                dst.indirect_grad_lum = [
+                    item.indirect_grad_and_pad[0],
+                    item.indirect_grad_and_pad[1],
+                    item.indirect_grad_and_pad[2],
+                ];
             }
         }
 
@@ -1230,6 +1308,10 @@ impl VlmGpuContext {
                     binding: 14,
                     resource: self.tris_3_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(&self.blue_noise_view),
+                },
             ],
         });
         pop_error_scopes(validation_scope, oom_scope, "Shadow 流式缓冲初始化")?;
@@ -1263,8 +1345,8 @@ impl VlmGpuContext {
             sky_yaw_rad: 0.0,
             sky_scale: 0.0,
             has_alpha_masks: u32::from(self.has_alpha_masks),
-            _pad0: 0,
-            _pad1: 0,
+            firefly_max_lum: 100.0,
+            has_translucent: u32::from(self.has_translucent),
             _pad2: 0,
         };
 
@@ -1319,7 +1401,9 @@ impl VlmGpuContext {
             readback_gpu_slice(&self.device, &self.queue, &shadow_buf, &readback_buf, batch)?;
 
             for (res, &(ti, k)) in batch.iter().zip(mapping.iter()) {
-                let q = (res.vis_out.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let bn_x = res.level_and_bn & 63;
+                let bn_y = (res.level_and_bn >> 6) & 63;
+                let q = dither_unorm8_with_blue_noise(res.vis_out, bn_x, bn_y);
                 let ti_usize = ti as usize;
                 vis_out[ti_usize][k as usize] = q;
                 filled_out[ti_usize] |= 1u64 << k;
@@ -1339,11 +1423,12 @@ impl VlmGpuContext {
                     continue;
                 }
                 let (p, n) = shadow_texel_surface_pos_and_normal(tx, dir_id, texel_size);
+                let (bn_x, bn_y) = texel_blue_noise_coords(*coord, k);
                 host_batch.push(GpuShadowTexel {
                     pos: p.to_array(),
                     vis_out: 0.0,
                     normal: n.to_array(),
-                    level,
+                    level_and_bn: pack_level_and_bn(level, bn_x, bn_y),
                 });
                 host_mapping.push((ti as u32, k as u8));
 
@@ -1379,6 +1464,8 @@ impl VlmGpuContext {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bake_irradiance_probes(
         &self,
+        sun: &BakedSunLight,
+        cos_sun_cone: f32,
         sky: &SkySampler,
         tile_table: &[[u32; 2]],
         table_mask: u32,
@@ -1406,12 +1493,16 @@ impl VlmGpuContext {
             for tile in tile_list {
                 for tx in tile.texels.iter() {
                     if tx.filled || tx.weight > 0.0 {
-                        out.push([
-                            tx.sun_direct_over_pi[0] + tx.final_rgba[0],
-                            tx.sun_direct_over_pi[1] + tx.final_rgba[1],
-                            tx.sun_direct_over_pi[2] + tx.final_rgba[2],
-                            1.0,
-                        ]);
+                        if sun.illuminance > 0.0 && tx.sun_vis > 0.02 && tx.sun_vis < 0.98 {
+                            out.push([tx.final_rgba[0], tx.final_rgba[1], tx.final_rgba[2], 2.0]);
+                        } else {
+                            out.push([
+                                tx.sun_direct_over_pi[0] + tx.final_rgba[0],
+                                tx.sun_direct_over_pi[1] + tx.final_rgba[1],
+                                tx.sun_direct_over_pi[2] + tx.final_rgba[2],
+                                1.0,
+                            ]);
+                        }
                     } else {
                         out.push([0.0; 4]);
                     }
@@ -1521,9 +1612,14 @@ impl VlmGpuContext {
                     binding: 14,
                     resource: self.tris_3_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(&self.blue_noise_view),
+                },
             ],
         });
 
+        let firefly_max_lum = compute_firefly_max_lum(sun, &[], sky);
         let mut base_params = GpuBakeParams {
             active_offset: 0,
             active_count: 0,
@@ -1541,15 +1637,20 @@ impl VlmGpuContext {
             node_count: self.node_count,
             local_light_clearance: 0.35,
             local_light_radius: 0.15,
-            sun_dir_and_cos_cone: [0.0, 1.0, 0.0, 1.0],
-            sun_color_and_illuminance: [1.0, 1.0, 1.0, 0.0],
+            sun_dir_and_cos_cone: [
+                sun.dir_to_light.x,
+                sun.dir_to_light.y,
+                sun.dir_to_light.z,
+                cos_sun_cone,
+            ],
+            sun_color_and_illuminance: [sun.color.x, sun.color.y, sun.color.z, sun.illuminance],
             base_texel_size: effective_texel_size,
             gi_scale: 1.0,
             sky_yaw_rad: sky.yaw_rad,
             sky_scale: sky.scale,
             has_alpha_masks: u32::from(self.has_alpha_masks),
-            _pad0: 0,
-            _pad1: 0,
+            firefly_max_lum,
+            has_translucent: u32::from(self.has_translucent),
             _pad2: 0,
         };
 

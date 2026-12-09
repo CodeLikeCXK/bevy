@@ -18,7 +18,7 @@ use bevy::{
     image::{ImageAddressMode, ImagePlugin, ImageSampler, ImageSamplerDescriptor},
     light::DirectionalLightShadowMap,
     pbr::{
-        experimental::meshlet::{MeshletLodSettings, MeshletPlugin},
+        experimental::meshlet::{set_meshlet_gpu_reserve_mb, MeshletLodSettings, MeshletPlugin},
         AoDebugView,
     },
     post_process::bloom::Bloom,
@@ -121,6 +121,12 @@ struct Cli {
     /// Meshlet 磁盘资产常驻预算上限 (MB，防止超大型场景突破 DX12 2GiB 单缓冲上限；0 表示不限制)
     #[arg(long, default_value_t = 1800)]
     meshlet_budget_mb: u64,
+
+    /// 启动时一次性预留的 Meshlet GPU 几何缓冲总量 (MiB，0 表示关闭预留、运行期按需逐步扩容)。
+    /// 逐步扩容时「旧缓冲 + 新缓冲」同时驻留，常驻约 2 GB 时会因瞬时峰值触发 Out of Memory；
+    /// 建议设为略高于 --meshlet-budget-mb 的值（例如预算 2200 -> 预留 2600）。
+    #[arg(long, default_value_t = 0)]
+    gpu_reserve_mb: u32,
 
     /// VLM 光照贴图 Level 0（精细 texel）使用的最大视距（米）；超过后改用 2 倍粗的 Level 1，
     /// 远处高大穹顶/天花板出现方块状光照时可调大（会增加精细 tile 的采样范围）
@@ -226,6 +232,18 @@ struct Cli {
     #[arg(long, default_value_t = 1.0)]
     render_scale: f32,
 
+    /// 启用运行期阶梯式动态内部分辨率缩放（AutoLOD 满负荷后平滑下调分辨率，按 [R] 键实时开关）
+    #[arg(long, default_value_t = false)]
+    dynamic_render_scale: bool,
+
+    /// 动态内部分辨率下限比例 (0.25..=1.0)
+    #[arg(long, default_value_t = 0.35)]
+    min_render_scale: f32,
+
+    /// 动态内部分辨率上限比例 (0.25..=1.0；<= 0 时默认使用 --render-scale)
+    #[arg(long, default_value_t = 0.0)]
+    max_render_scale: f32,
+
     /// 禁用自动加载场景附带的预构建 Virtual Lightmap (.vlm.bin)
     #[arg(long, default_value_t = false)]
     no_vlm: bool,
@@ -273,6 +291,14 @@ struct Cli {
     /// Meshlet LOD 自动调节的目标帧率 (FPS，默认 60.0)
     #[arg(long, default_value_t = 60.0)]
     target_fps: f32,
+
+    /// AutoLOD 放宽时的近景最大误差上限（渲染像素，默认 1.40）
+    #[arg(long, default_value_t = 1.40)]
+    auto_lod_max_near: f32,
+
+    /// AutoLOD 放宽时的远景最大误差上限（渲染像素，默认 4.80）
+    #[arg(long, default_value_t = 4.80)]
+    auto_lod_max_far: f32,
 }
 
 #[derive(Resource, Clone)]
@@ -299,9 +325,21 @@ pub struct RenderResolutionConfig {
     pub output_size: UVec2,
 }
 
+#[derive(Resource, Clone, Debug)]
+pub struct DynamicRenderScale {
+    pub enabled: bool,
+    pub base_scale: f32,
+    pub steps: Vec<f32>,
+    pub current_step: usize,
+    pub ema_frame_ms: f32,
+    pub down_pressure_secs: f32,
+    pub up_headroom_secs: f32,
+    pub cooldown_secs: f32,
+}
+
 #[derive(Resource)]
-struct ScaledRenderTarget {
-    image: Handle<Image>,
+pub(crate) struct ScaledRenderTarget {
+    pub(crate) image: Handle<Image>,
 }
 
 #[derive(Resource, Clone, Copy, Debug)]
@@ -405,6 +443,7 @@ fn resolve_scene_or_external_asset(
 
 fn main() {
     let cli = Cli::parse();
+    set_meshlet_gpu_reserve_mb(cli.gpu_reserve_mb);
     let bevy_assets_dir = resolve_bevy_assets_dir();
     let scene_dir_str = cli.scene_dir.to_string_lossy().to_string();
 
@@ -604,7 +643,44 @@ fn main() {
     default_sampler.set_address_mode(ImageAddressMode::Repeat);
     default_sampler.anisotropy_clamp = 4;
 
-    let render_scale = cli.render_scale.clamp(0.25, 1.0);
+    let mut render_scale = cli.render_scale.clamp(0.25, 1.0);
+    let min_drs = cli.min_render_scale.clamp(0.25, 1.0);
+    let max_drs = (if cli.max_render_scale > 0.0 {
+        cli.max_render_scale
+    } else {
+        render_scale
+    })
+    .clamp(min_drs, 1.0);
+    let drs_steps = build_render_scale_steps(min_drs, max_drs);
+    if cli.dynamic_render_scale {
+        render_scale = render_scale.clamp(min_drs, max_drs);
+    }
+    let current_drs_step = drs_steps
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            ((*a) - render_scale)
+                .abs()
+                .total_cmp(&((*b) - render_scale).abs())
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    if cli.dynamic_render_scale
+        && let Some(&snapped) = drs_steps.get(current_drs_step)
+    {
+        render_scale = snapped;
+    }
+    let dynamic_render_scale = DynamicRenderScale {
+        enabled: cli.dynamic_render_scale,
+        base_scale: render_scale,
+        steps: drs_steps,
+        current_step: current_drs_step,
+        ema_frame_ms: 0.0,
+        down_pressure_secs: 0.0,
+        up_headroom_secs: 0.0,
+        cooldown_secs: 0.0,
+    };
+
     let initial_output_size = UVec2::new(
         ((cli.width as f32) * cli.scale_factor).round().max(1.0) as u32,
         ((cli.height as f32) * cli.scale_factor).round().max(1.0) as u32,
@@ -646,19 +722,27 @@ fn main() {
         shadow_error_threshold: lod_shadow_error,
     };
 
+    let base_far_error = lod_far_error.unwrap_or(lod_near_error.max(1.8));
+    let max_near_error = cli
+        .auto_lod_max_near
+        .clamp(lod_near_error.max(0.25), 8.0);
+    let max_far_error = cli
+        .auto_lod_max_far
+        .clamp(base_far_error.max(max_near_error + 0.4), 10.0);
     let auto_meshlet_lod = AutoMeshletLod {
         enabled: !cli.no_auto_lod,
         target_fps: cli.target_fps.clamp(24.0, 120.0),
         base_near_error: lod_near_error,
-        base_far_error: lod_far_error.unwrap_or(lod_near_error.max(1.8)),
-        max_near_error: 0.65,
-        max_far_error: 2.8,
+        base_far_error,
+        max_near_error,
+        max_far_error,
         current_scale: 1.0,
         motion_boost: 1.0,
     };
 
     app.insert_resource(meshlet_lod_settings)
         .insert_resource(auto_meshlet_lod)
+        .insert_resource(dynamic_render_scale)
         .insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
         brightness: 0.02,
@@ -798,6 +882,43 @@ fn apply_initial_camera_pose(
     }
 }
 
+fn build_render_scale_steps(min_scale: f32, max_scale: f32) -> Vec<f32> {
+    if max_scale - min_scale < 0.02 {
+        return vec![(max_scale * 100.0).round() / 100.0];
+    }
+    let mut steps = Vec::with_capacity(4);
+    for i in 0..4 {
+        let s = min_scale + (max_scale - min_scale) * (i as f32 / 3.0);
+        steps.push(((s * 100.0).round() / 100.0).clamp(0.25, 1.0));
+    }
+    steps.dedup_by(|a, b| (*a - *b).abs() < 0.015);
+    steps
+}
+
+pub(crate) fn apply_render_scale(
+    new_scale: f32,
+    resolution_cfg: &mut RenderResolutionConfig,
+    scaled_target: Option<&ScaledRenderTarget>,
+    images: &mut Assets<Image>,
+) -> bool {
+    let clamped = new_scale.clamp(0.25, 1.0);
+    let new_internal = compute_scaled_size(resolution_cfg.output_size, clamped);
+    let size_changed = new_internal != resolution_cfg.internal_size;
+    resolution_cfg.scale = clamped;
+    resolution_cfg.internal_size = new_internal;
+    if size_changed
+        && let Some(target) = scaled_target
+        && let Some(mut image) = images.get_mut(&target.image)
+    {
+        image.resize(Extent3d {
+            width: new_internal.x,
+            height: new_internal.y,
+            depth_or_array_layers: 1,
+        });
+    }
+    size_changed
+}
+
 fn compute_scaled_size(output_size: UVec2, scale: f32) -> UVec2 {
     let clamped_out = output_size.max(UVec2::ONE);
     if scale >= 0.999 {
@@ -812,6 +933,7 @@ fn setup_camera(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     render_opts: Res<RenderOptions>,
+    drs: Res<DynamicRenderScale>,
     mut resolution_cfg: ResMut<RenderResolutionConfig>,
     skybox_config: Res<SkyboxConfig>,
     mut images: ResMut<Assets<Image>>,
@@ -844,7 +966,7 @@ fn setup_camera(
         cam.insert(Bloom::NATURAL);
     }
 
-    if resolution_cfg.scale < 0.999 {
+    if resolution_cfg.scale < 0.999 || drs.steps.iter().any(|&s| s < 0.999) {
         let internal = resolution_cfg.internal_size;
         let mut target_image = Image::new_target_texture(
             internal.x,

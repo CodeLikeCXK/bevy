@@ -184,7 +184,7 @@ cargo build --release --manifest-path examples/action_renderer/Cargo.toml
 | :--- | :--- |
 | `W A S D` / `Q E` + 鼠标右键拖拽 | `FreeCamera` 漫游移动、升降与视角旋转 |
 | `F3` | 显示 / 隐藏右上角性能与渲染诊断 HUD 面板 |
-| `F4` | 循环切换调试可视化视图（共 10 种，见下表） |
+| `F4` | 循环切换调试可视化视图（共 11 种，见下表） |
 | `,` / `.` | 实时调整 Meshlet 基础/近景 LOD 误差阈值（每次 `±0.25 px`，范围 `0.50~4.00 px`） |
 | `Shift + ,` / `Shift + .` | 实时调整远景 LOD 误差阈值（每次 `±0.25 px`，最大 `6.00 px`；降到等于近景时自动关闭远景放宽） |
 | `V` | 开关 Virtual Lightmap（VLM）采样 |
@@ -204,5 +204,6 @@ cargo build --release --manifest-path examples/action_renderer/Cargo.toml
 6. **Meshlet Clusters**：每个光栅化的 Meshlet Cluster 着不同随机色（深灰表示普通 `Mesh3d`）
 7. **Meshlet Tri Density**：Meshlet 三角面屏幕面积密度热力图（洋红 `<=0.25px²` / 红 `1px²` / 黄 `4px²` / 绿 `16px²` / 蓝 `64+px²`）
 8. **VLM Baked GI**：Virtual Lightmap 烘焙静态间接漫反射（洋红表示未覆盖空洞）
-9. **VLM Sun Shadow Mask**：灰度显示烘焙静态软阴影，青色叠加动态角色实时阴影
+9. **VLM Sun Shadow Mask**：暖/冷灰度区分稀疏高精度细阴影命中与粗层 GI `.a` 回退，青色叠加动态角色实时阴影
 10. **VLM Spatial Tiles**：空间哈希 8×8 砖块分布与 texel 棋盘格检查
+11. **VLM Directional GI**：检查 `.vlm.bin` v3 `Rgb10a2Unorm` 方向梯度法线重光照效果（蓝色降暗回退表示 v1/v2 无梯度文件，洋红表示未覆盖空洞）
