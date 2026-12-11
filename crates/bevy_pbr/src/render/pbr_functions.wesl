@@ -809,30 +809,40 @@ fn apply_pbr_lighting(
             vlm_dir_mod = vec3<f32>(vlm_eval_directional_mod(vlm_grad, in.N, geo_n));
         } else {
             let vlm_dy = in.N.y - geo_n.y;
-            vlm_dir_mod = clamp(
+            let hemi_mod = clamp(
                 vec3<f32>(1.0f + vlm_dy * 0.22f, 1.0f + vlm_dy * 0.26f, 1.0f + vlm_dy * 0.34f),
                 vec3<f32>(0.65f),
                 vec3<f32>(1.35f),
             );
+            vlm_dir_mod = hemi_mod;
             @if(ENVIRONMENT_MAP) {
                 let env_geo = environment_map::sample_view_diffuse_irradiance(geo_n);
                 vlm_env_geo_luma = dot(env_geo, vlm_luma_weights);
                 if (vlm_env_geo_luma > 1e-4f && dot(in.N, geo_n) < 0.995f) {
                     let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
-                    let floor_c = max(vlm_env_geo_luma * 0.25f, 1e-4f);
-                    vlm_dir_mod = clamp(
+                    let floor_c = max(vlm_env_geo_luma * 0.22f, 1e-4f);
+                    let env_ratio = clamp(
                         (env_n + vec3<f32>(floor_c)) / (env_geo + vec3<f32>(floor_c)),
-                        vec3<f32>(0.55f),
-                        vec3<f32>(1.45f),
+                        vec3<f32>(0.48f),
+                        vec3<f32>(1.55f),
                     );
-                } else {
-                    vlm_dir_mod = vec3<f32>(1.0f);
+                    vlm_dir_mod = clamp(
+                        env_ratio * mix(vec3<f32>(1.0f), hemi_mod, 0.35f),
+                        vec3<f32>(0.45f),
+                        vec3<f32>(1.65f),
+                    );
                 }
             }
         }
         vlm_dir_mod_debug = vlm_dir_mod;
 
-        indirect_light += vlm_irradiance * vlm_dir_mod * diffuse_color * vlm_ao * vlm_diffuse_blend;
+        // Subtle indirect bounce chromatic vividness (aligned with VXGI path) so limestone shadow bounces stay warm instead of washing gray.
+        let vlm_lum = dot(vlm_irradiance, vlm_luma_weights);
+        let vlm_vivid = max(
+            vec3<f32>(0.0f),
+            vec3<f32>(vlm_lum) + (vlm_irradiance - vec3<f32>(vlm_lum)) * 1.12f,
+        );
+        indirect_light += vlm_vivid * vlm_dir_mod * diffuse_color * vlm_ao * vlm_diffuse_blend;
     }
 }
 
@@ -914,11 +924,11 @@ fn apply_pbr_lighting(
                 let vlm_lit_vis = max(vlm_rel_vis, vlm_sun_shadow * 0.65f);
                 let fresnel_grazing = pow(saturate(1.0f - NdotV), 3.0f);
                 let vlm_spec_local = clamp(
-                    mix(0.22f, 1.0f, sqrt(vlm_lit_vis)) + fresnel_grazing * 0.18f,
-                    0.22f,
+                    mix(0.25f, 1.0f, sqrt(vlm_lit_vis)) + fresnel_grazing * 0.18f,
+                    0.25f,
                     1.12f,
                 );
-                let vlm_spec_occ = mix(0.45f, 1.0f, specular_occlusion);
+                let vlm_spec_occ = mix(0.32f, 1.0f, specular_occlusion);
                 effective_spec_occ = mix(specular_occlusion, vlm_spec_occ * vlm_spec_local, vlm_diffuse_blend);
             }
         }

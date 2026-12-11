@@ -110,25 +110,58 @@ impl AssetLoader for Mesh3dLodLoader {
 
         let mut lod_meshes = Vec::with_capacity(lod_count);
         let mut lod_tri_counts = Vec::with_capacity(lod_count);
+        let mut remap = vec![u32::MAX; vertex_count];
         for lod_idx in 0..lod_count {
             let mut count_buf = [0u8; 4];
             decoder.read_exact(&mut count_buf)?;
             let index_count = u32::from_le_bytes(count_buf) as usize;
-            lod_tri_counts.push(index_count / 3);
+            let mut raw_indices = vec![0u32; index_count];
+            decoder.read_exact(bytemuck::cast_slice_mut(&mut raw_indices))?;
 
-            let mut indices = vec![0u32; index_count];
-            decoder.read_exact(bytemuck::cast_slice_mut(&mut indices))?;
+            remap.fill(u32::MAX);
+            let mut lod_positions = Vec::new();
+            let mut lod_normals = Vec::new();
+            let mut lod_uvs = Vec::new();
+            let mut lod_indices = Vec::with_capacity(raw_indices.len());
+            for tri in raw_indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count {
+                    continue;
+                }
+                for &vi in &[i0, i1, i2] {
+                    let new_idx = if remap[vi] != u32::MAX {
+                        remap[vi]
+                    } else {
+                        let assigned = lod_positions.len() as u32;
+                        remap[vi] = assigned;
+                        lod_positions.push(positions[vi]);
+                        lod_normals.push(normals[vi]);
+                        lod_uvs.push(uvs[vi]);
+                        assigned
+                    };
+                    lod_indices.push(new_idx);
+                }
+            }
+            lod_tri_counts.push(lod_indices.len() / 3);
 
+            let use_u16_indices = lod_positions.len() <= u16::MAX as usize;
             let mut mesh = Mesh::new(
                 PrimitiveTopology::TriangleList,
                 RenderAssetUsages::RENDER_WORLD,
             );
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals.clone());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs.clone());
-            mesh.insert_indices(Indices::U32(indices));
-            // 自动生成切线以支持法线贴图（若拓扑不满足条件则安全忽略）
-            let _ = mesh.generate_tangents();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, lod_positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, lod_normals);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, lod_uvs);
+            if use_u16_indices {
+                let u16_indices: Vec<u16> = lod_indices.into_iter().map(|i| i as u16).collect();
+                mesh.insert_indices(Indices::U16(u16_indices));
+            } else {
+                mesh.insert_indices(Indices::U32(lod_indices));
+            }
+            // 仅近景 LOD0 生成切线以支持法线贴图；远级 LOD1/LOD2 植被省略 16B/顶点 Tangent 显存开销
+            if lod_idx == 0 {
+                let _ = mesh.generate_tangents();
+            }
 
             let label = format!("lod_{lod_idx}");
             let handle = load_context.add_labeled_asset(label, mesh);

@@ -245,25 +245,42 @@ fn adjust_irradiance_intensity(
         return;
     }
 
-    let next = if up {
-        if config.intensity < 10.0 {
-            (config.intensity + 0.2).max(config.intensity * 1.2)
+    let is_legacy_mutbaker = config.meta_asset_path.is_some();
+    let next = if is_legacy_mutbaker {
+        if up {
+            if config.intensity < 10.0 {
+                (config.intensity + 0.2).max(config.intensity * 1.2)
+            } else {
+                (config.intensity / 0.85).max(config.intensity + 50.0)
+            }
+        } else if config.intensity <= 10.0 {
+            (config.intensity - 0.2).max(0.05)
         } else {
-            (config.intensity / 0.85).max(config.intensity + 50.0)
+            (config.intensity * 0.85).min(config.intensity - 50.0)
         }
-    } else if config.intensity <= 10.0 {
+    } else if up {
+        if config.intensity >= 2.0 {
+            config.intensity + 0.5
+        } else {
+            config.intensity + 0.2
+        }
+    } else if config.intensity > 2.0 {
+        (config.intensity - 0.5).max(0.05)
+    } else {
         (config.intensity - 0.2).max(0.05)
-    } else {
-        (config.intensity * 0.85).min(config.intensity - 50.0)
     };
-    config.intensity = if next >= 100.0 {
-        (next / 50.0).round() * 50.0
-    } else if next >= 10.0 {
-        (next / 5.0).round() * 5.0
+    config.intensity = if is_legacy_mutbaker {
+        if next >= 100.0 {
+            (next / 50.0).round() * 50.0
+        } else if next >= 10.0 {
+            (next / 5.0).round() * 5.0
+        } else {
+            (next * 20.0).round() / 20.0
+        }
+        .clamp(0.05, 20000.0)
     } else {
-        (next * 20.0).round() / 20.0
-    }
-    .clamp(0.05, 20000.0);
+        ((next * 20.0).round() / 20.0).clamp(0.05, 8.0)
+    };
 
     if config.enabled {
         for mut volume in &mut volumes {

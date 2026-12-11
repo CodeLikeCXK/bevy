@@ -536,9 +536,34 @@ impl<'a> SemanticTextureExporter<'a> {
     }
 }
 
+/// 根据 KTX2 `VkFormat` 返回块压缩像素块尺寸 `(bw, bh)`；非块压缩格式返回 `(1, 1)`。
+/// wgpu / DX12 / Vulkan 要求块压缩纹理的 base mip（`mip 0`）宽高必须为块尺寸整数倍。
+fn ktx2_block_dimensions(format: Option<ktx2::Format>) -> (u32, u32) {
+    match format.map(|f| f.value()) {
+        Some(131..=146) => (4, 4), // BC1..=BC7
+        Some(147..=156) => (4, 4), // ETC2 / EAC
+        Some(157 | 158) => (4, 4), // ASTC 4x4
+        Some(159 | 160) => (5, 4),
+        Some(161 | 162) => (5, 5),
+        Some(163 | 164) => (6, 5),
+        Some(165 | 166) => (6, 6),
+        Some(167 | 168) => (8, 5),
+        Some(169 | 170) => (8, 6),
+        Some(171 | 172) => (8, 8),
+        Some(173 | 174) => (10, 5),
+        Some(175 | 176) => (10, 6),
+        Some(177 | 178) => (10, 8),
+        Some(179 | 180) => (10, 10),
+        Some(181 | 182) => (12, 10),
+        Some(183 | 184) => (12, 12),
+        _ => (1, 1),
+    }
+}
+
 /// 零重压缩 KTX2 Mip 裁顶直通：
 /// - 若 `max_size == 0`、分辨率已达标或使用全局字典的 BasisLZ 超压缩，直接拷贝原文件；
-/// - 否则丢弃高于 `max_size` 的顶层 Mip，仅保留 `levels[base_mip..]` 的原始压缩字节块与原始 DFD/KVD/SGD，重写 KTX2 头与 Level Index。
+/// - 若候选 `base_mip` 对块压缩格式不满足 `bw × bh` 块对齐，自动回退到最近的合法对齐层级；
+/// - 否则丢弃高于 `base_mip` 的顶层 Mip，仅保留 `levels[base_mip..]` 的原始压缩字节块与原始 DFD/KVD/SGD，重写 KTX2 头与 Level Index。
 pub fn strip_ktx2_high_mips_bytes(bytes: &[u8], max_size: u32) -> Result<(Vec<u8>, bool), String> {
     if max_size == 0 {
         return Ok((bytes.to_vec(), false));
@@ -560,6 +585,24 @@ pub fn strip_ktx2_high_mips_bytes(bytes: &[u8], max_size: u32) -> Result<(Vec<u8
             break;
         }
         base_mip += 1;
+    }
+
+    let (bw, bh) = ktx2_block_dimensions(hdr.format);
+    if bw > 1 || bh > 1 {
+        while base_mip > 0 {
+            let mw = (orig_w >> base_mip).max(1);
+            let mh = if hdr.pixel_height > 0 {
+                (orig_h >> base_mip).max(1)
+            } else {
+                0
+            };
+            let w_ok = mw % bw == 0;
+            let h_ok = mh == 0 || mh % bh == 0;
+            if w_ok && h_ok {
+                break;
+            }
+            base_mip -= 1;
+        }
     }
 
     if base_mip == 0 {
@@ -1435,5 +1478,86 @@ mod tests {
         assert_eq!(image::open(dir.join(norm_path)).unwrap().to_rgb8().dimensions(), (2, 2));
         assert_eq!(image::open(dir.join(orm_path)).unwrap().to_rgb8().dimensions(), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_strip_ktx2_high_mips_respects_bcn_block_alignment() {
+        // 1024x1048 BC5 (141) 含 3 层 Mip: 1024x1048 -> 512x524 -> 256x262。
+        // max_size=512 时若盲目取 <=512 会选中 256x262（262 % 4 == 2），必须回退到 512x524。
+        let dfd: [u8; 44] = {
+            let mut b = [0u8; 44];
+            b[0..4].copy_from_slice(&44u32.to_le_bytes());
+            b[4..8].copy_from_slice(&2u32.to_le_bytes());
+            b[8..12].copy_from_slice(&((40u32) << 16).to_le_bytes());
+            b
+        };
+        let mip0 = vec![0x11u8; 64];
+        let mip1 = vec![0x22u8; 32];
+        let mip2 = vec![0x33u8; 16];
+
+        let level_idx_off = Header::LENGTH;
+        let dfd_off = (level_idx_off + 3 * LevelIndex::LENGTH) as u32;
+        let m2_off = (dfd_off as usize + dfd.len() + 15) & !15;
+        let m1_off = (m2_off + mip2.len() + 15) & !15;
+        let m0_off = (m1_off + mip1.len() + 15) & !15;
+        let total = m0_off + mip0.len();
+
+        let hdr = Header {
+            format: ktx2::Format::new(141),
+            type_size: 1,
+            pixel_width: 1024,
+            pixel_height: 1048,
+            pixel_depth: 0,
+            layer_count: 0,
+            face_count: 1,
+            level_count: 3,
+            supercompression_scheme: None,
+            index: Index {
+                dfd_byte_offset: dfd_off,
+                dfd_byte_length: dfd.len() as u32,
+                kvd_byte_offset: 0,
+                kvd_byte_length: 0,
+                sgd_byte_offset: 0,
+                sgd_byte_length: 0,
+            },
+        };
+        let lis = [
+            LevelIndex {
+                byte_offset: m0_off as u64,
+                byte_length: mip0.len() as u64,
+                uncompressed_byte_length: 1024 * 1048,
+            },
+            LevelIndex {
+                byte_offset: m1_off as u64,
+                byte_length: mip1.len() as u64,
+                uncompressed_byte_length: 512 * 524,
+            },
+            LevelIndex {
+                byte_offset: m2_off as u64,
+                byte_length: mip2.len() as u64,
+                uncompressed_byte_length: 256 * 262,
+            },
+        ];
+
+        let mut src = vec![0u8; total];
+        src[0..Header::LENGTH].copy_from_slice(&hdr.as_bytes());
+        for (i, li) in lis.iter().enumerate() {
+            let s = level_idx_off + i * LevelIndex::LENGTH;
+            src[s..s + LevelIndex::LENGTH].copy_from_slice(&li.as_bytes());
+        }
+        src[dfd_off as usize..dfd_off as usize + dfd.len()].copy_from_slice(&dfd);
+        src[m2_off..m2_off + mip2.len()].copy_from_slice(&mip2);
+        src[m1_off..m1_off + mip1.len()].copy_from_slice(&mip1);
+        src[m0_off..m0_off + mip0.len()].copy_from_slice(&mip0);
+
+        let (out, stripped) = strip_ktx2_high_mips_bytes(&src, 512).unwrap();
+        assert!(stripped);
+        let parsed = ktx2::Reader::new(&out).unwrap();
+        let nh = parsed.header();
+        assert_eq!(nh.pixel_width, 512);
+        assert_eq!(nh.pixel_height, 524);
+        assert_eq!(nh.level_count, 2);
+        assert_eq!(nh.pixel_width % 4, 0);
+        assert_eq!(nh.pixel_height % 4, 0);
     }
 }

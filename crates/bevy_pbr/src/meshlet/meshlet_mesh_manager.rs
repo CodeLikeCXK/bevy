@@ -253,6 +253,16 @@ impl MeshletMeshManager {
         let Some(meshlet_mesh_ref) = assets.get(asset_id) else {
             return MeshletUploadResult::Missing;
         };
+        if meshlet_mesh_ref.meshlets.is_empty() || meshlet_mesh_ref.bvh.is_empty() {
+            self.overflowed_assets.insert(asset_id);
+            warn!(
+                "Skipping empty MeshletMesh {:?}: meshlets={}, bvh={}",
+                asset_id,
+                meshlet_mesh_ref.meshlets.len(),
+                meshlet_mesh_ref.bvh.len()
+            );
+            return MeshletUploadResult::Overflowed;
+        }
         let packed_uv_bytes = (meshlet_mesh_ref.vertex_uvs.len() * size_of::<u32>()) as u64;
         let uv_bounds_bytes = (meshlet_mesh_ref.meshlets.len() * size_of::<[f32; 4]>()) as u64;
         let raw_bytes = (meshlet_mesh_ref.vertex_positions.size_in_bytes() as u64)

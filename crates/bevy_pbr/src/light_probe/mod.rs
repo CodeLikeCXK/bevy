@@ -51,7 +51,9 @@ pub mod generate;
 pub mod irradiance_volume;
 pub mod virtual_lightmap;
 
-pub use virtual_lightmap::{GpuVirtualLightmap, VirtualLightmap, VirtualLightmapPlugin};
+pub use virtual_lightmap::{
+    GpuVirtualLightmap, GpuVirtualLightmapZone, VirtualLightmap, VirtualLightmapPlugin,
+};
 
 /// The maximum number of each type of light probe that each view will consider.
 ///

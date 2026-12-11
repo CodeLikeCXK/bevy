@@ -246,6 +246,14 @@ struct ClusteredDecals {
     decals: array<ClusteredDecal>,
 }
 
+struct VirtualLightmapZone {
+    gi_table: vec4<u32>,
+    gi_atlas: vec4<u32>,
+    shd_table: vec4<u32>,
+    shd_atlas: vec4<u32>,
+    bounds_xz: vec4<f32>,
+}
+
 struct VirtualLightmapParams {
     texel_size_min: f32,
     level0_max_distance: f32,
@@ -267,4 +275,7 @@ struct VirtualLightmapParams {
     shadow_inv_atlas_size: vec2<f32>,
     sun_dir_and_has_shadow: vec4<f32>,
     near_rt_shadow_fade: vec4<f32>,
+    zone_grid: vec4<f32>,
+    primary_bounds_xz: vec4<f32>,
+    zones: array<VirtualLightmapZone, 4>,
 }

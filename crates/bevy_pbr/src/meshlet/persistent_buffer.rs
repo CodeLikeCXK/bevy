@@ -98,6 +98,9 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
     /// Reserve a byte range for an upcoming upload without exceeding `max_buffer_size`.
     pub fn try_allocate(&mut self, data_size: u64) -> Option<Range<BufferAddress>> {
         debug_assert!(data_size.is_multiple_of(COPY_BUFFER_ALIGNMENT));
+        if data_size == 0 {
+            return Some(0..0);
+        }
         if let Ok(buffer_slice) = self.allocation_planner.allocate_range(data_size) {
             return Some(buffer_slice);
         }
@@ -149,6 +152,9 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
 
     /// Push data targeting a previously reserved slice.
     pub fn push_allocated(&mut self, data: T, metadata: T::Metadata, buffer_slice: Range<BufferAddress>) {
+        if buffer_slice.is_empty() {
+            return;
+        }
         self.write_queue.push((data, metadata, buffer_slice));
     }
 
@@ -218,8 +224,10 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
         let queue_count = self.write_queue.len();
 
         for (data, metadata, buffer_slice) in self.write_queue.drain(..) {
-            let buffer_slice_size =
-                NonZero::<u64>::new(buffer_slice.end - buffer_slice.start).unwrap();
+            let Some(buffer_slice_size) = NonZero::<u64>::new(buffer_slice.end - buffer_slice.start)
+            else {
+                continue;
+            };
             let Some(mut buffer_view) =
                 render_queue.write_buffer_with(&self.buffer, buffer_slice.start, buffer_slice_size)
             else {
@@ -246,6 +254,9 @@ impl<T: PersistentGpuBufferable> PersistentGpuBuffer<T> {
 
     /// Mark a section of the GPU buffer as no longer needed.
     pub fn mark_slice_unused(&mut self, buffer_slice: Range<BufferAddress>) {
+        if buffer_slice.is_empty() {
+            return;
+        }
         self.allocation_planner.free_range(buffer_slice);
     }
 

@@ -29,6 +29,10 @@ pub struct StreamingConfig {
     pub load_distance: f32,
     /// 离开超过该距离（米）并持续超过滞后时间后卸载区块并释放句柄
     pub unload_distance: f32,
+    /// `Mesh3d_LOD` 植被/半透明独立开始加载距离（米；`<= 0` 时沿用 `load_distance`）
+    pub mesh3d_load_distance: f32,
+    /// `Mesh3d_LOD` 植被/半透明独立卸载距离（米；`<= 0` 时沿用 `unload_distance`）
+    pub mesh3d_unload_distance: f32,
     /// 卸载滞后防抖时间（秒），防止相机在边界来回移动导致频繁加载/卸载
     pub unload_delay_secs: f32,
     /// 区块加载时每帧最多生成的 Meshlet 实体数量（0 表示不限制；分帧生成可避免 GPU PersistentBuffer 暴涨触发 TDR）
@@ -37,6 +41,8 @@ pub struct StreamingConfig {
     pub max_mesh3d_spawns_per_frame: usize,
     /// 常驻 Meshlet 资产磁盘总字节上限（0 表示不限制；防止超大型场景突破 DX12 2GiB 单缓冲上限）
     pub meshlet_budget_bytes: u64,
+    /// `Base + Detail` 硬性总盘字节上限（通常按 `--gpu-reserve-mb` 的 90% 推导，0 表示不联动限制）
+    pub total_meshlet_budget_bytes: u64,
     /// 双层流送 Layer 1 高精细节升格距离（米，含前向速度预测）
     pub detail_distance: f32,
     /// 双层流送 Layer 1 回落 Layer 0 代理的距离（米）
@@ -45,6 +51,8 @@ pub struct StreamingConfig {
     pub detail_budget_bytes: u64,
     /// 每帧最多发起的 Layer 1 异步升格数量
     pub max_detail_upgrades_per_frame: usize,
+    /// 运行期非透明 `Mesh3d` LOD 切换距离缩放因子（0.2..=2.0）
+    pub mesh3d_lod_scale: f32,
 }
 
 impl Default for StreamingConfig {
@@ -53,14 +61,18 @@ impl Default for StreamingConfig {
             enabled: true,
             load_distance: 45.0,
             unload_distance: 65.0,
+            mesh3d_load_distance: 0.0,
+            mesh3d_unload_distance: 0.0,
             unload_delay_secs: 5.0,
             max_spawns_per_frame: 8,
             max_mesh3d_spawns_per_frame: 32,
             meshlet_budget_bytes: 1200 * 1024 * 1024,
+            total_meshlet_budget_bytes: 0,
             detail_distance: 18.0,
             detail_unload_distance: 28.0,
             detail_budget_bytes: 450 * 1024 * 1024,
             max_detail_upgrades_per_frame: 2,
+            mesh3d_lod_scale: 1.0,
         }
     }
 }
@@ -78,6 +90,7 @@ pub struct MeshletBudgetTracker {
 pub struct DetailBudgetTracker {
     pub resident_bytes: u64,
     pub budget_bytes: u64,
+    pub budget_enabled: bool,
     pub active_detail_entities: usize,
     pub total_tier_entities: usize,
     asset_refs: HashMap<String, (usize, u64)>,
@@ -107,11 +120,44 @@ impl DetailBudgetTracker {
     }
 
     fn would_exceed(&self, asset_path: &str, file_size_bytes: u64) -> bool {
-        if self.budget_bytes == 0 || self.asset_refs.contains_key(asset_path) {
+        if !self.budget_enabled || self.asset_refs.contains_key(asset_path) {
             return false;
         }
         self.resident_bytes.saturating_add(file_size_bytes) > self.budget_bytes
     }
+}
+
+/// 解耦计算 `Base` 与 `Detail` 的有效内存/磁盘上限，防止远处 `Base` 挤占近景 `Detail` 专属保护池。
+fn compute_effective_meshlet_budgets(
+    base_cfg_bytes: u64,
+    detail_cfg_bytes: u64,
+    total_cap_bytes: u64,
+    base_resident_bytes: u64,
+) -> (u64, u64, bool) {
+    if total_cap_bytes == 0 {
+        return (base_cfg_bytes, detail_cfg_bytes, detail_cfg_bytes > 0);
+    }
+
+    let detail_reserve = if detail_cfg_bytes > 0 {
+        detail_cfg_bytes.min(total_cap_bytes * 60 / 100)
+    } else {
+        0
+    };
+    let max_base_allowed = total_cap_bytes.saturating_sub(detail_reserve);
+    let effective_base_cap = if base_cfg_bytes > 0 {
+        base_cfg_bytes.min(max_base_allowed)
+    } else {
+        max_base_allowed
+    };
+
+    let total_room = total_cap_bytes.saturating_sub(base_resident_bytes);
+    let effective_detail_cap = if detail_cfg_bytes > 0 {
+        detail_cfg_bytes.min(total_room)
+    } else {
+        total_room
+    };
+
+    (effective_base_cap, effective_detail_cap, true)
 }
 
 /// 相机线速度与角速度跟踪状态（供前瞻预取与视角加速感知 AutoLOD 使用）
@@ -218,13 +264,18 @@ pub struct SceneChunk {
     pub mesh3d_handles: HashMap<String, Handle<Mesh3dLodAsset>>,
     pub active_material_ids: HashSet<u32>,
     pub acquired_materials: HashMap<u32, Handle<StandardMaterial>>,
+    pub mesh3d_active_material_ids: HashSet<u32>,
+    pub mesh3d_acquired_materials: HashMap<u32, Handle<StandardMaterial>>,
     pub spawned_entities: Vec<Entity>,
+    pub spawned_mesh3d_entities: Vec<Entity>,
     pub loaded: bool,
+    pub mesh3d_loaded: bool,
     /// 分帧生成 Meshlet 实体的当前游标
     pub pending_meshlet_cursor: usize,
     /// 分帧发起 Mesh3d_LOD 资产异步加载的当前游标
     pub pending_mesh3d_load_cursor: usize,
     pub out_of_range_timer: f32,
+    pub mesh3d_out_of_range_timer: f32,
 }
 
 pub struct StreamingPlugin;
@@ -275,6 +326,29 @@ fn acquire_chunk_material(
     h
 }
 
+fn unload_chunk_mesh3ds(
+    chunk: &mut SceneChunk,
+    commands: &mut Commands,
+    material_pool: &mut ChunkMaterialPool,
+) {
+    for entity in chunk.spawned_mesh3d_entities.drain(..) {
+        commands.entity(entity).despawn();
+    }
+    chunk.mesh3d_handles.clear();
+    chunk.mesh3d_acquired_materials.clear();
+    for mat_id in chunk.mesh3d_active_material_ids.drain() {
+        material_pool.release(mat_id);
+    }
+    for item in &mut chunk.mesh3ds {
+        item.material = None;
+        item.lod_asset = None;
+        item.lods_spawned = false;
+    }
+    chunk.mesh3d_loaded = false;
+    chunk.pending_mesh3d_load_cursor = 0;
+    chunk.mesh3d_out_of_range_timer = 0.0;
+}
+
 fn unload_chunk(
     chunk: &mut SceneChunk,
     commands: &mut Commands,
@@ -283,6 +357,7 @@ fn unload_chunk(
     detail_tiers: &Query<&MeshletDetailTier>,
     detail_budget: &mut DetailBudgetTracker,
 ) {
+    unload_chunk_mesh3ds(chunk, commands, material_pool);
     for entity in chunk.spawned_entities.drain(..) {
         if let Ok(tier) = detail_tiers.get(entity)
             && tier.detail_handle.is_some()
@@ -295,19 +370,12 @@ fn unload_chunk(
         budget.release_asset(asset_path);
     }
     chunk.meshlet_handles.clear();
-    chunk.mesh3d_handles.clear();
     chunk.acquired_materials.clear();
     for mat_id in chunk.active_material_ids.drain() {
         material_pool.release(mat_id);
     }
-    for item in &mut chunk.mesh3ds {
-        item.material = None;
-        item.lod_asset = None;
-        item.lods_spawned = false;
-    }
     chunk.loaded = false;
     chunk.pending_meshlet_cursor = 0;
-    chunk.pending_mesh3d_load_cursor = 0;
     chunk.out_of_range_timer = 0.0;
 }
 
@@ -337,7 +405,13 @@ fn update_chunk_streaming(
     let cam_fwd = cam_tf.forward().as_vec3();
     let dt = time.delta_secs();
     let now = time.elapsed_secs();
-    budget.budget_bytes = config.meshlet_budget_bytes;
+    let (effective_base_cap, _, _) = compute_effective_meshlet_budgets(
+        config.meshlet_budget_bytes,
+        config.detail_budget_bytes,
+        config.total_meshlet_budget_bytes,
+        budget.resident_bytes,
+    );
+    budget.budget_bytes = effective_base_cap;
 
     const INFLIGHT_TIMEOUT_SECS: f32 = 15.0;
     inflight_loads.retain(|(id, _, started_at)| {
@@ -376,7 +450,17 @@ fn update_chunk_streaming(
         .collect();
     sorted_chunks.sort_by(|a, b| a.2.total_cmp(&b.2));
 
-    // Pass A：状态更新（距离激活与滞后卸载；激活时不预先加载材质与贴图，避免首帧暴冲）
+    // Pass A：状态更新（距离激活与滞后卸载；Meshlet 主干与 Mesh3d 植被各自使用独立半径，激活时不预先加载材质与贴图）
+    let m3d_load_dist = if config.mesh3d_load_distance > 0.0 {
+        config.mesh3d_load_distance
+    } else {
+        config.load_distance
+    };
+    let m3d_unload_dist = if config.mesh3d_unload_distance > 0.0 {
+        config.mesh3d_unload_distance.max(m3d_load_dist + 4.0)
+    } else {
+        config.unload_distance.max(m3d_load_dist + 4.0)
+    };
     for &(entity, dist, _) in &sorted_chunks {
         let Ok((_, mut chunk)) = chunks.get_mut(entity) else {
             continue;
@@ -385,12 +469,6 @@ fn update_chunk_streaming(
             chunk.out_of_range_timer = 0.0;
             chunk.loaded = true;
             chunk.pending_meshlet_cursor = 0;
-            chunk.pending_mesh3d_load_cursor = 0;
-            chunk.mesh3d_handles.clear();
-            for item in &mut chunk.mesh3ds {
-                item.lod_asset = None;
-                item.lods_spawned = false;
-            }
             info!(
                 "激活区块 '{}' (dist={:.1}m): {} 个 Meshlet, {} 个 Mesh3d_LOD (惰性材质加载)",
                 chunk.chunk_name,
@@ -398,6 +476,30 @@ fn update_chunk_streaming(
                 chunk.meshlets.len(),
                 chunk.mesh3ds.len(),
             );
+        }
+
+        if chunk.loaded
+            && !chunk.mesh3d_loaded
+            && !chunk.mesh3ds.is_empty()
+            && (dist <= m3d_load_dist || !config.enabled)
+        {
+            chunk.mesh3d_out_of_range_timer = 0.0;
+            chunk.mesh3d_loaded = true;
+            chunk.pending_mesh3d_load_cursor = 0;
+            chunk.mesh3d_handles.clear();
+            for item in &mut chunk.mesh3ds {
+                item.lod_asset = None;
+                item.lods_spawned = false;
+            }
+        }
+
+        if chunk.mesh3d_loaded && config.enabled && dist >= m3d_unload_dist {
+            chunk.mesh3d_out_of_range_timer += dt;
+            if chunk.mesh3d_out_of_range_timer >= config.unload_delay_secs.min(3.0) {
+                unload_chunk_mesh3ds(&mut chunk, &mut commands, &mut material_pool);
+            }
+        } else {
+            chunk.mesh3d_out_of_range_timer = 0.0;
         }
 
         if chunk.loaded && config.enabled && dist >= config.unload_distance {
@@ -619,7 +721,7 @@ fn update_chunk_streaming(
             let Ok((_, mut chunk)) = chunks.get_mut(entity) else {
                 continue;
             };
-            if chunk.loaded && chunk.pending_mesh3d_load_cursor < chunk.mesh3ds.len() {
+            if chunk.mesh3d_loaded && chunk.pending_mesh3d_load_cursor < chunk.mesh3ds.len() {
                 let start = chunk.pending_mesh3d_load_cursor;
                 let batch_count = (chunk.mesh3ds.len() - start).min(mesh3d_loads_remaining);
                 let end = start + batch_count;
@@ -641,6 +743,29 @@ fn update_chunk_streaming(
             }
         }
     }
+}
+
+/// 计算带视锥朝向加权的 Detail 等效距离，返回 `(effective_dist, is_behind)`：
+/// 相机背后与侧方物体附加大幅距离惩罚，眼前贴脸物体给予高度保护与升格优先级。
+fn compute_detail_view_distance(
+    raw_dist: f32,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    world_center: Vec3,
+) -> (f32, bool) {
+    let dir = (world_center - cam_pos).normalize_or_zero();
+    let dot = cam_fwd.dot(dir);
+    let is_behind = raw_dist > 2.0 && dot < 0.0;
+    if raw_dist <= 5.5 && dot >= 0.25 {
+        return (raw_dist * 0.45, false);
+    }
+    let behind_pen = if is_behind { (-dot) * 28.0 } else { 0.0 };
+    let side_pen = if raw_dist > 3.5 && dot >= 0.0 && dot < 0.45 {
+        (0.45 - dot) * 14.0
+    } else {
+        0.0
+    };
+    (raw_dist + behind_pen + side_pen, is_behind)
 }
 
 /// 阶段 1.5：相机线速度/角速度跟踪、速度前瞻预取以及 Layer 0 代理 <-> Layer 1 高精 Meshlet 原子热替换
@@ -683,23 +808,21 @@ fn update_camera_motion_and_detail_streaming(
 
     // 2. 速度前瞻焦点：冲刺穿厅 2-3s 时提前 ~1.1s 向运动前方预测热点区域
     let focus = cam_pos + motion.velocity.clamp_length_max(20.0) * 1.1 + cam_fwd * 5.0;
-    let combined_room = if base_budget.budget_bytes > 0 {
-        base_budget
-            .budget_bytes
-            .saturating_sub(base_budget.resident_bytes)
-    } else {
-        u64::MAX
-    };
-    detail_budget.budget_bytes = if config.detail_budget_bytes > 0 {
-        config.detail_budget_bytes.min(combined_room)
-    } else {
-        combined_room
-    };
+    let (_, effective_detail_cap, detail_budget_enabled) = compute_effective_meshlet_budgets(
+        config.meshlet_budget_bytes,
+        config.detail_budget_bytes,
+        config.total_meshlet_budget_bytes,
+        base_budget.resident_bytes,
+    );
+    detail_budget.budget_bytes = effective_detail_cap;
+    detail_budget.budget_enabled = detail_budget_enabled;
 
     let mut total_tiers = 0usize;
     let mut active_details = 0usize;
-    let mut active_candidates: Vec<(Entity, f32, f32)> = Vec::new();
-    let mut upgrade_candidates: Vec<(Entity, f32, f32, String, u64)> = Vec::new();
+    // (entity, eff_dist, is_behind, last_state_change)
+    let mut active_candidates: Vec<(Entity, f32, bool, f32)> = Vec::new();
+    // (entity, raw_dist, eff_dist, priority, detail_path, detail_size_bytes)
+    let mut upgrade_candidates: Vec<(Entity, f32, f32, f32, String, u64)> = Vec::new();
 
     for (entity, mut m3d, mut tier) in &mut tier_query {
         total_tiers += 1;
@@ -717,6 +840,8 @@ fn update_camera_motion_and_detail_streaming(
         let d = distance_to_aabb(cam_pos, tier.world_aabb_min, tier.world_aabb_max).min(
             distance_to_aabb(focus, tier.world_aabb_min, tier.world_aabb_max),
         );
+        let (eff_dist, is_behind) =
+            compute_detail_view_distance(d, cam_pos, cam_fwd, tier.world_center);
 
         if tier.detail_handle.is_some() {
             if config.enabled
@@ -732,20 +857,14 @@ fn update_camera_motion_and_detail_streaming(
                 if tier.is_detail_active {
                     active_details += 1;
                 }
-                active_candidates.push((entity, d, tier.last_state_change));
+                active_candidates.push((entity, eff_dist, is_behind, tier.last_state_change));
             }
         } else if !config.enabled || d <= config.detail_distance {
-            let dir = (tier.world_center - cam_pos).normalize_or_zero();
-            let dot = cam_fwd.dot(dir);
-            let behind_pen = if d > 2.5 && dot < 0.0 {
-                (-dot) * 10.0
-            } else {
-                0.0
-            };
-            let priority = (d + behind_pen) / (1.0 + tier.importance_score.sqrt() * 0.12);
+            let priority = eff_dist / (1.0 + tier.importance_score.sqrt() * 0.10);
             upgrade_candidates.push((
                 entity,
                 d,
+                eff_dist,
                 priority,
                 tier.detail_path.clone(),
                 tier.detail_size_bytes,
@@ -753,26 +872,38 @@ fn update_camera_motion_and_detail_streaming(
         }
     }
 
-    // 3. 高速甩头暂缓新升格（先保 60 FPS），镜头稳住立即按重要度与距离升格最近建筑
+    // 3. 高速甩头暂缓新升格（先保帧率），镜头稳住后按视线优先升格，并允许淘汰背后/视锥外高精细节让位给贴脸前景
     if !vlm_status.uploading
         && motion.angular_vel_dps <= 160.0
         && config.max_detail_upgrades_per_frame > 0
         && !upgrade_candidates.is_empty()
     {
-        upgrade_candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+        upgrade_candidates.sort_by(|a, b| a.3.total_cmp(&b.3));
         active_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut upgrades_left = config.max_detail_upgrades_per_frame;
-        for (entity, cur_dist, _, req_path, req_size) in upgrade_candidates {
+        for (entity, cur_raw_dist, cur_eff_dist, _, req_path, req_size) in upgrade_candidates {
             if upgrades_left == 0 {
                 break;
             }
             if detail_budget.would_exceed(&req_path, req_size) {
-                while let Some(&(far_entity, far_dist, far_changed)) = active_candidates.first() {
-                    if far_dist <= cur_dist + 4.0 || (elapsed - far_changed) < 2.0 {
+                let mut scan_idx = 0usize;
+                while scan_idx < active_candidates.len() {
+                    let (far_entity, far_eff_dist, far_behind, far_changed) =
+                        active_candidates[scan_idx];
+                    if far_eff_dist <= cur_eff_dist + 3.0 {
                         break;
                     }
-                    active_candidates.remove(0);
+                    let min_hold = if cur_raw_dist <= 5.5 && far_behind {
+                        0.5
+                    } else {
+                        1.5
+                    };
+                    if (elapsed - far_changed) < min_hold {
+                        scan_idx += 1;
+                        continue;
+                    }
+                    active_candidates.remove(scan_idx);
                     if let Ok((_, mut far_m3d, mut far_tier)) = tier_query.get_mut(far_entity)
                         && far_tier.detail_handle.is_some()
                     {
@@ -833,7 +964,7 @@ fn spawn_ready_mesh3d_lods(
         };
 
     for mut chunk in &mut chunks {
-        if !chunk.loaded || spawns_remaining == 0 {
+        if !chunk.mesh3d_loaded || spawns_remaining == 0 {
             continue;
         }
 
@@ -856,8 +987,8 @@ fn spawn_ready_mesh3d_lods(
             let mat_id = chunk_ref.mesh3ds[m_idx].material_id;
             let preset_mat = chunk_ref.mesh3ds[m_idx].material.clone();
             let mat_handle = acquire_chunk_material(
-                &mut chunk_ref.acquired_materials,
-                &mut chunk_ref.active_material_ids,
+                &mut chunk_ref.mesh3d_acquired_materials,
+                &mut chunk_ref.mesh3d_active_material_ids,
                 mat_id,
                 preset_mat.as_ref(),
                 &mut material_pool,
@@ -879,6 +1010,7 @@ fn spawn_ready_mesh3d_lods(
                     lod_count,
                     &item.lod_distances,
                     item.is_transparent,
+                    config.mesh3d_lod_scale,
                 );
 
                 let tri_count = asset.lod_tri_counts.get(lod_idx).copied().unwrap_or(0);
@@ -899,7 +1031,7 @@ fn spawn_ready_mesh3d_lods(
             spawns_remaining -= 1;
         }
 
-        chunk_ref.spawned_entities.extend(newly_spawned);
+        chunk_ref.spawned_mesh3d_entities.extend(newly_spawned);
     }
 }
 
@@ -909,15 +1041,23 @@ fn build_visibility_range(
     lod_count: usize,
     lod_distances: &[f32],
     is_transparent: bool,
+    lod_scale: f32,
 ) -> VisibilityRange {
+    let effective_scale = if is_transparent {
+        1.0
+    } else {
+        lod_scale.clamp(0.2, 2.0)
+    };
     // 辅助函数：读取第 idx 级距离上限；若配置数量少于 LOD 级数则按 2.5 倍递推
     let dist_at = |idx: usize| -> f32 {
-        if let Some(&d) = lod_distances.get(idx) {
-            return d.max(0.5);
-        }
-        let last = lod_distances.last().copied().unwrap_or(20.0);
-        let extra = (idx + 1 - lod_distances.len()) as i32;
-        last * 2.5f32.powi(extra)
+        let base_d = if let Some(&d) = lod_distances.get(idx) {
+            d.max(0.5)
+        } else {
+            let last = lod_distances.last().copied().unwrap_or(20.0);
+            let extra = (idx + 1 - lod_distances.len()) as i32;
+            last * 2.5f32.powi(extra)
+        };
+        (base_d * effective_scale).max(0.5)
     };
 
     // 半透明件或单级 LOD 使用无 Dither 的硬切换/剔除，避免透明物体出现 Dither 噪点
@@ -949,5 +1089,67 @@ fn build_visibility_range(
         start_margin,
         end_margin: end_start..end_end,
         use_aabb: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_decoupling_protects_detail_pool_from_base() {
+        const MB: u64 = 1024 * 1024;
+        // FullZorah: total=1980MB, base=1050MB, detail=850MB
+        let (base_cap, detail_cap, enabled) =
+            compute_effective_meshlet_budgets(1050 * MB, 850 * MB, 1980 * MB, 1050 * MB);
+        assert_eq!(base_cap, 1050 * MB);
+        assert_eq!(detail_cap, 850 * MB);
+        assert!(enabled);
+
+        // base_cfg + detail_cfg > total_cap 时，Base 自动让渡给 Detail 保护池
+        let (base_cap2, detail_cap2, enabled2) =
+            compute_effective_meshlet_budgets(1400 * MB, 850 * MB, 1980 * MB, 1130 * MB);
+        assert_eq!(base_cap2, 1130 * MB);
+        assert_eq!(detail_cap2, 850 * MB);
+        assert!(enabled2);
+
+        // 当 base_resident >= total_cap 时，effective_detail == 0 且 budget_enabled == true（阻止越界）
+        let (_, detail_cap3, enabled3) =
+            compute_effective_meshlet_budgets(1050 * MB, 850 * MB, 1980 * MB, 1980 * MB);
+        assert_eq!(detail_cap3, 0);
+        assert!(enabled3);
+
+        let tracker = DetailBudgetTracker {
+            budget_bytes: detail_cap3,
+            budget_enabled: enabled3,
+            ..Default::default()
+        };
+        assert!(tracker.would_exceed("detail_a.meshlet_mesh", 1024));
+    }
+
+    #[test]
+    fn visibility_range_scales_opaque_but_not_transparent() {
+        let dists = [10.0, 25.0, 50.0];
+        let scaled_opaque = build_visibility_range(0, 3, &dists, false, 0.6);
+        let unscaled_opaque = build_visibility_range(0, 3, &dists, false, 1.0);
+        assert!(scaled_opaque.end_margin.end < unscaled_opaque.end_margin.end);
+
+        let scaled_trans = build_visibility_range(0, 3, &dists, true, 0.6);
+        assert_eq!(scaled_trans.end_margin.end, 10.0);
+    }
+
+    #[test]
+    fn detail_view_priority_evicts_behind_camera_for_closeup() {
+        let cam_pos = Vec3::ZERO;
+        let cam_fwd = Vec3::NEG_Z;
+        let (front_eff, front_behind) =
+            compute_detail_view_distance(1.5, cam_pos, cam_fwd, Vec3::new(0.0, 0.0, -2.0));
+        let (back_eff, back_behind) =
+            compute_detail_view_distance(8.0, cam_pos, cam_fwd, Vec3::new(0.0, 0.0, 8.0));
+        assert!(!front_behind);
+        assert!(back_behind);
+        assert!(front_eff < 1.0);
+        assert!(back_eff > 30.0);
+        assert!(back_eff > front_eff + 3.0);
     }
 }

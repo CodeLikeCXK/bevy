@@ -10,12 +10,18 @@ mod vlm;
 use std::path::{Path, PathBuf};
 
 use bevy::{
-    anti_alias::fxaa::Fxaa,
+    anti_alias::{
+        contrast_adaptive_sharpening::ContrastAdaptiveSharpening,
+        fxaa::Fxaa,
+    },
     asset::io::AssetSourceBuilder,
     camera::RenderTarget,
     camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
-    image::{ImageAddressMode, ImagePlugin, ImageSampler, ImageSamplerDescriptor},
+    image::{
+        set_runtime_ktx2_max_texture_size, ImageAddressMode, ImagePlugin, ImageSampler,
+        ImageSamplerDescriptor,
+    },
     light::DirectionalLightShadowMap,
     pbr::{
         experimental::meshlet::{set_meshlet_gpu_reserve_mb, MeshletLodSettings, MeshletPlugin},
@@ -90,6 +96,10 @@ struct Cli {
     #[arg(long, default_value_t = 32)]
     max_mesh3d_spawns_per_frame: usize,
 
+    /// 运行期 `Mesh3d` 非透明植被 LOD 切换距离缩放因子（0.2..=2.0；< 1.0 可零重烘削减远景植被面数）
+    #[arg(long, default_value_t = 1.0)]
+    mesh3d_lod_scale: f32,
+
     /// 手动覆盖初始相机世界坐标（格式 `x,y,z`，如 `--camera-pos -36,5,0`）
     #[arg(long, allow_hyphen_values = true)]
     camera_pos: Option<String>,
@@ -101,6 +111,14 @@ struct Cli {
     /// 区块滞后卸载的相机距离（米）
     #[arg(long, default_value_t = 65.0)]
     unload_distance: f32,
+
+    /// `Mesh3d_LOD` 植被/半透明物体开始异步加载的相机距离（米；<= 0 表示沿用 --load-distance）
+    #[arg(long, default_value_t = 0.0)]
+    mesh3d_load_distance: f32,
+
+    /// `Mesh3d_LOD` 植被/半透明物体滞后卸载的相机距离（米；<= 0 表示沿用 --unload-distance）
+    #[arg(long, default_value_t = 0.0)]
+    mesh3d_unload_distance: f32,
 
     /// 双层流送 Layer 1 高精细节升格距离（米，结合前向速度预取焦点）
     #[arg(long, default_value_t = 18.0)]
@@ -117,6 +135,10 @@ struct Cli {
     /// 每帧最多发起的 Layer 1 高精网格异步升格数量
     #[arg(long, default_value_t = 2)]
     max_detail_upgrades_per_frame: usize,
+
+    /// 运行期 2D `.ktx2` 贴图最大边长上限（像素，0 表示按磁盘原分辨率加载；设为 512 可无需重烘跳过 1024px 顶层 Mip 以节省 ~1GB 显存）
+    #[arg(long, default_value_t = 0)]
+    runtime_tex_max_size: u32,
 
     /// Meshlet 磁盘资产常驻预算上限 (MB，防止超大型场景突破 DX12 2GiB 单缓冲上限；0 表示不限制)
     #[arg(long, default_value_t = 1800)]
@@ -244,6 +266,18 @@ struct Cli {
     #[arg(long, default_value_t = 0.0)]
     max_render_scale: f32,
 
+    /// 固定 3D 内部渲染宽度（像素，0 表示跟随窗口尺寸 × --render-scale；指定后窗口拖拽缩放不跌破该基准）
+    #[arg(long, default_value_t = 0)]
+    internal_width: u32,
+
+    /// 固定 3D 内部渲染高度（像素，0 表示跟随窗口尺寸 × --render-scale）
+    #[arg(long, default_value_t = 0)]
+    internal_height: u32,
+
+    /// 内置 Contrast Adaptive Sharpening (CAS) 锐化强度 (0.0..=1.0；<= 0 表示关闭，仅作用于 3D 相机后处理)
+    #[arg(long, default_value_t = 0.0)]
+    cas: f32,
+
     /// 禁用自动加载场景附带的预构建 Virtual Lightmap (.vlm.bin)
     #[arg(long, default_value_t = false)]
     no_vlm: bool,
@@ -316,6 +350,7 @@ pub struct AutoMeshletLod {
 #[derive(Resource, Clone)]
 struct RenderOptions {
     enable_bloom: bool,
+    cas_strength: f32,
 }
 
 #[derive(Resource, Clone, Copy, Debug)]
@@ -323,6 +358,7 @@ pub struct RenderResolutionConfig {
     pub scale: f32,
     pub internal_size: UVec2,
     pub output_size: UVec2,
+    pub fixed_internal_size: Option<UVec2>,
 }
 
 #[derive(Resource, Clone, Debug)]
@@ -444,6 +480,7 @@ fn resolve_scene_or_external_asset(
 fn main() {
     let cli = Cli::parse();
     set_meshlet_gpu_reserve_mb(cli.gpu_reserve_mb);
+    set_runtime_ktx2_max_texture_size(cli.runtime_tex_max_size);
     let bevy_assets_dir = resolve_bevy_assets_dir();
     let scene_dir_str = cli.scene_dir.to_string_lossy().to_string();
 
@@ -483,11 +520,18 @@ fn main() {
                         &format!("zone_irr_{zi}"),
                     )
                 });
+                let disk_rel = PathBuf::from(z.vlm_file.replace('\\', "/"));
+                let vlm_disk_path = if disk_rel.is_absolute() {
+                    disk_rel
+                } else {
+                    cli.scene_dir.join(disk_rel)
+                };
                 ResolvedLightingZone {
                     id: z.id.clone(),
                     bounds_min: Vec3::from_array(z.bounds_min),
                     bounds_max: Vec3::from_array(z.bounds_max),
                     vlm_asset_path,
+                    vlm_disk_path,
                     irradiance_asset_path,
                     irradiance_bounds_min: z.irradiance_bounds_min.map(Vec3::from_array),
                     irradiance_bounds_max: z.irradiance_bounds_max.map(Vec3::from_array),
@@ -685,7 +729,26 @@ fn main() {
         ((cli.width as f32) * cli.scale_factor).round().max(1.0) as u32,
         ((cli.height as f32) * cli.scale_factor).round().max(1.0) as u32,
     );
-    let initial_internal_size = compute_scaled_size(initial_output_size, render_scale);
+    let fixed_internal_size = match (cli.internal_width, cli.internal_height) {
+        (w, h) if w > 0 && h > 0 => Some(UVec2::new(w.max(64), h.max(64))),
+        (w, 0) if w > 0 => {
+            let h = ((w as f32) * (initial_output_size.y.max(1) as f32)
+                / (initial_output_size.x.max(1) as f32))
+                .round()
+                .max(64.0) as u32;
+            Some(UVec2::new(w.max(64), h))
+        }
+        (0, h) if h > 0 => {
+            let w = ((h as f32) * (initial_output_size.x.max(1) as f32)
+                / (initial_output_size.y.max(1) as f32))
+                .round()
+                .max(64.0) as u32;
+            Some(UVec2::new(w, h.max(64)))
+        }
+        _ => None,
+    };
+    let initial_internal_size =
+        compute_scaled_size(initial_output_size, render_scale, fixed_internal_size);
 
     let lod_near_error = if cli.meshlet_lod_error.is_finite() {
         cli.meshlet_lod_error.clamp(0.1, 8.0)
@@ -753,11 +816,17 @@ fn main() {
     })
     .insert_resource(RenderOptions {
         enable_bloom: cli.bloom,
+        cas_strength: if cli.cas.is_finite() {
+            cli.cas.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
     })
     .insert_resource(RenderResolutionConfig {
         scale: render_scale,
         internal_size: initial_internal_size,
         output_size: initial_output_size,
+        fixed_internal_size,
     })
     .insert_resource(MeshletSceneConfig {
         scene_dir: cli.scene_dir,
@@ -788,13 +857,25 @@ fn main() {
         enabled: !cli.no_streaming,
         load_distance: cli.load_distance,
         unload_distance: cli.unload_distance.max(cli.load_distance + 8.0),
+        mesh3d_load_distance: cli.mesh3d_load_distance.max(0.0),
+        mesh3d_unload_distance: cli.mesh3d_unload_distance.max(0.0),
         max_spawns_per_frame: cli.max_spawns_per_frame,
         max_mesh3d_spawns_per_frame: cli.max_mesh3d_spawns_per_frame,
         meshlet_budget_bytes: cli.meshlet_budget_mb.saturating_mul(1024 * 1024),
+        total_meshlet_budget_bytes: if cli.gpu_reserve_mb > 0 {
+            ((cli.gpu_reserve_mb as u64) * 90 / 100).saturating_mul(1024 * 1024)
+        } else {
+            0
+        },
         detail_distance: cli.detail_distance.max(4.0),
         detail_unload_distance: cli.detail_unload_distance.max(cli.detail_distance + 4.0),
         detail_budget_bytes: cli.detail_budget_mb.saturating_mul(1024 * 1024),
         max_detail_upgrades_per_frame: cli.max_detail_upgrades_per_frame,
+        mesh3d_lod_scale: if cli.mesh3d_lod_scale.is_finite() {
+            cli.mesh3d_lod_scale.clamp(0.2, 2.0)
+        } else {
+            1.0
+        },
         ..default()
     })
         .add_plugins((
@@ -830,8 +911,8 @@ fn main() {
                     ..default()
                 }),
             MeshletPlugin {
-                // 提升至 104 万槽位 (~4MB VRAM)，防止高面数场景+阴影视图同时光栅化时 Cluster 溢出闪烁
-                cluster_buffer_slots: 1 << 20,
+                // 提升至 209 万槽位 (~8MB VRAM)，防止大规模建筑流送 + 2 级联阴影并发光栅化时 Cluster 溢出破洞
+                cluster_buffer_slots: 1 << 21,
             },
             FreeCameraPlugin,
             FrameTimeDiagnosticsPlugin::default(),
@@ -902,7 +983,11 @@ pub(crate) fn apply_render_scale(
     images: &mut Assets<Image>,
 ) -> bool {
     let clamped = new_scale.clamp(0.25, 1.0);
-    let new_internal = compute_scaled_size(resolution_cfg.output_size, clamped);
+    let new_internal = compute_scaled_size(
+        resolution_cfg.output_size,
+        clamped,
+        resolution_cfg.fixed_internal_size,
+    );
     let size_changed = new_internal != resolution_cfg.internal_size;
     resolution_cfg.scale = clamped;
     resolution_cfg.internal_size = new_internal;
@@ -919,7 +1004,20 @@ pub(crate) fn apply_render_scale(
     size_changed
 }
 
-fn compute_scaled_size(output_size: UVec2, scale: f32) -> UVec2 {
+fn compute_scaled_size(
+    output_size: UVec2,
+    scale: f32,
+    fixed_internal: Option<UVec2>,
+) -> UVec2 {
+    if let Some(fixed) = fixed_internal {
+        let base = fixed.max(UVec2::splat(64));
+        if scale >= 0.999 {
+            return base;
+        }
+        let w = ((base.x as f32) * scale).round().max(64.0) as u32;
+        let h = ((base.y as f32) * scale).round().max(64.0) as u32;
+        return UVec2::new(w.min(base.x), h.min(base.y));
+    }
     let clamped_out = output_size.max(UVec2::ONE);
     if scale >= 0.999 {
         return clamped_out;
@@ -943,7 +1041,11 @@ fn setup_camera(
         let phys = UVec2::new(window.physical_width(), window.physical_height());
         if phys.x > 0 && phys.y > 0 {
             resolution_cfg.output_size = phys;
-            resolution_cfg.internal_size = compute_scaled_size(phys, resolution_cfg.scale);
+            resolution_cfg.internal_size = compute_scaled_size(
+                phys,
+                resolution_cfg.scale,
+                resolution_cfg.fixed_internal_size,
+            );
         }
     }
 
@@ -962,11 +1064,21 @@ fn setup_camera(
         },
         FreeCamera::default(),
     ));
+    if render_opts.cas_strength > 0.001 {
+        cam.insert(ContrastAdaptiveSharpening {
+            enabled: true,
+            sharpening_strength: render_opts.cas_strength.clamp(0.0, 1.0),
+            denoise: false,
+        });
+    }
     if render_opts.enable_bloom {
         cam.insert(Bloom::NATURAL);
     }
 
-    if resolution_cfg.scale < 0.999 || drs.steps.iter().any(|&s| s < 0.999) {
+    if resolution_cfg.fixed_internal_size.is_some()
+        || resolution_cfg.scale < 0.999
+        || drs.steps.iter().any(|&s| s < 0.999)
+    {
         let internal = resolution_cfg.internal_size;
         let mut target_image = Image::new_target_texture(
             internal.x,
@@ -1050,11 +1162,17 @@ fn sync_scaled_render_target_on_resize(
         return;
     }
 
-    let new_internal = compute_scaled_size(phys, resolution_cfg.scale);
+    let new_internal = compute_scaled_size(
+        phys,
+        resolution_cfg.scale,
+        resolution_cfg.fixed_internal_size,
+    );
+    let size_changed = new_internal != resolution_cfg.internal_size;
     resolution_cfg.output_size = phys;
     resolution_cfg.internal_size = new_internal;
 
-    if let Some(target) = scaled_target
+    if size_changed
+        && let Some(target) = scaled_target
         && let Some(mut image) = images.get_mut(&target.image)
     {
         image.resize(Extent3d {
@@ -1062,5 +1180,28 @@ fn sync_scaled_render_target_on_resize(
             height: new_internal.y,
             depth_or_array_layers: 1,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_internal_size_ignores_window_resize_when_unscaled() {
+        let fixed = Some(UVec2::new(960, 540));
+        assert_eq!(
+            compute_scaled_size(UVec2::new(1578, 852), 1.0, fixed),
+            UVec2::new(960, 540)
+        );
+        assert_eq!(
+            compute_scaled_size(UVec2::new(2560, 1600), 1.0, fixed),
+            UVec2::new(960, 540)
+        );
+        // 没有固定尺寸时保持 output * scale 原有行为
+        assert_eq!(
+            compute_scaled_size(UVec2::new(2560, 1600), 0.5, None),
+            UVec2::new(1280, 800)
+        );
     }
 }

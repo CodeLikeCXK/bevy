@@ -15,7 +15,7 @@ use bevy_ecs::{
     system::{Res, ResMut},
 };
 use bevy_image::Image;
-use bevy_math::{Vec2, Vec3, Vec4};
+use bevy_math::{UVec4, Vec2, Vec3, Vec4};
 use bevy_render::{
     render_asset::{prepare_assets, RenderAssets},
     render_resource::{
@@ -102,28 +102,54 @@ pub struct VirtualLightmap {
     /// Camera distance `[fade_start, fade_end]` (meters) for fading from near-field real-time
     /// directional sun shadows into VLM static shadows. Zero disables fading (`min(rt, vlm)`).
     pub near_rt_shadow_fade: Vec2,
+    /// Multi-zone 2x2 sliding-window parameters `[split_x, split_z, zone_count, border_fade_m]`.
+    pub zone_grid: Vec4,
+    /// Primary zone XZ bounds `[min_x, min_z, max_x, max_z]` for Level 0 -> Level 1 border feathering.
+    pub primary_bounds_xz: Vec4,
+    /// Per-zone hash-table & atlas slice descriptors for up to 4 sliding-window zones.
+    pub zones: [GpuVirtualLightmapZone; 4],
+}
+
+/// Per-zone VLM hash-table & Texture2DArray slice descriptor uploaded to GPU.
+#[derive(Clone, Copy, ShaderType, Default, Debug)]
+pub struct GpuVirtualLightmapZone {
+    /// `[gi_table_offset, gi_table_mask, gi_search_count, gi_layer_offset]`
+    pub gi_table: UVec4,
+    /// `[gi_tiles_per_row, gi_tiles_per_layer, gi_tile_stride | (gi_core_size << 16), gi_tile_offset]`
+    pub gi_atlas: UVec4,
+    /// `[shd_table_offset, shd_table_mask, shd_search_count, shd_layer_offset]`
+    pub shd_table: UVec4,
+    /// `[shd_tiles_per_row, shd_tiles_per_layer, shd_tile_stride | (shd_core_size << 16), shd_tile_offset]`
+    pub shd_atlas: UVec4,
+    /// `[bounds_min_x, bounds_min_z, bounds_max_x, bounds_max_z]`
+    pub bounds_xz: Vec4,
 }
 
 impl VirtualLightmap {
     pub fn is_valid(&self) -> bool {
+        let is_multi_zone = self.zone_grid.z > 1.5;
         let shadow_ok = if self.shadow_used_tile_count == 0 {
-            self.shadow_table_capacity == 0
+            self.shadow_table_capacity == 0 || is_multi_zone
         } else {
-            self.shadow_table_capacity > 0
-                && self.shadow_table_capacity.is_power_of_two()
+            (is_multi_zone || (self.shadow_table_capacity > 0 && self.shadow_table_capacity.is_power_of_two()))
                 && self.shadow_tiles_per_row > 0
                 && self.shadow_tiles_per_layer > 0
                 && self.shadow_atlas_width > 0
                 && self.shadow_atlas_height > 0
                 && self.shadow_atlas_layers > 0
         };
+        let table_ok = if is_multi_zone {
+            !self.tile_table.is_empty() && self.zones.iter().any(|z| z.gi_table.z > 0)
+        } else {
+            self.used_tile_count > 0
+                && self.table_capacity > 0
+                && self.table_capacity.is_power_of_two()
+                && self.tile_table.len()
+                    >= (self.table_capacity as usize) + (self.shadow_table_capacity as usize)
+        };
         self.enabled
-            && self.used_tile_count > 0
-            && self.table_capacity > 0
-            && self.table_capacity.is_power_of_two()
+            && table_ok
             && shadow_ok
-            && self.tile_table.len()
-                == (self.table_capacity as usize) + (self.shadow_table_capacity as usize)
             && self.tiles_per_row > 0
             && self.atlas_width > 0
             && self.atlas_height > 0
@@ -153,6 +179,9 @@ pub struct GpuVirtualLightmapParams {
     pub shadow_inv_atlas_size: Vec2,
     pub sun_dir_and_has_shadow: Vec4,
     pub near_rt_shadow_fade: Vec4,
+    pub zone_grid: Vec4,
+    pub primary_bounds_xz: Vec4,
+    pub zones: [GpuVirtualLightmapZone; 4],
 }
 
 #[derive(Resource, Default)]
@@ -227,7 +256,7 @@ pub(crate) fn get_bind_group_layout_entries() -> [BindGroupLayoutEntryBuilder; 6
     [
         storage_buffer_read_only::<GpuVirtualLightmapParams>(false),
         storage_buffer_read_only_sized(false, None),
-        texture_2d(TextureSampleType::Float { filterable: true }),
+        texture_2d_array(TextureSampleType::Float { filterable: true }),
         sampler(SamplerBindingType::Filtering),
         texture_2d_array(TextureSampleType::Float { filterable: true }),
         texture_2d(TextureSampleType::Float { filterable: true }),
@@ -279,9 +308,44 @@ fn extract_virtual_lightmap(
         return;
     }
 
-    let has_shadow = vlm.shadow_used_tile_count > 0 && vlm.shadow_table_capacity > 0;
+    let has_shadow = vlm.shadow_used_tile_count > 0
+        && (vlm.shadow_table_capacity > 0 || vlm.zones.iter().any(|z| z.shd_table.z > 0));
     let has_grad = vlm.has_directional_gradient;
     let sun_dir = vlm.sun_dir_to_light.normalize_or(Vec3::Y);
+    let mut zones = vlm.zones;
+    let zone_grid = if vlm.zone_grid.z > 0.5 {
+        vlm.zone_grid
+    } else {
+        Vec4::new(0.0, 0.0, 1.0, 0.0)
+    };
+    if zones[0].gi_table.z == 0 && zone_grid.z <= 1.5 {
+        zones[0] = GpuVirtualLightmapZone {
+            gi_table: UVec4::new(
+                0,
+                vlm.table_capacity.saturating_sub(1),
+                vlm.search_count.clamp(1, 256),
+                0,
+            ),
+            gi_atlas: UVec4::new(vlm.tiles_per_row.max(1), u32::MAX / 2, 10 | (8 << 16), 0),
+            shd_table: if has_shadow {
+                UVec4::new(
+                    vlm.table_capacity,
+                    vlm.shadow_table_capacity.saturating_sub(1),
+                    vlm.shadow_search_count.clamp(1, 256),
+                    0,
+                )
+            } else {
+                UVec4::ZERO
+            },
+            shd_atlas: UVec4::new(
+                vlm.shadow_tiles_per_row.max(1),
+                vlm.shadow_tiles_per_layer.max(1),
+                10 | (8 << 16),
+                0,
+            ),
+            bounds_xz: vlm.primary_bounds_xz,
+        };
+    }
 
     extracted.valid = true;
     extracted.params = GpuVirtualLightmapParams {
@@ -289,9 +353,9 @@ fn extract_virtual_lightmap(
         level0_max_distance: vlm.level0_max_distance.max(1.0),
         intensity: vlm.intensity.max(0.0),
         sun_shadow_strength: vlm.sun_shadow_strength.clamp(0.0, 1.0),
-        table_mask: vlm.table_capacity - 1,
+        table_mask: vlm.table_capacity.saturating_sub(1),
         search_count: vlm.search_count.clamp(1, 256),
-        tiles_per_row: vlm.tiles_per_row,
+        tiles_per_row: vlm.tiles_per_row.max(1),
         level_count: vlm.level_count.clamp(1, 4),
         inv_atlas_size: Vec2::new(1.0 / vlm.atlas_width as f32, 1.0 / vlm.atlas_height as f32),
         direction_blend: vlm.direction_blend.clamp(0.0, 0.99),
@@ -302,7 +366,7 @@ fn extract_virtual_lightmap(
         },
         shadow_table_offset: vlm.table_capacity,
         shadow_table_mask: if has_shadow {
-            vlm.shadow_table_capacity - 1
+            vlm.shadow_table_capacity.saturating_sub(1)
         } else {
             0
         },
@@ -338,6 +402,9 @@ fn extract_virtual_lightmap(
             vlm.level_angle.clamp(0.05, 1.0),
             if has_grad { 1.0 } else { 0.0 },
         ),
+        zone_grid,
+        primary_bounds_xz: vlm.primary_bounds_xz,
+        zones,
     };
     extracted.atlas_image_id = Some(vlm.atlas_image.id());
     extracted.shadow_atlas_image_id = Some(vlm.shadow_atlas_image.id());

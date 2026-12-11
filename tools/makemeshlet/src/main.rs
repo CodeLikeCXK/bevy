@@ -202,6 +202,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_vlm_translucent: bool,
 
+    /// GPU VLM 烘焙占空比上限 (0.30..=1.0；默认 0.88 在每次计算片之间为桌面指针刷新留出微间隙，设为 1.0 可无人值守满载全速)
+    #[arg(long, default_value_t = 0.88)]
+    vlm_gpu_duty: f32,
+
     /// 启用植被/离散叶片 Meshlet 构建模式（空间邻近聚类 + sloppy 远景兜底简化；场景模式下也可由节点 extras bevy_foliage=true 逐物体触发）
     #[arg(long, default_value_t = false)]
     foliage_meshlet: bool,
@@ -378,6 +382,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         local_light_clearance: args.vlm_light_clearance,
         local_light_radius: args.vlm_light_radius,
         use_gpu: !args.vlm_cpu,
+        gpu_duty_cycle: if args.vlm_gpu_duty.is_finite() {
+            args.vlm_gpu_duty.clamp(0.30, 1.0)
+        } else {
+            0.88
+        },
         alpha_mask_shadows: !args.no_vlm_alpha_mask_shadows,
         alpha_mask_max_size: args.vlm_alpha_mask_size.clamp(64, 1024),
         shadow_sparse_edges: !args.no_vlm_sparse_shadow,

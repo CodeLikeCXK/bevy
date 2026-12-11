@@ -403,9 +403,10 @@ fn update_dynamic_render_scale(
 
     let target_ms = 1000.0 / auto_lod.target_fps.max(24.0);
 
-    // 第一级 AutoLOD 已充分放宽（或帧耗时跌破 ~34fps 保护线）时再降分辨率阶梯
+    // 第一级 AutoLOD 已充分放宽（或帧耗时跌破应急保护线）时再降分辨率阶梯
+    let emergency_ms = (target_ms * 1.35).max(29.5);
     if drs.current_step > 0 {
-        if drs.ema_frame_ms > 29.5 {
+        if drs.ema_frame_ms > emergency_ms {
             drs.down_pressure_secs += dt * 2.0;
             drs.up_headroom_secs = 0.0;
         } else if (!auto_lod.enabled || auto_lod.current_scale >= 1.9)
@@ -761,7 +762,19 @@ fn update_hud_text(
     } else {
         String::new()
     };
-    let res_label = if resolution_cfg.scale < 0.999 {
+    let res_label = if resolution_cfg.fixed_internal_size.is_some() && resolution_cfg.scale >= 0.999
+    {
+        format!(
+            "{}x{} -> {}x{} (fixed{})",
+            resolution_cfg.internal_size.x,
+            resolution_cfg.internal_size.y,
+            resolution_cfg.output_size.x,
+            resolution_cfg.output_size.y,
+            drs_tag,
+        )
+    } else if resolution_cfg.internal_size != resolution_cfg.output_size
+        || resolution_cfg.scale < 0.999
+    {
         format!(
             "{}x{} -> {}x{} ({:.2}x{})",
             resolution_cfg.internal_size.x,

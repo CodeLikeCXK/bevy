@@ -665,8 +665,38 @@ fn presimplify_geometry(
         }
         SimplifyProfile::Proxy => (0.060 * unit_scale, 0.160 * unit_scale, true),
     };
-    let simplified = if profile == SimplifyProfile::Proxy && !allow_sloppy_fallback {
-        // 远景代理：优先保拓扑（弱化 UV/法线权重，否则 [-8,10] 量级的平铺 UV 会让误差度量卡死、面数降不下去），
+    if allow_sloppy_fallback {
+        // 植物/草地/藤蔓由大量离散 3D 叶片组成，严禁使用会跨叶焊接产生锯齿折纸的 simplify_sloppy！
+        // 先做一轮严格保边界、不跨岛的拓扑简化，仍超标时改用连通分量空间抽稀（保留每片叶子的完整几何轮廓）。
+        let s = simplify_with_attributes_and_locks(
+            &indices,
+            &vertex_adapter,
+            attr_floats,
+            &[0.6, 0.6, 0.6, 1.0, 1.0],
+            attr_stride,
+            &locks,
+            target_indices,
+            0.03 * unit_scale,
+            SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
+            None,
+        );
+        let did_topo = s.len() >= 12 && s.len() < indices.len();
+        let chosen_indices = if did_topo { s } else { indices };
+        let (cp, cn, cu, ci) =
+            compact_indexed_mesh(positions, Some(resolved_normals), uvs, chosen_indices);
+        let cur_after_topo = ci.len() / 3;
+        if cur_after_topo > target_tris.saturating_mul(11) / 10 {
+            let (dp, dn, du, di, did_decimate) =
+                decimate_foliage_components(cp, cn, cu, ci, target_tris);
+            let dn_vec = dn.unwrap_or_else(|| ensure_local_normals(&dp, None, &di));
+            return (dp, Some(dn_vec), du, di, did_topo || did_decimate);
+        }
+        let cn_vec = cn.unwrap_or_else(|| ensure_local_normals(&cp, None, &ci));
+        return (cp, Some(cn_vec), cu, ci, did_topo);
+    }
+
+    let simplified = if profile == SimplifyProfile::Proxy {
+        // 建筑远景代理：优先保拓扑（弱化 UV/法线权重，否则 [-8,10] 量级的平铺 UV 会让误差度量卡死、面数降不下去），
         // 仍高于目标时退化为仅位置的简化，最后用 sloppy 聚类兜底；仅用于 >18m 的远景基础层。
         let mut s = simplify_with_attributes_and_locks(
             &indices,
@@ -700,7 +730,7 @@ fn presimplify_geometry(
             }
         }
         s
-    } else if !allow_sloppy_fallback {
+    } else {
         // Pass 1: 严格禁止 Permissive（严防跨硬边倒角吞并法线），LockBorder + ErrorAbsolute (10 mm * unit_scale)
         // 注意：不可叠加 SimplifyOptions::Regularize，否则 meshopt 的 0.1 球形点权重会给完全平坦地砖附加 0.30*edge_len 误差导致 >3.5cm 网格拒绝简化。
         let mut s = simplify_with_attributes_and_locks(
@@ -736,39 +766,6 @@ fn presimplify_geometry(
             }
         }
         s
-    } else {
-        let mut s = simplify_with_attributes_and_locks(
-            &indices,
-            &vertex_adapter,
-            attr_floats,
-            &[0.5, 0.5, 0.5, 1.0, 1.0],
-            attr_stride,
-            &locks,
-            target_indices,
-            0.04,
-            SimplifyOptions::LockBorder | SimplifyOptions::Permissive,
-            None,
-        );
-        if s.len() < 12 || s.len() > target_indices.saturating_mul(3) / 2 {
-            let s2 = simplify(
-                &indices,
-                &vertex_adapter,
-                target_indices,
-                f32::MAX,
-                SimplifyOptions::LockBorder | SimplifyOptions::Permissive,
-                None,
-            );
-            if s2.len() >= 12 && (s.len() < 12 || s2.len() < s.len()) {
-                s = s2;
-            }
-        }
-        if s.len() > target_indices.saturating_mul(2) {
-            let sloppy = simplify_sloppy(&indices, &vertex_adapter, target_indices, f32::MAX, None);
-            if sloppy.len() >= 12 && sloppy.len() < s.len() {
-                s = sloppy;
-            }
-        }
-        s
     };
 
     if simplified.len() < 3 || simplified.len() >= indices.len() {
@@ -777,10 +774,184 @@ fn presimplify_geometry(
     let (mut cp, cn, mut cu, mut ci) =
         compact_indexed_mesh(positions, Some(resolved_normals), uvs, simplified);
     let mut cn_vec = cn.unwrap_or_else(|| ensure_local_normals(&cp, None, &ci));
-    if !allow_sloppy_fallback {
-        repair_corrupted_normals(&mut cp, &mut cn_vec, &mut cu, &mut ci);
-    }
+    repair_corrupted_normals(&mut cp, &mut cn_vec, &mut cu, &mut ci);
     (cp, Some(cn_vec), cu, ci, true)
+}
+
+#[inline]
+fn spread_bits_10(mut x: u32) -> u32 {
+    x &= 0x3FF;
+    x = (x | (x << 16)) & 0x0300_00FF;
+    x = (x | (x << 8)) & 0x0300_F00F;
+    x = (x | (x << 4)) & 0x030C_30C3;
+    x = (x | (x << 2)) & 0x0924_9249;
+    x
+}
+
+#[inline]
+fn morton_3d_10bit(x: u32, y: u32, z: u32) -> u32 {
+    (spread_bits_10(x) << 2) | (spread_bits_10(y) << 1) | spread_bits_10(z)
+}
+
+fn dsu_find(parent: &mut [u32], mut x: usize) -> usize {
+    while parent[x] as usize != x {
+        let gp = parent[parent[x] as usize];
+        parent[x] = gp;
+        x = parent[x] as usize;
+    }
+    x
+}
+
+fn dsu_union(parent: &mut [u32], a: usize, b: usize) {
+    let ra = dsu_find(parent, a);
+    let rb = dsu_find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra as u32;
+        } else {
+            parent[ra] = rb as u32;
+        }
+    }
+}
+
+/// 面向离散 3D 植物叶片（草地/花墙/藤蔓）的空间均匀连通分量抽稀算法：
+/// 将拓扑连通（含硬边/UV拆分同位顶点）的单个叶片视作不可分割的原子岛，
+/// 按质心 3D Morton Z-order 排序后确定性均匀抽取目标面数，并对留存叶片做微幅体积补偿放大，
+/// 从数学上杜绝 `simplify_sloppy` 跨叶焊接造成的“尖刺折纸”畸变。
+fn decimate_foliage_components(
+    mut positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    target_tris: usize,
+) -> (Vec<[f32; 3]>, Option<Vec<[f32; 3]>>, Vec<[f32; 2]>, Vec<u32>, bool) {
+    let vert_count = positions.len();
+    let tri_count = indices.len() / 3;
+    if target_tris >= tri_count || tri_count < 16 || vert_count == 0 {
+        return (positions, normals, uvs, indices, false);
+    }
+
+    let mut parent: Vec<u32> = (0..vert_count as u32).collect();
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+            dsu_union(&mut parent, i0, i1);
+            dsu_union(&mut parent, i0, i2);
+        }
+    }
+
+    // 按量化空间坐标合并硬边/UV接缝拆分的同叶顶点（仅分组，绝不改变几何坐标或焊接跨叶间隙）
+    let mut spatial_anchor: HashMap<[i64; 3], usize> = HashMap::with_capacity(vert_count);
+    for (vi, p) in positions.iter().enumerate() {
+        let key = [
+            (p[0] * 10_000.0).round() as i64,
+            (p[1] * 10_000.0).round() as i64,
+            (p[2] * 10_000.0).round() as i64,
+        ];
+        if let Some(&first_vi) = spatial_anchor.get(&key) {
+            dsu_union(&mut parent, first_vi, vi);
+        } else {
+            spatial_anchor.insert(key, vi);
+        }
+    }
+
+    struct LeafComp {
+        tris: Vec<[u32; 3]>,
+        centroid: Vec3,
+    }
+    let mut comp_map: HashMap<usize, (Vec<[u32; 3]>, Vec3)> = HashMap::new();
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            continue;
+        }
+        let root = dsu_find(&mut parent, i0);
+        let c_sum = Vec3::from_array(positions[i0])
+            + Vec3::from_array(positions[i1])
+            + Vec3::from_array(positions[i2]);
+        let entry = comp_map.entry(root).or_insert_with(|| (Vec::new(), Vec3::ZERO));
+        entry.0.push([tri[0], tri[1], tri[2]]);
+        entry.1 += c_sum;
+    }
+
+    if comp_map.len() < 4 {
+        return (positions, normals, uvs, indices, false);
+    }
+
+    let mut comps: Vec<LeafComp> = Vec::with_capacity(comp_map.len());
+    let mut c_min = Vec3::splat(f32::INFINITY);
+    let mut c_max = Vec3::splat(f32::NEG_INFINITY);
+    for (_, (tris, pos_sum)) in comp_map {
+        let denom = (tris.len() * 3).max(1) as f32;
+        let centroid = pos_sum / denom;
+        c_min = c_min.min(centroid);
+        c_max = c_max.max(centroid);
+        comps.push(LeafComp { tris, centroid });
+    }
+
+    let span = (c_max - c_min).max(Vec3::splat(1e-4));
+    let mut order: Vec<(u32, usize)> = comps
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let norm = ((c.centroid - c_min) / span).clamp(Vec3::ZERO, Vec3::ONE) * 1023.0;
+            let code = morton_3d_10bit(norm.x as u32, norm.y as u32, norm.z as u32);
+            (code, idx)
+        })
+        .collect();
+    order.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            let ca = comps[a.1].centroid;
+            let cb = comps[b.1].centroid;
+            ca.x.total_cmp(&cb.x)
+                .then_with(|| ca.z.total_cmp(&cb.z))
+                .then_with(|| ca.y.total_cmp(&cb.y))
+        })
+    });
+
+    let keep_ratio = (target_tris as f64 / tri_count as f64).clamp(0.02, 1.0);
+    let leaf_scale = (1.0f32 / (keep_ratio as f32)).powf(0.20).clamp(1.0, 1.20);
+    let mut acc = 0.5f64;
+    let mut kept_indices_flag = vec![false; comps.len()];
+    let mut kept_any = false;
+    for &(_, comp_idx) in &order {
+        acc += keep_ratio;
+        if acc >= 1.0 {
+            acc -= 1.0;
+            kept_indices_flag[comp_idx] = true;
+            kept_any = true;
+        }
+    }
+    if !kept_any && let Some(&(_, first_idx)) = order.first() {
+        kept_indices_flag[first_idx] = true;
+    }
+
+    let mut scaled_verts = vec![false; vert_count];
+    let mut new_indices = Vec::with_capacity(target_tris.saturating_mul(3));
+    for (comp_idx, comp) in comps.iter().enumerate() {
+        if !kept_indices_flag[comp_idx] {
+            continue;
+        }
+        let centroid = comp.centroid;
+        for tri in &comp.tris {
+            for &vi_u32 in tri {
+                let vi = vi_u32 as usize;
+                if leaf_scale > 1.001 && !scaled_verts[vi] {
+                    scaled_verts[vi] = true;
+                    let p = Vec3::from_array(positions[vi]);
+                    positions[vi] = (centroid + (p - centroid) * leaf_scale).to_array();
+                }
+                new_indices.push(vi_u32);
+            }
+        }
+    }
+
+    if new_indices.len() < 3 || new_indices.len() >= indices.len() {
+        return (positions, normals, uvs, indices, false);
+    }
+
+    let (cp, cn, cu, ci) = compact_indexed_mesh(positions, normals, uvs, new_indices);
+    (cp, cn, cu, ci, true)
 }
 
 /// 仅供离线代理烘焙使用的超强体素聚类简化 (`simplify_sloppy`)：不受拓扑断裂/开放边卡死限制
@@ -1274,7 +1445,8 @@ pub fn run_scene_export(
                 .filter(|p| p.alpha_mask_id == u32::MAX && p.transmission_pass_prob <= 0.0)
                 .cloned()
                 .collect();
-            apply_proxy_decimation_sloppy(&mut ao_placements, options.ao_max_tris, "AO-Proxy");
+            let mut ao_proxy_cache = HashMap::new();
+            apply_proxy_decimation_sloppy(&mut ao_placements, options.ao_max_tris, "AO-Proxy", &mut ao_proxy_cache);
             let mut collector = AoOccluderCollector::default();
             for p in &ao_placements {
                 collector.push_indexed_mesh(&p.geom.positions, &p.geom.indices, p.world.as_ref());
@@ -3291,7 +3463,8 @@ struct SceneLightingBakeResult {
     lighting_zones: Vec<SceneLightingZone>,
 }
 
-/// 仅供离线 VLM/AO 射线代理使用的无 UV 约束保拓扑 QEM（允许温和简化至代理预算，严禁 sloppy 变形穿模，并在收尾修正常跨边法线）
+/// 仅供离线 VLM/AO 射线代理使用的 4 级递进保遮挡简化（先保拓扑法线 -> 放宽权重 -> 解锁高密镂空边界 -> 离散抽叶/有界体素聚类），
+/// 确保高模镂空/植被不会卡死回退 CPU，且绝不影响渲染 `.meshlet_mesh` 资产。
 fn presimplify_vlm_proxy_geometry(
     positions: Vec<[f32; 3]>,
     normals: Option<Vec<[f32; 3]>>,
@@ -3333,11 +3506,12 @@ fn presimplify_vlm_proxy_geometry(
     };
 
     let target_indices = (target_tris.max(8) * 3).min(indices.len());
+    // Stage 1: 保平面/硬边
     let mut simplified = simplify_with_attributes_and_locks(
         &indices,
         &vertex_adapter,
         norm_floats,
-        &[0.6, 0.6, 0.6],
+        &[0.5, 0.5, 0.5],
         attr_stride,
         &locks,
         target_indices,
@@ -3345,16 +3519,17 @@ fn presimplify_vlm_proxy_geometry(
         SimplifyOptions::LockBorder | SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
         None,
     );
+    // Stage 2: 放宽法线权重与误差上限
     if simplified.len() < 12 || simplified.len() > (target_indices * 13) / 10 {
         let s2 = simplify_with_attributes_and_locks(
             &indices,
             &vertex_adapter,
             norm_floats,
-            &[0.6, 0.6, 0.6],
+            &[0.2, 0.2, 0.2],
             attr_stride,
             &locks,
             target_indices,
-            0.065 * unit_scale,
+            0.10 * unit_scale,
             SimplifyOptions::LockBorder
                 | SimplifyOptions::Permissive
                 | SimplifyOptions::ErrorAbsolute,
@@ -3364,13 +3539,63 @@ fn presimplify_vlm_proxy_geometry(
             simplified = s2;
         }
     }
-
-    if simplified.len() < 3 || simplified.len() >= indices.len() {
-        return (positions, Some(resolved_normals), uvs, indices, false);
+    // Stage 3: 解锁内部高密镂空/开放边界，突破 LockBorder 卡死
+    if simplified.len() < 12 || simplified.len() > (target_indices * 3) / 2 {
+        let s3 = simplify(
+            &indices,
+            &vertex_adapter,
+            target_indices,
+            0.25 * unit_scale,
+            SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+            None,
+        );
+        if s3.len() >= 12 && (simplified.len() < 12 || s3.len() < simplified.len()) {
+            simplified = s3;
+        }
     }
-    let (mut cp, cn, mut cu, mut ci) =
-        compact_indexed_mesh(positions, Some(resolved_normals), uvs, simplified);
-    let mut cn_vec = cn.unwrap_or_else(|| ensure_local_normals(&cp, None, &ci));
+
+    let did_13 = simplified.len() >= 3 && simplified.len() < indices.len();
+    let (mut cp, mut cn_vec, mut cu, mut ci) = if did_13 {
+        let (p, n_opt, u, i) =
+            compact_indexed_mesh(positions, Some(resolved_normals), uvs, simplified);
+        let n = n_opt.unwrap_or_else(|| ensure_local_normals(&p, None, &i));
+        (p, n, u, i)
+    } else {
+        (positions, resolved_normals, uvs, indices)
+    };
+    let mut did_any = did_13;
+
+    // Stage 4: 若面数仍严重超标，优先用连通分量抽叶；若是单一巨型镂空雕塑则走有界 sloppy 聚类兜底
+    if (ci.len() / 3) > target_tris.saturating_mul(7) / 4 {
+        let (dp, dn, du, di, did_decimate) =
+            decimate_foliage_components(cp, Some(cn_vec), cu, ci, target_tris);
+        cn_vec = dn.unwrap_or_else(|| ensure_local_normals(&dp, None, &di));
+        cp = dp;
+        cu = du;
+        ci = di;
+        if did_decimate {
+            did_any = true;
+        } else if (ci.len() / 3) > target_tris.saturating_mul(2) {
+            let cp_bytes: &[u8] = bytemuck::cast_slice(&cp);
+            if let Ok(va4) = VertexDataAdapter::new(cp_bytes, std::mem::size_of::<[f32; 3]>(), 0) {
+                let target_idx4 = (target_tris.max(8) * 3).min(ci.len());
+                let sloppy = simplify_sloppy(&ci, &va4, target_idx4, 0.15, None);
+                if sloppy.len() >= 12 && sloppy.len() < ci.len() {
+                    let (sp, sn_opt, su, si) =
+                        compact_indexed_mesh(cp, Some(cn_vec), cu, sloppy);
+                    cn_vec = sn_opt.unwrap_or_else(|| ensure_local_normals(&sp, None, &si));
+                    cp = sp;
+                    cu = su;
+                    ci = si;
+                    did_any = true;
+                }
+            }
+        }
+    }
+
+    if !did_any {
+        return (cp, Some(cn_vec), cu, ci, false);
+    }
     repair_corrupted_normals(&mut cp, &mut cn_vec, &mut cu, &mut ci);
     (cp, Some(cn_vec), cu, ci, true)
 }
@@ -3379,6 +3604,7 @@ fn apply_proxy_decimation_sloppy(
     placements: &mut Vec<VlmPlacement>,
     max_tris: usize,
     label: &str,
+    vlm_proxy_cache: &mut HashMap<(usize, usize), Arc<VlmUniqueGeometry>>,
 ) {
     if max_tris == 0 || placements.is_empty() {
         return;
@@ -3415,35 +3641,54 @@ fn apply_proxy_decimation_sloppy(
     }
 
     println!(
-        "\n[{label}] 静态代理三角面总量 ({:.2}M, 已过滤微型碎屑 {dropped_debris} 个) 超出上限 ({:.2}M)，正在并行执行保拓扑属性感知 QEM 生成代理几何...",
+        "\n[{label}] 静态代理三角面总量 ({:.2}M, 已过滤微型碎屑 {dropped_debris} 个) 超出上限 ({:.2}M)，正在并行执行 4 级保遮挡代理简化...",
         cur_total as f64 / 1e6,
         max_tris as f64 / 1e6,
     );
     let _ = std::io::stdout().flush();
 
     let pool = AsyncComputeTaskPool::get();
-    for pass in 0..2 {
-        let scale = (max_tris as f64 * if pass == 0 { 0.92 } else { 0.85 }) / cur_total as f64;
-        let mut unique_geoms: Vec<(usize, Arc<VlmUniqueGeometry>)> = Vec::new();
+    for pass in 0..3 {
+        if pass == 2 && cur_total <= max_tris.saturating_mul(115) / 100 {
+            break;
+        }
+        let pass_factor = match pass {
+            0 => 0.92,
+            1 => 0.85,
+            _ => 0.75,
+        };
+        let scale = (max_tris as f64 * pass_factor) / cur_total as f64;
+        let mut unique_geoms: Vec<(usize, usize, Arc<VlmUniqueGeometry>)> = Vec::new();
         let mut seen_ptrs: HashMap<usize, usize> = HashMap::new();
+        let mut map_ptrs: HashMap<usize, Arc<VlmUniqueGeometry>> = HashMap::new();
+        let mut cache_hits = 0usize;
+
         for p in placements.iter() {
             let ptr = Arc::as_ptr(&p.geom) as usize;
             if let std::collections::hash_map::Entry::Vacant(e) = seen_ptrs.entry(ptr) {
-                e.insert(unique_geoms.len());
-                unique_geoms.push((ptr, p.geom.clone()));
+                e.insert(1);
+                let orig_tris = p.geom.indices.len() / 3;
+                if orig_tris <= 24 {
+                    map_ptrs.insert(ptr, p.geom.clone());
+                    continue;
+                }
+                let target_tris = ((orig_tris as f64 * scale).floor() as usize).max(12);
+                let bucket = (target_tris / 16).max(1) * 16;
+                if let Some(cached) = vlm_proxy_cache.get(&(ptr, bucket)) {
+                    map_ptrs.insert(ptr, cached.clone());
+                    cache_hits += 1;
+                } else {
+                    unique_geoms.push((ptr, bucket, p.geom.clone()));
+                }
             }
         }
 
-        let simplified_vec: Vec<(usize, Arc<VlmUniqueGeometry>)> = unique_geoms
+        let simplified_vec: Vec<(usize, usize, Arc<VlmUniqueGeometry>)> = unique_geoms
             .par_chunk_map(pool, 1, |_, chunk| {
                 chunk
                     .iter()
-                    .map(|(ptr, geom)| {
-                        let orig_tris = geom.indices.len() / 3;
-                        if orig_tris <= 24 {
-                            return (*ptr, geom.clone());
-                        }
-                        let target_tris = ((orig_tris as f64 * scale).floor() as usize).max(12);
+                    .map(|(ptr, bucket, geom)| {
+                        let target_tris = *bucket;
                         let dummy_uvs = geom
                             .uvs
                             .clone()
@@ -3467,7 +3712,7 @@ fn apply_proxy_decimation_sloppy(
                         } else {
                             geom.clone()
                         };
-                        (*ptr, rep)
+                        (*ptr, *bucket, rep)
                     })
                     .collect::<Vec<_>>()
             })
@@ -3475,7 +3720,11 @@ fn apply_proxy_decimation_sloppy(
             .flatten()
             .collect();
 
-        let map_ptrs: HashMap<usize, Arc<VlmUniqueGeometry>> = simplified_vec.into_iter().collect();
+        for (ptr, bucket, rep) in simplified_vec {
+            vlm_proxy_cache.insert((ptr, bucket), rep.clone());
+            map_ptrs.insert(ptr, rep);
+        }
+
         let mut new_total = 0usize;
         for p in placements.iter_mut() {
             let ptr = Arc::as_ptr(&p.geom) as usize;
@@ -3486,10 +3735,11 @@ fn apply_proxy_decimation_sloppy(
         }
         cur_total = new_total;
         println!(
-            "  -> [{label}] Pass {} 结果: {:.2}M 三角面 ({} 份唯一代理)",
+            "  -> [{label}] Pass {} 结果: {:.2}M 三角面 ({} 份唯一代理, 缓存命中 {})",
             pass + 1,
             cur_total as f64 / 1e6,
-            map_ptrs.len()
+            map_ptrs.len(),
+            cache_hits,
         );
         let _ = std::io::stdout().flush();
         if cur_total <= max_tris {
@@ -3759,7 +4009,13 @@ fn bake_vlm_and_probes_for_scene(
             0
         };
         if single_zone_cap > 0 {
-            apply_proxy_decimation_sloppy(placements, single_zone_cap, "VLM-SingleZone-Cap");
+            let mut single_zone_proxy_cache = HashMap::new();
+            apply_proxy_decimation_sloppy(
+                placements,
+                single_zone_cap,
+                "VLM-SingleZone-Cap",
+                &mut single_zone_proxy_cache,
+            );
         }
 
         println!("\n[4.5/5] 正在离线烘焙静态表面 VLM 与 3D Irradiance Volume 探针...");
@@ -3831,9 +4087,15 @@ fn bake_vlm_and_probes_for_scene(
     }
 
     // 多 Zone 分区烘焙（Scope A 分区热切换）：仅当总面数极大时做宽松全局预裁剪，每个分区保留独立的 vlm_max_tris 代理配额
+    let mut vlm_proxy_cache: HashMap<(usize, usize), Arc<VlmUniqueGeometry>> = HashMap::new();
     let global_pre_cap = options.vlm_max_tris.saturating_mul(4);
     if global_pre_cap > 0 {
-        apply_proxy_decimation_sloppy(placements, global_pre_cap, "VLM-Global-PreCap");
+        apply_proxy_decimation_sloppy(
+            placements,
+            global_pre_cap,
+            "VLM-Global-PreCap",
+            &mut vlm_proxy_cache,
+        );
     }
 
     // 多 Zone 分区烘焙（Scope A 分区热切换）
@@ -3923,7 +4185,12 @@ fn bake_vlm_and_probes_for_scene(
                 .filter(|p| aabb_overlaps_xz(p.aabb_min, p.aabb_max, expanded_xz))
                 .cloned()
                 .collect();
-            apply_proxy_decimation_sloppy(&mut zone_placements, options.vlm_max_tris, &zone_id);
+            apply_proxy_decimation_sloppy(
+                &mut zone_placements,
+                options.vlm_max_tris,
+                &zone_id,
+                &mut vlm_proxy_cache,
+            );
 
             let mut collector = VlmSceneCollector::default();
             for m in alpha_masks {
@@ -4058,5 +4325,126 @@ mod proxy_profile_tests {
         let got = si.len() / 3;
         assert!(did && got < orig / 4, "proxy should shrink a lot: {orig} -> {got}");
         assert!(got <= target * 3, "proxy tris {got} should be near target {target}");
+    }
+
+    #[test]
+    fn foliage_component_decimation_preserves_leaves_without_origami_spikes() {
+        // 构造 200 片均匀分布在 [-1, 1]^2 的独立 2-三角形小草叶（共 400 面，边长 ~0.05m）
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+        let s = 0.05f32;
+        for row in 0..10 {
+            for col in 0..20 {
+                let cx = -0.95 + col as f32 * 0.10;
+                let cz = -0.90 + row as f32 * 0.20;
+                let base = pos.len() as u32;
+                pos.extend_from_slice(&[
+                    [cx - s * 0.5, 0.0, cz],
+                    [cx + s * 0.5, 0.0, cz],
+                    [cx + s * 0.5, s, cz + s * 0.5],
+                    [cx - s * 0.5, s, cz + s * 0.5],
+                ]);
+                for _ in 0..4 {
+                    norm.push([0.0, 1.0, 0.0]);
+                    uv.push([0.0, 0.0]);
+                }
+                idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+
+        let (dp, _, _, di, did) = super::decimate_foliage_components(pos, Some(norm), uv, idx, 100);
+        assert!(did);
+        let got_tris = di.len() / 3;
+        assert!((70..=120).contains(&got_tris), "got_tris={got_tris}");
+
+        let mut quadrants = [false; 4];
+        for tri in di.chunks_exact(3) {
+            let p0 = super::Vec3::from_array(dp[tri[0] as usize]);
+            let p1 = super::Vec3::from_array(dp[tri[1] as usize]);
+            let p2 = super::Vec3::from_array(dp[tri[2] as usize]);
+            let max_edge = p0.distance(p1).max(p1.distance(p2)).max(p2.distance(p0));
+            assert!(max_edge < 0.15, "unexpected cross-leaf spike edge={max_edge}");
+            let q = ((p0.x >= 0.0) as usize) + 2 * ((p0.z >= 0.0) as usize);
+            quadrants[q] = true;
+        }
+        assert!(quadrants.iter().all(|&v| v), "all 4 quadrants should keep foliage");
+
+        // 单连通整体网格不会被强行拆毁
+        let (sp, sn, suv, sidx) = bumpy_tiled_sphere(12);
+        let orig_sphere = sidx.len();
+        let (_, _, _, s_out, s_did) = super::decimate_foliage_components(sp, Some(sn), suv, sidx, 40);
+        assert!(!s_did);
+        assert_eq!(s_out.len(), orig_sphere);
+    }
+
+    #[test]
+    fn vlm_proxy_breaks_border_lock_and_hits_cache() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use bevy_math::Mat4;
+        use crate::scene::VlmUniqueGeometry;
+        use crate::vlm_baker::VlmMaterialInfo;
+
+        bevy_tasks::AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::default);
+
+        // 构造由 120 根离散且高细分的镂空细柱组成的网格，模拟常规 LockBorder + QEM 容易卡死的铁艺窗花
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut idx = Vec::new();
+        for c in 0..120 {
+            let ox = (c % 12) as f32 * 0.25;
+            let oz = (c / 12) as f32 * 0.25;
+            let base = pos.len() as u32;
+            for r in 0..=8 {
+                let y = r as f32 * 0.1;
+                pos.push([ox, y, oz]);
+                pos.push([ox + 0.04, y, oz]);
+                norm.push([0.0, 0.0, 1.0]);
+                norm.push([0.0, 0.0, 1.0]);
+            }
+            for r in 0..8u32 {
+                let a = base + r * 2;
+                idx.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            }
+        }
+        let geom = Arc::new(VlmUniqueGeometry {
+            positions: pos,
+            normals: norm,
+            uvs: None,
+            indices: idx,
+        });
+        let orig_tris = geom.indices.len() / 3; // 1920 tris
+        let mut cache = HashMap::new();
+        let make_placement = || crate::scene::VlmPlacement {
+            geom: geom.clone(),
+            world: Some(Mat4::IDENTITY),
+            aabb_min: [0.0, 0.0, 0.0],
+            aabb_max: [3.0, 1.0, 3.0],
+            mat_info: VlmMaterialInfo {
+                diffuse_albedo: [0.5; 3],
+                emissive: [0.0; 3],
+                double_sided: false,
+            },
+            uv_tf: None,
+            alpha_mask_id: u32::MAX,
+            alpha_cutoff: 0.5,
+            occluder_only: false,
+            transmission_pass_prob: 0.0,
+        };
+
+        let mut p1 = vec![make_placement()];
+        super::apply_proxy_decimation_sloppy(&mut p1, 350, "test_z1", &mut cache);
+        let out_tris = p1[0].geom.indices.len() / 3;
+        assert!(
+            out_tris <= 420 && out_tris < orig_tris / 2,
+            "VLM proxy should shrink below 420 (got {out_tris} from {orig_tris})"
+        );
+        assert!(!cache.is_empty());
+
+        let mut p2 = vec![make_placement()];
+        super::apply_proxy_decimation_sloppy(&mut p2, 350, "test_z2", &mut cache);
+        assert_eq!(p2[0].geom.indices.len() / 3, out_tris);
     }
 }

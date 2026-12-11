@@ -33,6 +33,13 @@ struct VlmTileLookup {
 }
 
 @if(VIRTUAL_LIGHTMAP)
+struct VlmZonedLookup {
+    slot: u32,
+    tile_index: u32,
+    local_uv: vec2<f32>,
+}
+
+@if(VIRTUAL_LIGHTMAP)
 fn vlm_hash_u32(x: u32) -> u32 {
     var a = x;
     a = (a ^ 61u) ^ (a >> 16u);
@@ -198,32 +205,121 @@ fn vlm_lookup_tile_and_uv(
 }
 
 @if(VIRTUAL_LIGHTMAP)
+fn vlm_select_zone(world_pos: vec3<f32>) -> u32 {
+    if (vlm_params.zone_grid.z <= 1.5) {
+        return 0u;
+    }
+    let zx = select(0u, 1u, world_pos.x >= vlm_params.zone_grid.x);
+    let zz = select(0u, 1u, world_pos.z >= vlm_params.zone_grid.y);
+    return zx + zz * 2u;
+}
+
+@if(VIRTUAL_LIGHTMAP)
+fn vlm_lookup_zoned(
+    world_pos: vec3<f32>,
+    dir_id: u32,
+    level: u32,
+    texel_size: f32,
+    w_step_factor: f32,
+    is_shadow: bool,
+) -> VlmZonedLookup {
+    let slot0 = vlm_select_zone(world_pos);
+    let z0 = vlm_params.zones[slot0];
+    let tbl0 = select(z0.gi_table, z0.shd_table, is_shadow);
+    if (tbl0.z > 0u) {
+        let r0 = vlm_lookup_tile_and_uv(
+            world_pos,
+            dir_id,
+            level,
+            texel_size,
+            w_step_factor,
+            tbl0.x,
+            tbl0.y,
+            tbl0.z,
+        );
+        if (r0.tile_index != VLM_TILE_NONE) {
+            return VlmZonedLookup(slot0, r0.tile_index, r0.local_uv);
+        }
+    }
+    if (vlm_params.zone_grid.z > 1.5) {
+        if (abs(world_pos.x - vlm_params.zone_grid.x) < 1.2) {
+            let alt_x = slot0 ^ 1u;
+            let zx = vlm_params.zones[alt_x];
+            let tblx = select(zx.gi_table, zx.shd_table, is_shadow);
+            if (tblx.z > 0u) {
+                let rx = vlm_lookup_tile_and_uv(
+                    world_pos,
+                    dir_id,
+                    level,
+                    texel_size,
+                    w_step_factor,
+                    tblx.x,
+                    tblx.y,
+                    tblx.z,
+                );
+                if (rx.tile_index != VLM_TILE_NONE) {
+                    return VlmZonedLookup(alt_x, rx.tile_index, rx.local_uv);
+                }
+            }
+        }
+        if (abs(world_pos.z - vlm_params.zone_grid.y) < 1.2) {
+            let alt_z = slot0 ^ 2u;
+            let zz = vlm_params.zones[alt_z];
+            let tblz = select(zz.gi_table, zz.shd_table, is_shadow);
+            if (tblz.z > 0u) {
+                let rz = vlm_lookup_tile_and_uv(
+                    world_pos,
+                    dir_id,
+                    level,
+                    texel_size,
+                    w_step_factor,
+                    tblz.x,
+                    tblz.y,
+                    tblz.z,
+                );
+                if (rz.tile_index != VLM_TILE_NONE) {
+                    return VlmZonedLookup(alt_z, rz.tile_index, rz.local_uv);
+                }
+            }
+        }
+    }
+    return VlmZonedLookup(slot0, VLM_TILE_NONE, vec2<f32>(0.0));
+}
+
+@if(VIRTUAL_LIGHTMAP)
 fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> VlmGiSample {
     let texel_size = vlm_params.texel_size_min * f32(1u << level);
-    let lookup = vlm_lookup_tile_and_uv(
-        world_pos,
-        dir_id,
-        level,
-        texel_size,
-        2.0,
-        0u,
-        vlm_params.table_mask,
-        vlm_params.search_count,
-    );
+    let lookup = vlm_lookup_zoned(world_pos, dir_id, level, texel_size, 2.0, false);
     if (lookup.tile_index == VLM_TILE_NONE) {
         return VlmGiSample(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
     }
 
-    // Physical tile in atlas is 10x10 (8x8 core + 1px neighbor border on each side).
-    let tile_col = lookup.tile_index % vlm_params.tiles_per_row;
-    let tile_row = lookup.tile_index / vlm_params.tiles_per_row;
-    let atlas_px = vec2<f32>(f32(tile_col * 10u + 1u), f32(tile_row * 10u + 1u)) + lookup.local_uv;
+    let zone = vlm_params.zones[lookup.slot];
+    let tiles_per_row = max(zone.gi_atlas.x, 1u);
+    let tiles_per_layer = max(zone.gi_atlas.y, 1u);
+    let tile_stride = max(zone.gi_atlas.z & 0xFFFFu, 1u);
+    let core_size = f32(max(zone.gi_atlas.z >> 16u, 1u));
+    let packed_idx = zone.gi_atlas.w + lookup.tile_index;
+    let layer = zone.gi_table.w + packed_idx / tiles_per_layer;
+    let in_layer = packed_idx % tiles_per_layer;
+    let tile_col = in_layer % tiles_per_row;
+    let tile_row = in_layer / tiles_per_row;
+    let scaled_uv = lookup.local_uv * (core_size / 8.0);
+    let atlas_px = vec2<f32>(f32(tile_col * tile_stride + 1u), f32(tile_row * tile_stride + 1u)) + scaled_uv;
     let atlas_uv = atlas_px * vlm_params.inv_atlas_size;
 
-    let sample = textureSampleLevel(vlm_atlas_texture, vlm_atlas_sampler, atlas_uv, 0.0);
-    // Guard against unpopulated/truncated all-zero Level-0 texels [0, 0, 0, 0] when coarser levels exist.
-    if (level == 0u && vlm_params.level_count > 1u && max(max(sample.r, sample.g), max(sample.b, sample.a)) <= 1e-5) {
-        return VlmGiSample(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
+    let sample = textureSampleLevel(vlm_atlas_texture, vlm_atlas_sampler, atlas_uv, i32(layer), 0.0);
+    // Guard against unpopulated/truncated all-zero Level-0 texels when coarser levels exist.
+    // Note: Rgb9e5Ufloat forces .a = 1.0 even on empty black tiles when dedicated shadow layer is active.
+    if (level == 0u && vlm_params.level_count > 1u) {
+        let zero_check = select(
+            max(max(sample.r, sample.g), max(sample.b, sample.a)),
+            max(max(sample.r, sample.g), sample.b),
+            vlm_params.sun_dir_and_has_shadow.w > 0.5,
+        );
+        if (zero_check <= 1e-5) {
+            return VlmGiSample(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
+        }
     }
 
     var grad = vec3<f32>(0.0);
@@ -237,26 +333,24 @@ fn vlm_sample_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> VlmGiS
 @if(VIRTUAL_LIGHTMAP)
 fn vlm_sample_shadow_dir_level(world_pos: vec3<f32>, dir_id: u32, level: u32) -> f32 {
     let texel_size = vlm_params.shadow_texel_size_min * f32(1u << level);
-    let lookup = vlm_lookup_tile_and_uv(
-        world_pos,
-        dir_id,
-        level,
-        texel_size,
-        1.25,
-        vlm_params.shadow_table_offset,
-        vlm_params.shadow_table_mask,
-        vlm_params.shadow_search_count,
-    );
+    let lookup = vlm_lookup_zoned(world_pos, dir_id, level, texel_size, 1.25, true);
     if (lookup.tile_index == VLM_TILE_NONE) {
         return -1.0;
     }
 
-    let layer = lookup.tile_index / vlm_params.shadow_tiles_per_layer;
-    let in_layer = lookup.tile_index % vlm_params.shadow_tiles_per_layer;
-    let tile_col = in_layer % vlm_params.shadow_tiles_per_row;
-    let tile_row = in_layer / vlm_params.shadow_tiles_per_row;
+    let zone = vlm_params.zones[lookup.slot];
+    let tiles_per_row = max(zone.shd_atlas.x, 1u);
+    let tiles_per_layer = max(zone.shd_atlas.y, 1u);
+    let tile_stride = max(zone.shd_atlas.z & 0xFFFFu, 1u);
+    let core_size = f32(max(zone.shd_atlas.z >> 16u, 1u));
+    let packed_idx = zone.shd_atlas.w + lookup.tile_index;
+    let layer = zone.shd_table.w + packed_idx / tiles_per_layer;
+    let in_layer = packed_idx % tiles_per_layer;
+    let tile_col = in_layer % tiles_per_row;
+    let tile_row = in_layer / tiles_per_row;
     // C1-continuous smooth-bilinear sub-texel curve (zero extra texture fetches, seamless across 1px tile borders)
-    let atlas_px = vec2<f32>(f32(tile_col * 10u + 1u), f32(tile_row * 10u + 1u)) + lookup.local_uv;
+    let scaled_uv = lookup.local_uv * (core_size / 8.0);
+    let atlas_px = vec2<f32>(f32(tile_col * tile_stride + 1u), f32(tile_row * tile_stride + 1u)) + scaled_uv;
     let u = atlas_px - 0.5;
     let uf = fract(u);
     let smooth_px = (u - uf) + uf * uf * (3.0 - 2.0 * uf) + 0.5;
@@ -293,6 +387,15 @@ fn vlm_sample_direction(world_pos: vec3<f32>, dir_id: u32, eff_dist: f32) -> Vlm
     if (eff_dist < d0) {
         base_level = 0u;
         blend_t = smoothstep(d0 * 0.72, d0, eff_dist);
+        if (vlm_params.zone_grid.z > 1.5 && vlm_params.zone_grid.w > 0.01) {
+            let pb = vlm_params.primary_bounds_xz;
+            let d_edge = min(
+                min(world_pos.x - pb.x, pb.z - world_pos.x),
+                min(world_pos.z - pb.y, pb.w - world_pos.z),
+            );
+            let border_blend = 1.0 - smoothstep(0.0, vlm_params.zone_grid.w, d_edge);
+            blend_t = max(blend_t, border_blend);
+        }
     } else if (eff_dist < d1 || vlm_params.level_count <= 2u) {
         base_level = 1u;
         blend_t = select(0.0, smoothstep(d1 * 0.72, d1, eff_dist), vlm_params.level_count > 2u);
@@ -364,8 +467,8 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32, V
     if (vlm_params.sun_dir_and_has_shadow.w > 0.5) {
         if (dot(N, vlm_params.sun_dir_and_has_shadow.xyz) <= -0.01) {
             raw_sun_vis = 0.0;
-        } else if (view_dist < 22.0) {
-            // Query dedicated 3.5cm sun shadow in near/mid-field (< 22m), blending dual-axis normals smoothly.
+        } else {
+            // Query dedicated R8Unorm sun shadow across all distances (GI uses Rgb9e5 without alpha).
             let shadow_pref_level = select(
                 0u,
                 min(1u, vlm_params.shadow_level_count - 1u),
@@ -385,8 +488,7 @@ fn sample_virtual_lightmap(world_pos: vec3<f32>, N: vec3<f32>, view_dist: f32, V
             }
             if (dedicated_shadow >= 0.0) {
                 used_fine_shadow = true;
-                let sh_fade = 1.0 - smoothstep(17.0, 22.0, view_dist);
-                raw_sun_vis = mix(raw_sun_vis, dedicated_shadow, sh_fade);
+                raw_sun_vis = dedicated_shadow;
             }
         }
     }
@@ -440,28 +542,33 @@ fn virtual_lightmap_debug_tile_color(world_pos: vec3<f32>, N: vec3<f32>, view_di
         let tile_u = i32(tile_coord_f.x);
         let tile_v = i32(tile_coord_f.y);
 
-        var tid = vlm_find_tile(tile_u, tile_v, w_slice, dir_id, cur_level);
+        let slot = vlm_select_zone(p);
+        let z = vlm_params.zones[slot];
+        var tid = VLM_TILE_NONE;
         var used_w = w_slice;
-        if (tid == VLM_TILE_NONE) {
-            let is_positive_axis = (dir_id & 1u) == 0u;
-            let delta = select(
-                select(1, -1, fract(w_scaled) <= 0.65),
-                select(-1, 1, fract(w_scaled) >= 0.35),
-                is_positive_axis,
-            );
-            used_w = w_slice + delta;
-            tid = vlm_find_tile(tile_u, tile_v, used_w, dir_id, cur_level);
+        if (z.gi_table.z > 0u) {
+            tid = vlm_find_tile_in_table(tile_u, tile_v, w_slice, dir_id, cur_level, z.gi_table.x, z.gi_table.y, z.gi_table.z);
             if (tid == VLM_TILE_NONE) {
-                used_w = w_slice - delta;
-                tid = vlm_find_tile(tile_u, tile_v, used_w, dir_id, cur_level);
+                let is_positive_axis = (dir_id & 1u) == 0u;
+                let delta = select(
+                    select(1, -1, fract(w_scaled) <= 0.65),
+                    select(-1, 1, fract(w_scaled) >= 0.35),
+                    is_positive_axis,
+                );
+                used_w = w_slice + delta;
+                tid = vlm_find_tile_in_table(tile_u, tile_v, used_w, dir_id, cur_level, z.gi_table.x, z.gi_table.y, z.gi_table.z);
+                if (tid == VLM_TILE_NONE) {
+                    used_w = w_slice - delta;
+                    tid = vlm_find_tile_in_table(tile_u, tile_v, used_w, dir_id, cur_level, z.gi_table.x, z.gi_table.y, z.gi_table.z);
+                }
             }
-        }
-        if (tid != VLM_TILE_NONE) {
-            found_tile = tid;
-            found_texel = vec2<i32>(floor((uv_world - tile_coord_f * tile_world_size) / texel_size));
-            found_key = vlm_get_tile_key(tile_u, tile_v, used_w, dir_id, cur_level).x;
-            level = cur_level;
-            break;
+            if (tid != VLM_TILE_NONE) {
+                found_tile = tid;
+                found_texel = vec2<i32>(floor((uv_world - tile_coord_f * tile_world_size) / texel_size));
+                found_key = vlm_get_tile_key_masked(tile_u, tile_v, used_w, dir_id, cur_level, z.gi_table.y).x;
+                level = cur_level;
+                break;
+            }
         }
         if (vlm_params.level_count <= 1u) {
             break;

@@ -1,5 +1,6 @@
 #[cfg(any(feature = "flate2", feature = "zstd_rust"))]
 use std::io::Read;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "basis-universal")]
 use basis_universal::{
@@ -20,6 +21,42 @@ use wgpu_types::{
 
 use super::{CompressedImageFormats, Image, TextureChannelLayout, TextureError, TranscodeFormat};
 
+static RUNTIME_KTX2_MAX_TEXTURE_SIZE: AtomicU32 = AtomicU32::new(0);
+
+/// Sets a runtime maximum dimension cap for single-layer 2D `.ktx2` textures.
+/// Higher top mips above this cap are skipped during load (while keeping block alignment).
+pub fn set_runtime_ktx2_max_texture_size(max_size: u32) {
+    RUNTIME_KTX2_MAX_TEXTURE_SIZE.store(max_size, Ordering::Relaxed);
+}
+
+/// Returns the active runtime `.ktx2` texture dimension cap (`0` = disabled).
+pub fn runtime_ktx2_max_texture_size() -> u32 {
+    RUNTIME_KTX2_MAX_TEXTURE_SIZE.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "ktx2")]
+fn ktx2_block_dimensions(format: Option<ktx2::Format>) -> (u32, u32) {
+    match format.map(|f| f.value()) {
+        Some(131..=146) => (4, 4), // BC1..=BC7
+        Some(147..=156) => (4, 4), // ETC2 / EAC
+        Some(157 | 158) => (4, 4), // ASTC 4x4
+        Some(159 | 160) => (5, 4),
+        Some(161 | 162) => (5, 5),
+        Some(163 | 164) => (6, 5),
+        Some(165 | 166) => (6, 6),
+        Some(167 | 168) => (8, 5),
+        Some(169 | 170) => (8, 6),
+        Some(171 | 172) => (8, 8),
+        Some(173 | 174) => (10, 5),
+        Some(175 | 176) => (10, 6),
+        Some(177 | 178) => (10, 8),
+        Some(179 | 180) => (10, 10),
+        Some(181 | 182) => (12, 10),
+        Some(183 | 184) => (12, 12),
+        _ => (1, 1),
+    }
+}
+
 /// Converts KTX2 bytes to a bevy [`Image`] using the given compressed format support.
 ///
 /// # Errors
@@ -35,27 +72,65 @@ pub fn ktx2_buffer_to_image(
     let ktx2 = ktx2::Reader::new(buffer)
         .map_err(|err| TextureError::InvalidData(format!("Failed to parse ktx2 file: {err:?}")))?;
     let Header {
-        pixel_width: width,
-        pixel_height: height,
+        pixel_width: mut width,
+        pixel_height: mut height,
         pixel_depth: depth,
         layer_count,
         face_count,
-        level_count,
+        mut level_count,
         supercompression_scheme,
+        format,
         ..
     } = ktx2.header();
     let layer_count = layer_count.max(1);
     let face_count = face_count.max(1);
     let depth = depth.max(1);
 
+    let mut base_mip = 0usize;
+    let max_size = runtime_ktx2_max_texture_size();
+    if max_size > 0
+        && face_count == 1
+        && layer_count == 1
+        && depth == 1
+        && level_count > 1
+        && supercompression_scheme != Some(SupercompressionScheme::BasisLZ)
+        && format.is_some()
+    {
+        while base_mip + 1 < level_count as usize {
+            let mw = (width >> base_mip).max(1);
+            let mh = (height >> base_mip).max(1);
+            if mw <= max_size && mh <= max_size {
+                break;
+            }
+            base_mip += 1;
+        }
+        let (bw, bh) = ktx2_block_dimensions(format);
+        if bw > 1 || bh > 1 {
+            while base_mip > 0 {
+                let mw = (width >> base_mip).max(1);
+                let mh = (height >> base_mip).max(1);
+                if mw.is_multiple_of(bw) && mh.is_multiple_of(bh) {
+                    break;
+                }
+                base_mip -= 1;
+            }
+        }
+        if base_mip > 0 {
+            width = (width >> base_mip).max(1);
+            height = (height >> base_mip).max(1);
+            level_count -= base_mip as u32;
+        }
+    }
+
     // Handle supercompression
+    let kept_levels_len = ktx2.levels().len().saturating_sub(base_mip);
     let mut levels: Vec<Vec<u8>>;
     if let Some(supercompression_scheme) = supercompression_scheme {
         match supercompression_scheme {
             #[cfg(feature = "flate2")]
             SupercompressionScheme::ZLIB => {
-                levels = Vec::with_capacity(ktx2.levels().len());
-                for (level_index, level) in ktx2.levels().enumerate() {
+                levels = Vec::with_capacity(kept_levels_len);
+                for (level_index, level) in ktx2.levels().skip(base_mip).enumerate() {
                     let mut decoder = flate2::bufread::ZlibDecoder::new(level.data);
                     let mut decompressed = Vec::new();
                     decoder.read_to_end(&mut decompressed).map_err(|err| {
@@ -68,8 +143,8 @@ pub fn ktx2_buffer_to_image(
             }
             #[cfg(all(feature = "zstd_rust", not(feature = "zstd_c")))]
             SupercompressionScheme::Zstandard => {
-                levels = Vec::with_capacity(ktx2.levels().len());
-                for (level_index, level) in ktx2.levels().enumerate() {
+                levels = Vec::with_capacity(kept_levels_len);
+                for (level_index, level) in ktx2.levels().skip(base_mip).enumerate() {
                     let mut cursor = std::io::Cursor::new(level.data);
                     let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
                         .map_err(|err| TextureError::SuperDecompressionError(err.to_string()))?;
@@ -84,8 +159,8 @@ pub fn ktx2_buffer_to_image(
             }
             #[cfg(feature = "zstd_c")]
             SupercompressionScheme::Zstandard => {
-                levels = Vec::with_capacity(ktx2.levels().len());
-                for (level_index, level) in ktx2.levels().enumerate() {
+                levels = Vec::with_capacity(kept_levels_len);
+                for (level_index, level) in ktx2.levels().skip(base_mip).enumerate() {
                     levels.push(zstd::decode_all(level.data).map_err(|err| {
                         TextureError::SuperDecompressionError(format!(
                             "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
@@ -100,7 +175,11 @@ pub fn ktx2_buffer_to_image(
             }
         }
     } else {
-        levels = ktx2.levels().map(|level| level.data.to_vec()).collect();
+        levels = ktx2
+            .levels()
+            .skip(base_mip)
+            .map(|level| level.data.to_vec())
+            .collect();
     }
 
     // Identify the format

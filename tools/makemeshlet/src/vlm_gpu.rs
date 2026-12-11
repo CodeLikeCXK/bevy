@@ -4,12 +4,14 @@
 //! BVH 构建、表面体素化、3×3 法线感知平滑、10×10 硬件边框打包与 LZ4 压缩保持在 CPU 端执行，
 //! 保证与 CPU 后端输出格式 100% 一致；若环境无硬件 GPU 或超出显存/Buffer 限制，则优雅返回 `Err` 自动回退到 CPU 后端。
 
+use std::num::NonZeroU64;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bevy_math::{Vec2, Vec3};
 use bytemuck::{Pod, Zeroable};
 
+use crate::ktx2_writer::pack_rgb9e5;
 use crate::vlm_baker::{
     BLUE_NOISE_SIZE, BakedLocalLight, BakedSunLight, QBVH_EMPTY, QbvhNode, ShadowTileRaster,
     SkySampler, TileCoord, TileData, VlmBakeConfig, VlmBvh, blue_noise_table,
@@ -18,21 +20,27 @@ use crate::vlm_baker::{
 };
 
 const WORKGROUP_SIZE: u32 = 64;
-const DIRECT_CHUNK_TEXELS: u32 = 8192;
-const SHADOW_CHUNK_TEXELS: u32 = 16384;
-const PROBE_CHUNK_JOBS: u32 = 2048;
+const DIRECT_CHUNK_TEXELS: u32 = 32_768;
+const SHADOW_CHUNK_TEXELS: u32 = 65_536;
+const PROBE_CHUNK_JOBS: u32 = 8_192;
 const MAX_PROBE_SLICE_JOBS: usize = 65_536;
-const BOUNCE_CHUNK_TEXELS: u32 = 4096;
-const BOUNCE_SAMPLE_BATCH: u32 = 16;
+const BOUNCE_CHUNK_TEXELS: u32 = 16_384;
 /// DX12 单 Storage Buffer (`ByteAddressBuffer`) 真实硬件描述符上限:
 /// `D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP = 27` -> 2^27 × 4B (`R32_TYPELESS`) = 512 MB
 const DX12_SAFE_MAX_STORAGE_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
-/// 单个三角形 Storage Buffer 容量上限 (6,291,456 tris × 64B = 384 MB < 512 MB)，超出部分放入 tris_1 双缓冲
-const TRIS_PER_BUFFER: usize = 6_291_456;
+/// 单个热三角形 Storage Buffer 容量上限 (8,388,608 tris × 48B = 384 MB < 512 MB)，4 缓冲合计支持 ~33.55M 面
+const TRIS_PER_BUFFER: usize = 8_388_608;
+/// 单 `tris_cold` 缓冲 (16B/tri) 需 <= 512 MB (33,554,432 tris)，预留 4096 余量
+const MAX_GPU_TRIS: usize = TRIS_PER_BUFFER * 4 - 4096;
 /// 单次常驻显存的有效纹素窗口上限 (786,432 纹素 × 112B = 84 MB)
 const MAX_ACTIVE_SLICE_TEXELS: usize = 786_432;
 /// 独立阴影 Pass 单次滑窗纹素上限 (104.8 万纹素 × 32B = 32 MB)
 const MAX_SHADOW_SLICE_TEXELS: usize = 1_048_576;
+const DYNAMIC_PARAMS_SLOTS: usize = 256;
+const TARGET_SUBMIT_MS: f64 = 10.0;
+const TRI_FLAG_EMISSIVE: u32 = 1 << 16;
+const TRI_FLAG_DOUBLE_SIDED: u32 = 1 << 17;
+const TRI_FLAG_HAS_ALPHA_MASK: u32 = 1 << 18;
 
 #[inline]
 fn pack_level_and_bn(level: u32, bn_x: u32, bn_y: u32) -> u32 {
@@ -73,20 +81,27 @@ struct GpuBakeParams {
     has_alpha_masks: u32,
     firefly_max_lum: f32,
     has_translucent: u32,
-    _pad2: u32,
+    tri_count: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuTri {
+struct GpuTriHot {
     p0: [f32; 3],
-    n0_oct: u32,
+    flags_and_pass: u32,
     e1: [f32; 3],
-    n1_oct: u32,
+    geom_n_oct: u32,
     e2: [f32; 3],
+    albedo_rgba8: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuTriCold {
+    n0_oct: u32,
+    n1_oct: u32,
     n2_oct: u32,
-    /// x = oct geom_normal, y = rgba8unorm(albedo, double_sided), z = f16x2(emissive.rg), w = f16x2(emissive.b, transmission_pass_prob)
-    meta: [u32; 4],
+    emissive_rgb9e5: u32,
 }
 
 #[repr(C)]
@@ -123,10 +138,76 @@ struct GpuShadowTexel {
 
 const _: () = assert!(std::mem::size_of::<GpuBakeParams>() == 128);
 const _: () = assert!(std::mem::size_of::<QbvhNode>() == 112);
-const _: () = assert!(std::mem::size_of::<GpuTri>() == 64);
+const _: () = assert!(std::mem::size_of::<GpuTriHot>() == 48);
+const _: () = assert!(std::mem::size_of::<GpuTriCold>() == 16);
 const _: () = assert!(std::mem::size_of::<GpuLocalLight>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuActiveTexel>() == 112);
 const _: () = assert!(std::mem::size_of::<GpuShadowTexel>() == 32);
+
+#[inline]
+fn spread_bits_10(mut x: u32) -> u32 {
+    x &= 0x3FF;
+    x = (x | (x << 16)) & 0x0300_00FF;
+    x = (x | (x << 8)) & 0x0300_F00F;
+    x = (x | (x << 4)) & 0x030C_30C3;
+    x = (x | (x << 2)) & 0x0924_9249;
+    x
+}
+
+#[inline]
+fn morton_tile_coords(c: TileCoord, min_u: i32, min_v: i32, min_w: i32) -> u32 {
+    let ux = (c.tile_u - min_u).clamp(0, 1023) as u32;
+    let uy = (c.tile_v - min_v).clamp(0, 1023) as u32;
+    let uz = (c.w_slice - min_w).clamp(0, 1023) as u32;
+    (spread_bits_10(ux) << 2) | (spread_bits_10(uy) << 1) | spread_bits_10(uz)
+}
+
+fn tile_coord_mins(coords: impl Iterator<Item = TileCoord>) -> (i32, i32, i32) {
+    let mut min_u = i32::MAX;
+    let mut min_v = i32::MAX;
+    let mut min_w = i32::MAX;
+    for c in coords {
+        min_u = min_u.min(c.tile_u);
+        min_v = min_v.min(c.tile_v);
+        min_w = min_w.min(c.w_slice);
+    }
+    if min_u == i32::MAX {
+        (0, 0, 0)
+    } else {
+        (min_u, min_v, min_w)
+    }
+}
+
+struct GpuPacer {
+    dispatches_per_submit: usize,
+    accum_busy_ms: f64,
+    duty_cycle: f32,
+}
+
+impl GpuPacer {
+    fn new(initial_dispatches: usize, duty_cycle: f32) -> Self {
+        Self {
+            dispatches_per_submit: initial_dispatches.clamp(1, 64),
+            accum_busy_ms: 0.0,
+            duty_cycle: duty_cycle.clamp(0.30, 1.0),
+        }
+    }
+
+    fn record_and_yield(&mut self, elapsed_ms: f64, submitted_count: usize, was_full_batch: bool) {
+        if elapsed_ms < TARGET_SUBMIT_MS * 0.55 && was_full_batch && submitted_count == self.dispatches_per_submit {
+            self.dispatches_per_submit = (self.dispatches_per_submit * 2).min(64);
+        } else if elapsed_ms > TARGET_SUBMIT_MS * 1.5 {
+            self.dispatches_per_submit = (self.dispatches_per_submit / 2).max(1);
+        }
+        self.accum_busy_ms += elapsed_ms;
+        if self.duty_cycle < 0.995 && self.accum_busy_ms >= 11.0 {
+            let idle_ratio = ((1.0 - self.duty_cycle) / self.duty_cycle.max(0.25)) as f64;
+            let sleep_ms = (self.accum_busy_ms * idle_ratio).clamp(1.0, 3.0);
+            std::thread::sleep(Duration::from_micros((sleep_ms * 1000.0) as u64));
+            self.accum_busy_ms = 0.0;
+        }
+    }
+}
 
 #[inline]
 fn pack_oct_normal(n_arr: [f32; 3]) -> u32 {
@@ -151,11 +232,6 @@ fn pack_oct_normal(n_arr: [f32; 3]) -> u32 {
 fn pack_unorm8x4(r: f32, g: f32, b: f32, a: f32) -> u32 {
     let c = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0).round() as u32 };
     c(r) | (c(g) << 8) | (c(b) << 16) | (c(a) << 24)
-}
-
-#[inline]
-fn pack_f16x2(a: f32, b: f32) -> u32 {
-    (f32_to_f16_bits(a) as u32) | ((f32_to_f16_bits(b) as u32) << 16)
 }
 
 fn check_buffer_limits(
@@ -304,13 +380,16 @@ fn readback_gpu_slice<T: Pod>(
     Ok(())
 }
 
-/// 可复用的 headless `wgpu` VLM 烘焙上下文：只上传一次 BVH 与三角形，
+/// 可复用的 headless `wgpu` VLM 烘焙上下文：只上传一次 BVH 与冷/热分离三角形，
 /// 先执行 GI Pass 1+2 并释放 GI 显存，再执行独立流式太阳阴影 Pass。
 pub(crate) struct VlmGpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     limits: wgpu::Limits,
+    params_stride: usize,
+    duty_cycle: f32,
     node_count: u32,
+    tri_count: u32,
     has_alpha_masks: bool,
     has_translucent: bool,
     scene_gpu_bytes: usize,
@@ -320,6 +399,7 @@ pub(crate) struct VlmGpuContext {
     tris_1_buf: wgpu::Buffer,
     tris_2_buf: wgpu::Buffer,
     tris_3_buf: wgpu::Buffer,
+    tris_cold_buf: wgpu::Buffer,
     alpha_data_buf: wgpu::Buffer,
     blue_noise_view: wgpu::TextureView,
     direct_bgl: wgpu::BindGroupLayout,
@@ -333,7 +413,67 @@ pub(crate) struct VlmGpuContext {
 }
 
 impl VlmGpuContext {
-    pub(crate) fn new(bvh: &VlmBvh) -> Result<Self, String> {
+    fn params_binding_resource(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.params_buf,
+            offset: 0,
+            size: NonZeroU64::new(std::mem::size_of::<GpuBakeParams>() as u64),
+        })
+    }
+
+    fn submit_compute_batch<F>(
+        &self,
+        pacer: &mut GpuPacer,
+        pipeline: &wgpu::ComputePipeline,
+        bind_group: &wgpu::BindGroup,
+        label: &str,
+        params_list: &[GpuBakeParams],
+        was_full_batch: bool,
+        mut workgroups_fn: F,
+    ) -> Result<f64, String>
+    where
+        F: FnMut(&GpuBakeParams) -> u32,
+    {
+        if params_list.is_empty() {
+            return Ok(0.0);
+        }
+        debug_assert!(params_list.len() <= DYNAMIC_PARAMS_SLOTS);
+        let param_bytes = std::mem::size_of::<GpuBakeParams>();
+        let mut staging = vec![0u8; params_list.len() * self.params_stride];
+        for (i, p) in params_list.iter().enumerate() {
+            let off = i * self.params_stride;
+            staging[off..off + param_bytes].copy_from_slice(bytemuck::bytes_of(p));
+        }
+        self.queue.write_buffer(&self.params_buf, 0, &staging);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(label),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            for (i, p) in params_list.iter().enumerate() {
+                let dyn_off = (i * self.params_stride) as u32;
+                pass.set_bind_group(0, bind_group, &[dyn_off]);
+                pass.dispatch_workgroups(workgroups_fn(p).max(1), 1, 1);
+            }
+        }
+        let t_submit = Instant::now();
+        self.queue.submit(Some(encoder.finish()));
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("GPU {label} 同步失败: {e:?}"))?;
+        let elapsed_ms = t_submit.elapsed().as_secs_f64() * 1000.0;
+        pacer.record_and_yield(elapsed_ms, params_list.len(), was_full_batch);
+        Ok(elapsed_ms)
+    }
+
+    pub(crate) fn new(bvh: &VlmBvh, duty_cycle: f32) -> Result<Self, String> {
         let t_init = Instant::now();
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -369,17 +509,17 @@ impl VlmGpuContext {
         }
 
         let adapter_limits = adapter.limits();
-        if adapter_limits.max_storage_buffers_per_shader_stage < 11 {
+        if adapter_limits.max_storage_buffers_per_shader_stage < 12 {
             return Err(format!(
-                "GPU `{}` 的 max_storage_buffers_per_shader_stage={} < 11，回退 CPU",
+                "GPU `{}` 的 max_storage_buffers_per_shader_stage={} < 12，回退 CPU",
                 adapter_info.name, adapter_limits.max_storage_buffers_per_shader_stage
             ));
         }
-        if bvh.tris.len() > TRIS_PER_BUFFER * 4 {
+        if bvh.tris.len() > MAX_GPU_TRIS {
             return Err(format!(
                 "场景 VLM 三角面数 ({}) 超出 4-Buffer GPU 上限 ({})",
                 bvh.tris.len(),
-                TRIS_PER_BUFFER * 4
+                MAX_GPU_TRIS
             ));
         }
 
@@ -394,6 +534,7 @@ impl VlmGpuContext {
         .map_err(|e| format!("无法创建 GPU 设备 `{}`: {e}", adapter_info.name))?;
 
         let limits = device.limits();
+        let params_stride = (limits.min_uniform_buffer_offset_alignment as usize).max(256);
         let adapter_label = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
 
         let gpu_nodes: &[QbvhNode] = if bvh.is_empty() {
@@ -410,31 +551,44 @@ impl VlmGpuContext {
             &bvh.qbvh_nodes
         };
 
-        let gpu_tris: Vec<GpuTri> = if bvh.tris.is_empty() {
-            vec![GpuTri::zeroed()]
+        let (gpu_tris_hot, gpu_tris_cold): (Vec<GpuTriHot>, Vec<GpuTriCold>) = if bvh.tris.is_empty()
+        {
+            (vec![GpuTriHot::zeroed()], vec![GpuTriCold::zeroed()])
         } else {
-            bvh.tris
-                .iter()
-                .map(|t| GpuTri {
+            let mut hot = Vec::with_capacity(bvh.tris.len());
+            let mut cold = Vec::with_capacity(bvh.tris.len());
+            for t in &bvh.tris {
+                let mut flags_and_pass = f32_to_f16_bits(t.transmission_pass_prob) as u32;
+                if t.emissive[0] + t.emissive[1] + t.emissive[2] > 0.05 {
+                    flags_and_pass |= TRI_FLAG_EMISSIVE;
+                }
+                if t.double_sided {
+                    flags_and_pass |= TRI_FLAG_DOUBLE_SIDED;
+                }
+                if t.alpha_mask_id != u32::MAX {
+                    flags_and_pass |= TRI_FLAG_HAS_ALPHA_MASK;
+                }
+                hot.push(GpuTriHot {
                     p0: t.p0,
-                    n0_oct: pack_oct_normal(t.n0),
+                    flags_and_pass,
                     e1: t.e1,
-                    n1_oct: pack_oct_normal(t.n1),
+                    geom_n_oct: pack_oct_normal(t.geom_normal),
                     e2: t.e2,
+                    albedo_rgba8: pack_unorm8x4(
+                        t.albedo[0],
+                        t.albedo[1],
+                        t.albedo[2],
+                        if t.double_sided { 1.0 } else { 0.0 },
+                    ),
+                });
+                cold.push(GpuTriCold {
+                    n0_oct: pack_oct_normal(t.n0),
+                    n1_oct: pack_oct_normal(t.n1),
                     n2_oct: pack_oct_normal(t.n2),
-                    meta: [
-                        pack_oct_normal(t.geom_normal),
-                        pack_unorm8x4(
-                            t.albedo[0],
-                            t.albedo[1],
-                            t.albedo[2],
-                            if t.double_sided { 1.0 } else { 0.0 },
-                        ),
-                        pack_f16x2(t.emissive[0], t.emissive[1]),
-                        pack_f16x2(t.emissive[2], t.transmission_pass_prob),
-                    ],
-                })
-                .collect()
+                    emissive_rgb9e5: pack_rgb9e5(t.emissive[0], t.emissive[1], t.emissive[2]),
+                });
+            }
+            (hot, cold)
         };
 
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -442,8 +596,8 @@ impl VlmGpuContext {
 
         let params_buf = create_zeroed_buffer(
             &device,
-            "vlm_params",
-            std::mem::size_of::<GpuBakeParams>() as u64,
+            "vlm_params_ring",
+            (DYNAMIC_PARAMS_SLOTS * params_stride) as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             false,
             &limits,
@@ -456,19 +610,19 @@ impl VlmGpuContext {
             true,
             &limits,
         )?;
-        let dummy_tri = [GpuTri::zeroed()];
-        let tri_chunk = |slot: usize| -> &[GpuTri] {
+        let dummy_hot = [GpuTriHot::zeroed()];
+        let tri_chunk = |slot: usize| -> &[GpuTriHot] {
             let start = slot * TRIS_PER_BUFFER;
-            if gpu_tris.len() > start {
-                let end = (start + TRIS_PER_BUFFER).min(gpu_tris.len());
-                &gpu_tris[start..end]
+            if gpu_tris_hot.len() > start {
+                let end = (start + TRIS_PER_BUFFER).min(gpu_tris_hot.len());
+                &gpu_tris_hot[start..end]
             } else {
-                &dummy_tri
+                &dummy_hot
             }
         };
         let tris_0_buf = create_buffer_with_bytes(
             &device,
-            "vlm_tris_0",
+            "vlm_tris_hot_0",
             bytemuck::cast_slice(tri_chunk(0)),
             wgpu::BufferUsages::STORAGE,
             true,
@@ -476,7 +630,7 @@ impl VlmGpuContext {
         )?;
         let tris_1_buf = create_buffer_with_bytes(
             &device,
-            "vlm_tris_1",
+            "vlm_tris_hot_1",
             bytemuck::cast_slice(tri_chunk(1)),
             wgpu::BufferUsages::STORAGE,
             true,
@@ -484,7 +638,7 @@ impl VlmGpuContext {
         )?;
         let tris_2_buf = create_buffer_with_bytes(
             &device,
-            "vlm_tris_2",
+            "vlm_tris_hot_2",
             bytemuck::cast_slice(tri_chunk(2)),
             wgpu::BufferUsages::STORAGE,
             true,
@@ -492,8 +646,16 @@ impl VlmGpuContext {
         )?;
         let tris_3_buf = create_buffer_with_bytes(
             &device,
-            "vlm_tris_3",
+            "vlm_tris_hot_3",
             bytemuck::cast_slice(tri_chunk(3)),
+            wgpu::BufferUsages::STORAGE,
+            true,
+            &limits,
+        )?;
+        let tris_cold_buf = create_buffer_with_bytes(
+            &device,
+            "vlm_tris_cold",
+            bytemuck::cast_slice(&gpu_tris_cold),
             wgpu::BufferUsages::STORAGE,
             true,
             &limits,
@@ -608,10 +770,31 @@ impl VlmGpuContext {
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
+                has_dynamic_offset: true,
+                min_binding_size: NonZeroU64::new(std::mem::size_of::<GpuBakeParams>() as u64),
             },
             count: None,
+        };
+
+        let direct_entry_point = if bvh.has_translucent {
+            "bake_direct_main"
+        } else {
+            "bake_direct_opaque_main"
+        };
+        let bounce_entry_point = if bvh.has_translucent {
+            "bake_bounce_main"
+        } else {
+            "bake_bounce_opaque_main"
+        };
+        let shadow_entry_point = if bvh.has_translucent {
+            "bake_shadow_only_main"
+        } else {
+            "bake_shadow_opaque_main"
+        };
+        let probe_entry_point = if bvh.has_translucent {
+            "bake_probes_main"
+        } else {
+            "bake_probes_opaque_main"
         };
 
         let direct_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -639,7 +822,7 @@ impl VlmGpuContext {
             label: Some("vlm_direct_pipeline"),
             layout: Some(&direct_pl),
             module: &shader,
-            entry_point: Some("bake_direct_main"),
+            entry_point: Some(direct_entry_point),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -660,6 +843,7 @@ impl VlmGpuContext {
                 storage_entry(13, true),
                 storage_entry(14, true),
                 texture_2d_unfilterable_entry(15),
+                storage_entry(16, true),
             ],
         });
         let bounce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -671,7 +855,7 @@ impl VlmGpuContext {
             label: Some("vlm_bounce_pipeline"),
             layout: Some(&bounce_pl),
             module: &shader,
-            entry_point: Some("bake_bounce_main"),
+            entry_point: Some(bounce_entry_point),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -699,7 +883,7 @@ impl VlmGpuContext {
             label: Some("vlm_shadow_pipeline"),
             layout: Some(&shadow_pl),
             module: &shader,
-            entry_point: Some("bake_shadow_only_main"),
+            entry_point: Some(shadow_entry_point),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -719,6 +903,7 @@ impl VlmGpuContext {
                 storage_entry(13, true),
                 storage_entry(14, true),
                 texture_2d_unfilterable_entry(15),
+                storage_entry(16, true),
             ],
         });
         let probe_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -730,19 +915,27 @@ impl VlmGpuContext {
             label: Some("vlm_probe_pipeline"),
             layout: Some(&probe_pl),
             module: &shader,
-            entry_point: Some("bake_probes_main"),
+            entry_point: Some(probe_entry_point),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
 
         pop_error_scopes(validation_scope, oom_scope, "GPU 上下文与管线初始化")?;
 
+        let clamped_duty = if duty_cycle.is_finite() {
+            duty_cycle.clamp(0.30, 1.0)
+        } else {
+            0.88
+        };
         let scene_gpu_bytes = std::mem::size_of_val(gpu_nodes)
-            + std::mem::size_of_val(gpu_tris.as_slice())
+            + std::mem::size_of_val(gpu_tris_hot.as_slice())
+            + std::mem::size_of_val(gpu_tris_cold.as_slice())
             + std::mem::size_of_val(alpha_words.as_slice());
         println!(
-            "  [VLM-GPU] 已启用硬件加速: {} (场景 QBVH+Tri+Alpha 显存 {:.1} MB, 初始化 {:.2}s)",
+            "  [VLM-GPU] 已启用硬件加速: {} (管线={}, 占空比 {:.0}%, 场景 QBVH+Hot/ColdTri+Alpha 显存 {:.1} MB, 初始化 {:.2}s)",
             adapter_label,
+            if bvh.has_translucent { "Translucent" } else { "OpaqueFast" },
+            clamped_duty * 100.0,
             scene_gpu_bytes as f64 / (1024.0 * 1024.0),
             t_init.elapsed().as_secs_f64()
         );
@@ -751,7 +944,10 @@ impl VlmGpuContext {
             device,
             queue,
             limits,
+            params_stride,
+            duty_cycle: clamped_duty,
             node_count: if bvh.is_empty() { 0 } else { bvh.qbvh_nodes.len() as u32 },
+            tri_count: bvh.tris.len() as u32,
             has_alpha_masks,
             has_translucent: bvh.has_translucent,
             scene_gpu_bytes,
@@ -761,6 +957,7 @@ impl VlmGpuContext {
             tris_1_buf,
             tris_2_buf,
             tris_3_buf,
+            tris_cold_buf,
             alpha_data_buf,
             blue_noise_view,
             direct_bgl,
@@ -792,34 +989,42 @@ impl VlmGpuContext {
         firefly_max_lum: f32,
         config: &VlmBakeConfig,
     ) -> Result<(), String> {
-        let mut active_texels: Vec<GpuActiveTexel> = Vec::new();
+        let (min_u, min_v, min_w) = tile_coord_mins(tile_list.iter().map(|t| t.coord));
+        let mut active_entries: Vec<((u8, u8, u32, usize), GpuActiveTexel)> = Vec::new();
         for (ti, tile) in tile_list.iter().enumerate() {
             let level = tile.coord.level as u32;
             let dir_id = tile.coord.dir_id as u32;
             let texel_size = effective_texel_size * (1u32 << level) as f32;
+            let morton = morton_tile_coords(tile.coord, min_u, min_v, min_w);
             for (k, tx) in tile.texels.iter().enumerate() {
                 if tx.weight <= 0.0 {
                     continue;
                 }
                 let (p, n) = texel_surface_pos_and_normal(tx, dir_id, texel_size);
                 let (bn_x, bn_y) = texel_blue_noise_coords(tile.coord, k);
-                active_texels.push(GpuActiveTexel {
-                    pos: p.to_array(),
-                    tile_texel_idx: (ti as u32) * 64 + (k as u32),
-                    normal: n.to_array(),
-                    level_and_bn: pack_level_and_bn(level, bn_x, bn_y),
-                    sun_direct_and_vis: [0.0; 4],
-                    local_direct_and_pad: [0.0; 4],
-                    indirect_and_pad: [0.0; 4],
-                    local_grad_and_pad: [0.0; 4],
-                    indirect_grad_and_pad: [0.0; 4],
-                });
+                active_entries.push((
+                    (tile.coord.level, tile.coord.dir_id, morton, k),
+                    GpuActiveTexel {
+                        pos: p.to_array(),
+                        tile_texel_idx: (ti as u32) * 64 + (k as u32),
+                        normal: n.to_array(),
+                        level_and_bn: pack_level_and_bn(level, bn_x, bn_y),
+                        sun_direct_and_vis: [0.0; 4],
+                        local_direct_and_pad: [0.0; 4],
+                        indirect_and_pad: [0.0; 4],
+                        local_grad_and_pad: [0.0; 4],
+                        indirect_grad_and_pad: [0.0; 4],
+                    },
+                ));
             }
         }
 
-        if active_texels.is_empty() {
+        if active_entries.is_empty() {
             return Ok(());
         }
+        active_entries.sort_by_key(|(key, _)| *key);
+        let mut active_texels: Vec<GpuActiveTexel> =
+            active_entries.into_iter().map(|(_, t)| t).collect();
 
         let gpu_lights: Vec<GpuLocalLight> = if local_lights.is_empty() {
             vec![GpuLocalLight::zeroed()]
@@ -917,7 +1122,7 @@ impl VlmGpuContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
+                    resource: self.params_binding_resource(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -969,7 +1174,7 @@ impl VlmGpuContext {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: self.params_buf.as_entire_binding(),
+                        resource: self.params_binding_resource(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -1018,6 +1223,10 @@ impl VlmGpuContext {
                     wgpu::BindGroupEntry {
                         binding: 15,
                         resource: wgpu::BindingResource::TextureView(&self.blue_noise_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: self.tris_cold_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -1070,7 +1279,7 @@ impl VlmGpuContext {
             has_alpha_masks: u32::from(self.has_alpha_masks),
             firefly_max_lum,
             has_translucent: u32::from(self.has_translucent),
-            _pad2: 0,
+            tri_count: self.tri_count,
         };
 
         let multi_slice = active_texels.len() > MAX_ACTIVE_SLICE_TEXELS;
@@ -1079,37 +1288,35 @@ impl VlmGpuContext {
         let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
         let t_direct = Instant::now();
+        let mut direct_pacer = GpuPacer::new(2, self.duty_cycle);
         for tex_slice in active_texels.chunks_mut(MAX_ACTIVE_SLICE_TEXELS) {
             self.queue
                 .write_buffer(&active_buf, 0, bytemuck::cast_slice(tex_slice));
             let slice_len = tex_slice.len() as u32;
             let mut offset = 0u32;
             while offset < slice_len {
-                let count = (slice_len - offset).min(DIRECT_CHUNK_TEXELS);
-                base_params.active_offset = offset;
-                base_params.active_count = count;
-                self.queue
-                    .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
-
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("vlm_direct_enc"),
-                        });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("vlm_direct_pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.direct_pipeline);
-                    pass.set_bind_group(0, &direct_bg, &[]);
-                    pass.dispatch_workgroups(count.div_ceil(WORKGROUP_SIZE), 1, 1);
+                let batch_limit = direct_pacer.dispatches_per_submit.min(DYNAMIC_PARAMS_SLOTS);
+                let mut batch_params = Vec::with_capacity(batch_limit);
+                for _ in 0..batch_limit {
+                    if offset >= slice_len {
+                        break;
+                    }
+                    let count = (slice_len - offset).min(DIRECT_CHUNK_TEXELS);
+                    base_params.active_offset = offset;
+                    base_params.active_count = count;
+                    batch_params.push(base_params);
+                    offset += count;
                 }
-                self.queue.submit(Some(encoder.finish()));
-                self.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|e| format!("GPU Pass 1 同步失败: {e:?}"))?;
-                offset += count;
+                let full_batch = batch_params.len() == batch_limit;
+                self.submit_compute_batch(
+                    &mut direct_pacer,
+                    &self.direct_pipeline,
+                    &direct_bg,
+                    "vlm_direct_pass",
+                    &batch_params,
+                    full_batch,
+                    |p| p.active_count.div_ceil(WORKGROUP_SIZE),
+                )?;
             }
             if multi_slice || config.bounces == 0 {
                 readback_gpu_slice(&self.device, &self.queue, &active_buf, &readback_buf, tex_slice)?;
@@ -1120,6 +1327,9 @@ impl VlmGpuContext {
             t_direct.elapsed().as_secs_f64()
         );
 
+        let sector_step = if total_samples <= 16 { 8u32 } else { 4u32 };
+        let mut bounce_pacer = GpuPacer::new(1, self.duty_cycle);
+        let mut dyn_bounce_chunk = BOUNCE_CHUNK_TEXELS;
         let mut read_is_a = true;
         for bounce in 0..config.bounces {
             let t_bounce = Instant::now();
@@ -1137,44 +1347,41 @@ impl VlmGpuContext {
                         .write_buffer(&active_buf, 0, bytemuck::cast_slice(tex_slice));
                 }
                 let slice_len = tex_slice.len() as u32;
-                let mut tex_offset = 0u32;
-                while tex_offset < slice_len {
-                    let chunk_count = (slice_len - tex_offset).min(BOUNCE_CHUNK_TEXELS);
-                    base_params.active_offset = tex_offset;
-                    base_params.active_count = chunk_count;
-
-                    let mut sample_start = 0u32;
-                    while sample_start < total_samples {
-                        let batch_count = (total_samples - sample_start).min(BOUNCE_SAMPLE_BATCH);
-                        base_params.sample_start = sample_start;
-                        base_params.sample_batch_count = batch_count;
-                        self.queue
-                            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
-
-                        let mut encoder =
-                            self.device
-                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                    label: Some("vlm_bounce_enc"),
-                                });
-                        {
-                            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                label: Some("vlm_bounce_pass"),
-                                timestamp_writes: None,
-                            });
-                            pass.set_pipeline(&self.bounce_pipeline);
-                            pass.set_bind_group(0, bounce_bg, &[]);
-                            pass.dispatch_workgroups(chunk_count.div_ceil(WORKGROUP_SIZE), 1, 1);
+                let mut sector_start = 0u32;
+                while sector_start < 8 {
+                    let sector_batch = (8 - sector_start).min(sector_step);
+                    let mut tex_offset = 0u32;
+                    while tex_offset < slice_len {
+                        let batch_limit = bounce_pacer.dispatches_per_submit.min(DYNAMIC_PARAMS_SLOTS);
+                        let mut batch_params = Vec::with_capacity(batch_limit);
+                        for _ in 0..batch_limit {
+                            if tex_offset >= slice_len {
+                                break;
+                            }
+                            let chunk_count = (slice_len - tex_offset).min(dyn_bounce_chunk);
+                            base_params.active_offset = tex_offset;
+                            base_params.active_count = chunk_count;
+                            base_params.sample_start = sector_start;
+                            base_params.sample_batch_count = sector_batch;
+                            batch_params.push(base_params);
+                            tex_offset += chunk_count;
                         }
-                        self.queue.submit(Some(encoder.finish()));
-                        self.device
-                            .poll(wgpu::PollType::wait_indefinitely())
-                            .map_err(|e| {
-                                format!("GPU Pass 2 Bounce {} 同步失败: {e:?}", bounce + 1)
-                            })?;
-
-                        sample_start += batch_count;
+                        let n_sent = batch_params.len();
+                        let full_batch = n_sent == batch_limit;
+                        let elapsed_ms = self.submit_compute_batch(
+                            &mut bounce_pacer,
+                            &self.bounce_pipeline,
+                            bounce_bg,
+                            "vlm_bounce_pass",
+                            &batch_params,
+                            full_batch,
+                            |p| p.active_count.div_ceil(WORKGROUP_SIZE),
+                        )?;
+                        if n_sent == 1 && elapsed_ms > 22.0 && dyn_bounce_chunk > 4096 {
+                            dyn_bounce_chunk = (dyn_bounce_chunk / 2).max(4096);
+                        }
                     }
-                    tex_offset += chunk_count;
+                    sector_start += sector_batch;
                 }
                 if multi_slice || is_last_bounce {
                     readback_gpu_slice(&self.device, &self.queue, &active_buf, &readback_buf, tex_slice)?;
@@ -1278,7 +1485,7 @@ impl VlmGpuContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
+                    resource: self.params_binding_resource(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1347,7 +1554,7 @@ impl VlmGpuContext {
             has_alpha_masks: u32::from(self.has_alpha_masks),
             firefly_max_lum: 100.0,
             has_translucent: u32::from(self.has_translucent),
-            _pad2: 0,
+            tri_count: self.tri_count,
         };
 
         let mut host_batch: Vec<GpuShadowTexel> = Vec::with_capacity(slice_cap);
@@ -1356,12 +1563,13 @@ impl VlmGpuContext {
         let validation_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let t_shadow = Instant::now();
+        let mut shadow_pacer = GpuPacer::new(2, self.duty_cycle);
 
-        let flush_batch = |batch: &mut Vec<GpuShadowTexel>,
-                           mapping: &mut Vec<(u32, u8)>,
-                           params: &mut GpuBakeParams,
-                           vis_out: &mut [[u8; 64]],
-                           filled_out: &mut [u64]|
+        let mut flush_batch = |batch: &mut Vec<GpuShadowTexel>,
+                               mapping: &mut Vec<(u32, u8)>,
+                               params: &mut GpuBakeParams,
+                               vis_out: &mut [[u8; 64]],
+                               filled_out: &mut [u64]|
          -> Result<(), String> {
             if batch.is_empty() {
                 return Ok(());
@@ -1371,31 +1579,28 @@ impl VlmGpuContext {
             let slice_len = batch.len() as u32;
             let mut offset = 0u32;
             while offset < slice_len {
-                let count = (slice_len - offset).min(SHADOW_CHUNK_TEXELS);
-                params.active_offset = offset;
-                params.active_count = count;
-                self.queue
-                    .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
-
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("vlm_shadow_enc"),
-                        });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("vlm_shadow_pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.shadow_pipeline);
-                    pass.set_bind_group(0, &shadow_bg, &[]);
-                    pass.dispatch_workgroups(count.div_ceil(WORKGROUP_SIZE), 1, 1);
+                let batch_limit = shadow_pacer.dispatches_per_submit.min(DYNAMIC_PARAMS_SLOTS);
+                let mut batch_params = Vec::with_capacity(batch_limit);
+                for _ in 0..batch_limit {
+                    if offset >= slice_len {
+                        break;
+                    }
+                    let count = (slice_len - offset).min(SHADOW_CHUNK_TEXELS);
+                    params.active_offset = offset;
+                    params.active_count = count;
+                    batch_params.push(*params);
+                    offset += count;
                 }
-                self.queue.submit(Some(encoder.finish()));
-                self.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|e| format!("GPU 太阳阴影 Pass 同步失败: {e:?}"))?;
-                offset += count;
+                let full_batch = batch_params.len() == batch_limit;
+                self.submit_compute_batch(
+                    &mut shadow_pacer,
+                    &self.shadow_pipeline,
+                    &shadow_bg,
+                    "vlm_shadow_pass",
+                    &batch_params,
+                    full_batch,
+                    |p| p.active_count.div_ceil(WORKGROUP_SIZE),
+                )?;
             }
 
             readback_gpu_slice(&self.device, &self.queue, &shadow_buf, &readback_buf, batch)?;
@@ -1414,7 +1619,16 @@ impl VlmGpuContext {
             Ok(())
         };
 
-        for (ti, (coord, raster)) in shadow_coords.iter().zip(shadow_rasters.iter()).enumerate() {
+        let (min_su, min_sv, min_sw) = tile_coord_mins(shadow_coords.iter().copied());
+        let mut tile_order: Vec<usize> = (0..shadow_coords.len()).collect();
+        tile_order.sort_by_key(|&ti| {
+            let c = shadow_coords[ti];
+            (c.level, c.dir_id, morton_tile_coords(c, min_su, min_sv, min_sw), ti)
+        });
+
+        for ti in tile_order {
+            let coord = shadow_coords[ti];
+            let raster = &shadow_rasters[ti];
             let level = coord.level as u32;
             let dir_id = coord.dir_id as u32;
             let texel_size = shadow_texel_size * (1u32 << level) as f32;
@@ -1423,7 +1637,7 @@ impl VlmGpuContext {
                     continue;
                 }
                 let (p, n) = shadow_texel_surface_pos_and_normal(tx, dir_id, texel_size);
-                let (bn_x, bn_y) = texel_blue_noise_coords(*coord, k);
+                let (bn_x, bn_y) = texel_blue_noise_coords(coord, k);
                 host_batch.push(GpuShadowTexel {
                     pos: p.to_array(),
                     vis_out: 0.0,
@@ -1570,7 +1784,7 @@ impl VlmGpuContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
+                    resource: self.params_binding_resource(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1616,6 +1830,10 @@ impl VlmGpuContext {
                     binding: 15,
                     resource: wgpu::BindingResource::TextureView(&self.blue_noise_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: self.tris_cold_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -1651,40 +1869,38 @@ impl VlmGpuContext {
             has_alpha_masks: u32::from(self.has_alpha_masks),
             firefly_max_lum,
             has_translucent: u32::from(self.has_translucent),
-            _pad2: 0,
+            tri_count: self.tri_count,
         };
 
+        let mut probe_pacer = GpuPacer::new(2, self.duty_cycle);
         for job_slice in jobs.chunks_mut(slice_cap) {
             self.queue
                 .write_buffer(&probe_buf, 0, bytemuck::cast_slice(job_slice));
             let slice_len = job_slice.len() as u32;
             let mut offset = 0u32;
             while offset < slice_len {
-                let count = (slice_len - offset).min(PROBE_CHUNK_JOBS);
-                base_params.active_offset = offset;
-                base_params.active_count = count;
-                self.queue
-                    .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&base_params));
-
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("vlm_probe_enc"),
-                        });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("vlm_probe_pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.probe_pipeline);
-                    pass.set_bind_group(0, &probe_bg, &[]);
-                    pass.dispatch_workgroups(count.div_ceil(WORKGROUP_SIZE), 1, 1);
+                let batch_limit = probe_pacer.dispatches_per_submit.min(DYNAMIC_PARAMS_SLOTS);
+                let mut batch_params = Vec::with_capacity(batch_limit);
+                for _ in 0..batch_limit {
+                    if offset >= slice_len {
+                        break;
+                    }
+                    let count = (slice_len - offset).min(PROBE_CHUNK_JOBS);
+                    base_params.active_offset = offset;
+                    base_params.active_count = count;
+                    batch_params.push(base_params);
+                    offset += count;
                 }
-                self.queue.submit(Some(encoder.finish()));
-                self.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|e| format!("GPU 探针烘焙 Pass 同步失败: {e:?}"))?;
-                offset += count;
+                let full_batch = batch_params.len() == batch_limit;
+                self.submit_compute_batch(
+                    &mut probe_pacer,
+                    &self.probe_pipeline,
+                    &probe_bg,
+                    "vlm_probe_pass",
+                    &batch_params,
+                    full_batch,
+                    |p| p.active_count.div_ceil(WORKGROUP_SIZE),
+                )?;
             }
 
             readback_gpu_slice(&self.device, &self.queue, &probe_buf, &readback_buf, job_slice)?;

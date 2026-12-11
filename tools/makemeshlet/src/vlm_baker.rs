@@ -223,6 +223,8 @@ pub struct VlmBakeConfig {
     pub local_light_radius: f32,
     /// 优先使用 headless wgpu Compute Shader 进行 GPU 烘焙（失败自动回退多线程 CPU）
     pub use_gpu: bool,
+    /// GPU 计算占空比上限 (0.30..=1.0，默认 0.88 给 Windows DWM 留出刷新间隙避免鼠标卡顿；1.0 满载全速)
+    pub gpu_duty_cycle: f32,
     /// 将静态 AlphaMode::Mask 物件（如树叶、镂空栅栏）作为透明穿透阴影遮挡体纳入 VLM 光线追踪（不为其生成表面砖块）
     pub alpha_mask_shadows: bool,
     /// AlphaMask 降采样缓存的最大边长（像素，默认 256）
@@ -256,6 +258,7 @@ impl Default for VlmBakeConfig {
             local_light_clearance: 0.35,
             local_light_radius: 0.15,
             use_gpu: true,
+            gpu_duty_cycle: 0.88,
             alpha_mask_shadows: true,
             alpha_mask_max_size: 256,
             shadow_sparse_edges: true,
@@ -3964,7 +3967,7 @@ pub fn bake_and_save_vlm_with_probes(
 
     // 复用同一 GPU 上下文：QBVH + 三角形 + 64×64 蓝噪声仅上传一次
     let gpu_ctx = if config.use_gpu {
-        match crate::vlm_gpu::VlmGpuContext::new(&bvh) {
+        match crate::vlm_gpu::VlmGpuContext::new(&bvh, config.gpu_duty_cycle) {
             Ok(ctx) => Some(ctx),
             Err(reason) => {
                 eprintln!(
@@ -5078,6 +5081,7 @@ mod tests {
             &tmp_gpu,
             VlmBakeConfig {
                 use_gpu: true,
+                gpu_duty_cycle: 1.0,
                 ..base_cfg
             },
         )
@@ -5659,5 +5663,166 @@ mod tests {
             "穿透红玻璃的太阳透射率应呈明显红色滤色: {:?}",
             trans
         );
+    }
+
+    #[test]
+    fn test_vlm_gpu_opaque_and_translucent_pipelines() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+
+        // 1. 纯不透明场景（无半透明，应触发轻量 Opaque 管线且与 CPU 结果一致）
+        let (col_opaque, lights) = build_canopy_test_scene();
+        let tmp_opaque = std::env::temp_dir().join("test_vlm_gpu_opaque.vlm.bin");
+        let rep_opaque = bake_and_save_vlm(
+            col_opaque,
+            &lights,
+            None,
+            std::env::temp_dir().as_path(),
+            &tmp_opaque,
+            VlmBakeConfig {
+                enabled: true,
+                texel_size: 0.25,
+                levels: 1,
+                samples: 40,
+                bounces: 2,
+                sun_angle_deg: 0.5,
+                shadow_texel_size: 0.125,
+                shadow_levels: 1,
+                shadow_sparse_edges: false,
+                use_gpu: true,
+                gpu_duty_cycle: 1.0,
+                translucent_transmission: false,
+                ..Default::default()
+            },
+        )
+        .expect("Opaque GPU bake should succeed");
+        assert!(rep_opaque.used_tile_count > 0);
+        let _ = std::fs::remove_file(&tmp_opaque);
+
+        // 2. 含彩色半透明玻璃场景（触发完整 Translucent 管线并验证红光滤色与 GPU/CPU 一致性）
+        let build_trans_scene = || {
+            let floor_pos = [
+                [-2.0, 0.0, -2.0],
+                [2.0, 0.0, -2.0],
+                [2.0, 0.0, 2.0],
+                [-2.0, 0.0, 2.0],
+            ];
+            let floor_n = [[0.0, 1.0, 0.0]; 4];
+            let floor_idx = [0, 2, 1, 0, 3, 2];
+            let glass_pos = [
+                [-8.0, 0.5, -8.0],
+                [8.0, 0.5, -8.0],
+                [8.0, 0.5, 8.0],
+                [-8.0, 0.5, 8.0],
+            ];
+            let mut col = VlmSceneCollector::default();
+            col.push_indexed_mesh(
+                &floor_pos,
+                &floor_n,
+                &floor_idx,
+                None,
+                VlmMaterialInfo {
+                    diffuse_albedo: [0.8, 0.8, 0.8],
+                    emissive: [0.0; 3],
+                    double_sided: false,
+                },
+            );
+            col.push_indexed_mesh_with_transmission(
+                &glass_pos,
+                &floor_n,
+                None,
+                &floor_idx,
+                None,
+                VlmMaterialInfo {
+                    diffuse_albedo: [0.95, 0.1, 0.1],
+                    emissive: [0.0; 3],
+                    double_sided: true,
+                },
+                None,
+                u32::MAX,
+                0.5,
+                true,
+                0.9,
+            );
+            col
+        };
+        let sun_rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let trans_sun = vec![SceneLight {
+            name: "Sun".to_string(),
+            kind: "Directional".to_string(),
+            color: [1.0, 1.0, 1.0],
+            intensity: 20000.0,
+            range: None,
+            inner_cone_angle: None,
+            outer_cone_angle: None,
+            translation: [0.0, 10.0, 0.0],
+            rotation: sun_rot.to_array(),
+        }];
+        let trans_cfg = |use_gpu: bool| VlmBakeConfig {
+            enabled: true,
+            texel_size: 0.5,
+            levels: 1,
+            samples: 32,
+            bounces: 2,
+            shadow_texel_size: 0.0,
+            use_gpu,
+            gpu_duty_cycle: 1.0,
+            translucent_transmission: true,
+            ..Default::default()
+        };
+        let tmp_trans_gpu = std::env::temp_dir().join("test_vlm_gpu_trans.vlm.bin");
+        let tmp_trans_cpu = std::env::temp_dir().join("test_vlm_cpu_trans.vlm.bin");
+        let rep_trans = bake_and_save_vlm(
+            build_trans_scene(),
+            &trans_sun,
+            None,
+            std::env::temp_dir().as_path(),
+            &tmp_trans_gpu,
+            trans_cfg(true),
+        )
+        .expect("Translucent GPU bake should succeed");
+        let rep_trans_cpu = bake_and_save_vlm(
+            build_trans_scene(),
+            &trans_sun,
+            None,
+            std::env::temp_dir().as_path(),
+            &tmp_trans_cpu,
+            trans_cfg(false),
+        )
+        .expect("Translucent CPU bake should succeed");
+        assert!(rep_trans.used_tile_count > 0);
+        if rep_opaque.used_gpu {
+            assert!(
+                rep_trans.used_gpu,
+                "OpaqueFast 已启用 GPU 时，Translucent 管线也应走 GPU"
+            );
+        }
+        let under_glass = read_vlm_sample(&tmp_trans_gpu, Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+        let under_glass_cpu = read_vlm_sample(&tmp_trans_cpu, Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+        assert!(
+            under_glass[0] > under_glass[1] * 2.5 && under_glass[0] > under_glass[2] * 1.8,
+            "红玻璃下方 GPU VLM 直接/弹射结果应呈明显红色滤色: {:?}",
+            under_glass
+        );
+        assert!(
+            under_glass[3] > 0.10 && under_glass[3] < 0.45,
+            "红玻璃下方 sun_vis 应为透射加权衰减值 (非全遮或全亮): {:?}",
+            under_glass
+        );
+        for c in 0..3 {
+            assert!(
+                (under_glass[c] - under_glass_cpu[c]).abs() <= under_glass_cpu[c].max(10.0) * 0.20,
+                "Translucent GPU/CPU 通道 {c} 差异过大: gpu={:?}, cpu={:?}",
+                under_glass,
+                under_glass_cpu
+            );
+        }
+        assert!(
+            (under_glass[3] - under_glass_cpu[3]).abs() <= 0.10,
+            "Translucent GPU/CPU sun_vis 差异过大: gpu={:?}, cpu={:?}",
+            under_glass,
+            under_glass_cpu
+        );
+        let _ = std::fs::remove_file(&tmp_trans_gpu);
+        let _ = std::fs::remove_file(&tmp_trans_cpu);
     }
 }

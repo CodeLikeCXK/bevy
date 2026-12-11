@@ -85,19 +85,43 @@ $PresetCfg = switch ($Preset) {
     "ThroneRoom" {
         @{
             MaxPrimTris = "32000"; MaxBatchTris = "48000"; ProxyMaxTris = "6000"; FoliageLodDists = "18,45,90"
-            LoadDist = "45"; UnloadDist = "65"; DetailDist = "22"; DetailUnloadDist = "32"
+            LoadDist = "45"; UnloadDist = "65"; Mesh3dLoadDist = "0"; Mesh3dUnloadDist = "0"
+            DetailDist = "22"; DetailUnloadDist = "32"
+            GpuReserveMb = "2400"; MeshletBudgetMb = "850"; DetailBudgetMb = "1300"
+            MaxMesh3dSpawns = "16"; MaxDetailUpgrades = "2"; RuntimeTexMaxSize = 0
+            Width = "2560"; Height = "1600"; InternalWidth = 0; InternalHeight = 0
+            RenderScale = "0.50"; UseDrs = $true; MinRenderScale = "0.35"; MaxRenderScale = "0.50"
+            TargetFps = "58"; LodError = "0.20"; LodFarError = "2.2"; AutoLodMaxNear = "1.40"; AutoLodMaxFar = "4.80"
+            Mesh3dLodScale = "1.0"; Cas = "0.35"
+            VlmIntensity = "1.20"; FirstCascadeDist = "12"; ShadowDist = "36"
         }
     }
     "CourtyardCore" {
         @{
             MaxPrimTris = "32000"; MaxBatchTris = "48000"; ProxyMaxTris = "6000"; FoliageLodDists = "15,38,80"
-            LoadDist = "45"; UnloadDist = "62"; DetailDist = "20"; DetailUnloadDist = "28"
+            LoadDist = "50"; UnloadDist = "68"; Mesh3dLoadDist = "26"; Mesh3dUnloadDist = "36"
+            DetailDist = "18"; DetailUnloadDist = "26"
+            GpuReserveMb = "2000"; MeshletBudgetMb = "750"; DetailBudgetMb = "1050"
+            MaxMesh3dSpawns = "8"; MaxDetailUpgrades = "2"; RuntimeTexMaxSize = 0
+            Width = "2560"; Height = "1600"; InternalWidth = 0; InternalHeight = 0
+            RenderScale = "0.50"; UseDrs = $true; MinRenderScale = "0.35"; MaxRenderScale = "0.50"
+            TargetFps = "58"; LodError = "0.20"; LodFarError = "2.2"; AutoLodMaxNear = "1.40"; AutoLodMaxFar = "4.80"
+            Mesh3dLodScale = "0.80"; Cas = "0.35"
+            VlmIntensity = "1.35"; FirstCascadeDist = "10"; ShadowDist = "32"
         }
     }
     "FullZorah" {
         @{
             MaxPrimTris = "28000"; MaxBatchTris = "44000"; ProxyMaxTris = "5000"; FoliageLodDists = "12,32,68"
-            LoadDist = "42"; UnloadDist = "58"; DetailDist = "18"; DetailUnloadDist = "26"
+            LoadDist = "65"; UnloadDist = "85"; Mesh3dLoadDist = "24"; Mesh3dUnloadDist = "32"
+            DetailDist = "18"; DetailUnloadDist = "26"
+            GpuReserveMb = "2200"; MeshletBudgetMb = "1050"; DetailBudgetMb = "850"
+            MaxMesh3dSpawns = "8"; MaxDetailUpgrades = "4"; RuntimeTexMaxSize = 512
+            Width = "1920"; Height = "1080"; InternalWidth = 960; InternalHeight = 540
+            RenderScale = "1.0"; UseDrs = $false; MinRenderScale = ""; MaxRenderScale = ""
+            TargetFps = "32"; LodError = "0.20"; LodFarError = "1.80"; AutoLodMaxNear = "0.55"; AutoLodMaxFar = "2.40"
+            Mesh3dLodScale = "0.55"; Cas = "0.45"
+            VlmIntensity = "1.45"; FirstCascadeDist = "9"; ShadowDist = "32"
         }
     }
 }
@@ -246,31 +270,58 @@ if (-not $SkipBake) {
 
 $RendererArgs = @(
     "--scene-dir", $OutDir,
-    "--width", "2560",
-    "--height", "1600",
-    "--scale-factor", "1.0",
-    "--render-scale", "0.50",
-    "--dynamic-render-scale",
-    "--min-render-scale", "0.35",
-    "--max-render-scale", "0.50",
+    "--width", $PresetCfg.Width,
+    "--height", $PresetCfg.Height,
+    "--scale-factor", "1.0"
+)
+if ($PresetCfg.InternalWidth -gt 0 -and $PresetCfg.InternalHeight -gt 0) {
+    $RendererArgs += @("--internal-width", "$($PresetCfg.InternalWidth)", "--internal-height", "$($PresetCfg.InternalHeight)")
+}
+$RendererArgs += @("--render-scale", $PresetCfg.RenderScale)
+if ($PresetCfg.UseDrs) {
+    $RendererArgs += @(
+        "--dynamic-render-scale",
+        "--min-render-scale", $PresetCfg.MinRenderScale,
+        "--max-render-scale", $PresetCfg.MaxRenderScale
+    )
+}
+$RendererArgs += @(
     "--load-distance", $PresetCfg.LoadDist,
-    "--unload-distance", $PresetCfg.UnloadDist,
-    "--meshlet-budget-mb", "950",
-    "--gpu-reserve-mb", "2600",
-    "--detail-budget-mb", "1350",
+    "--unload-distance", $PresetCfg.UnloadDist
+)
+if ([double]$PresetCfg.Mesh3dLoadDist -gt 0) {
+    $RendererArgs += @(
+        "--mesh3d-load-distance", $PresetCfg.Mesh3dLoadDist,
+        "--mesh3d-unload-distance", $PresetCfg.Mesh3dUnloadDist
+    )
+}
+$RendererArgs += @(
+    "--meshlet-budget-mb", $PresetCfg.MeshletBudgetMb,
+    "--gpu-reserve-mb", $PresetCfg.GpuReserveMb,
+    "--detail-budget-mb", $PresetCfg.DetailBudgetMb,
     "--detail-distance", $PresetCfg.DetailDist,
     "--detail-unload-distance", $PresetCfg.DetailUnloadDist,
+    "--max-detail-upgrades-per-frame", $PresetCfg.MaxDetailUpgrades,
     "--max-spawns-per-frame", "8",
+    "--max-mesh3d-spawns-per-frame", $PresetCfg.MaxMesh3dSpawns,
+    "--mesh3d-lod-scale", $PresetCfg.Mesh3dLodScale
+)
+if ($PresetCfg.RuntimeTexMaxSize -gt 0) {
+    $RendererArgs += @("--runtime-tex-max-size", "$($PresetCfg.RuntimeTexMaxSize)")
+}
+$RendererArgs += @(
+    "--cas", $PresetCfg.Cas,
+    "--vlm-intensity", $PresetCfg.VlmIntensity,
     "--shadow-size", "1024",
     "--shadow-cascades", "2",
-    "--shadow-distance", "36",
-    "--first-cascade-distance", "12",
+    "--shadow-distance", $PresetCfg.ShadowDist,
+    "--first-cascade-distance", $PresetCfg.FirstCascadeDist,
     "--meshlet-shadow-lod-error", "1.2",
-    "--target-fps", "58",
-    "--meshlet-lod-error", "0.20",
-    "--meshlet-lod-far-error", "2.2",
-    "--auto-lod-max-near", "1.40",
-    "--auto-lod-max-far", "4.80",
+    "--target-fps", $PresetCfg.TargetFps,
+    "--meshlet-lod-error", $PresetCfg.LodError,
+    "--meshlet-lod-far-error", $PresetCfg.LodFarError,
+    "--auto-lod-max-near", $PresetCfg.AutoLodMaxNear,
+    "--auto-lod-max-far", $PresetCfg.AutoLodMaxFar,
     "--meshlet-lod-near-dist", "4",
     "--meshlet-lod-far-dist", "32",
     "--vlm-level0-distance", "28",
@@ -281,7 +332,12 @@ if ($Preset -eq "ThroneRoom") {
     $RendererArgs += @("--camera-pos", "-36,5,0")
 }
 
-Write-Host "`n[Step 2] 2560x1600 (DRS 0.35x-0.50x + AutoLOD 58fps) 动作游戏渲染启动命令:" -ForegroundColor Green
+$RenderModeDesc = if ($PresetCfg.InternalWidth -gt 0 -and $PresetCfg.InternalHeight -gt 0) {
+    "固定 $($PresetCfg.InternalWidth)x$($PresetCfg.InternalHeight) @ $($PresetCfg.TargetFps)fps (输出 $($PresetCfg.Width)x$($PresetCfg.Height))"
+} else {
+    "$($PresetCfg.Width)x$($PresetCfg.Height) (DRS $($PresetCfg.MinRenderScale)x-$($PresetCfg.MaxRenderScale)x + AutoLOD $($PresetCfg.TargetFps)fps)"
+}
+Write-Host "`n[Step 2] $RenderModeDesc 动作游戏渲染启动命令:" -ForegroundColor Green
 Write-Host "$RendererExe $($RendererArgs -join ' ')"
 
 if ($LaunchRenderer) {

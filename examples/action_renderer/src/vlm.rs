@@ -10,17 +10,21 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    mpsc::{self, Receiver},
+    Arc, Mutex,
+};
 
 use bevy::{
     asset::{io::Reader, AssetLoader, LoadContext, RenderAssetUsages},
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     light::{IrradianceVolume, LightProbe},
-    pbr::VirtualLightmap,
+    pbr::{GpuVirtualLightmapZone, VirtualLightmap},
     prelude::*,
     render::render_resource::{
         Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
     },
+    tasks::AsyncComputeTaskPool,
 };
 use lz4_flex::frame::FrameDecoder;
 use thiserror::Error;
@@ -31,6 +35,11 @@ const VLM_FILE_MAGIC: &[u8; 8] = b"BVVLM001";
 const VLM_V1_HEADER_BYTES: usize = 48;
 const VLM_V2_HEADER_BYTES: usize = 104;
 const VLM_FLAG_DIRECTIONAL_GRADIENT: u32 = 1 << 0;
+const VLM_ARRAY_ATLAS_SIZE: u32 = 4090;
+const VLM_PRIMARY_TPR: u32 = 409;
+const VLM_PRIMARY_TPL: u32 = VLM_PRIMARY_TPR * VLM_PRIMARY_TPR;
+const VLM_NEIGHBOR_TPR: u32 = 681;
+const VLM_NEIGHBOR_TPL: u32 = VLM_NEIGHBOR_TPR * VLM_NEIGHBOR_TPR;
 
 #[derive(Asset, TypePath, Clone)]
 pub struct VirtualLightmapAsset {
@@ -54,6 +63,9 @@ pub struct VirtualLightmapAsset {
     pub shadow_atlas_layers: u32,
     pub sun_dir_to_light: Vec3,
     pub has_directional_gradient: bool,
+    pub zone_grid: Vec4,
+    pub primary_bounds_xz: Vec4,
+    pub zones: [GpuVirtualLightmapZone; 4],
     pub tile_table: Arc<[[u32; 2]]>,
     pub pending_atlas_image: Arc<Mutex<Option<Image>>>,
     pub pending_shadow_atlas_image: Arc<Mutex<Option<Image>>>,
@@ -78,6 +90,428 @@ pub enum VirtualLightmapLoaderError {
     CorruptedData,
 }
 
+struct ParsedVlmRaw {
+    texel_size_min: f32,
+    level_count: u32,
+    table_capacity: u32,
+    used_tile_count: u32,
+    search_count: u32,
+    tiles_per_row: u32,
+    atlas_width: u32,
+    atlas_height: u32,
+    shadow_texel_size_min: f32,
+    shadow_level_count: u32,
+    shadow_table_capacity: u32,
+    shadow_used_tile_count: u32,
+    shadow_search_count: u32,
+    shadow_tiles_per_row: u32,
+    shadow_tiles_per_layer: u32,
+    shadow_atlas_width: u32,
+    shadow_atlas_height: u32,
+    shadow_atlas_layers: u32,
+    sun_dir_to_light: Vec3,
+    has_directional_gradient: bool,
+    tile_table: Vec<[u32; 2]>,
+    atlas_bytes: Vec<u8>,
+    shadow_atlas_bytes: Vec<u8>,
+    gradient_atlas_bytes: Vec<u8>,
+}
+
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = (bits & 0x7C00) >> 10;
+    let mant = (bits & 0x03FF) as u32;
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 113u32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | (((exp as u32) + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+#[inline]
+fn pack_rgb9e5(r: f32, g: f32, b: f32) -> u32 {
+    const MAX_RGB9E5: f32 = 65408.0;
+    let rc = if r.is_finite() { r.clamp(0.0, MAX_RGB9E5) } else { 0.0 };
+    let gc = if g.is_finite() { g.clamp(0.0, MAX_RGB9E5) } else { 0.0 };
+    let bc = if b.is_finite() { b.clamp(0.0, MAX_RGB9E5) } else { 0.0 };
+    let max_c = rc.max(gc).max(bc);
+    if max_c < 1.0 / ((1u32 << 24) as f32) {
+        return 0;
+    }
+    let mut exp_shared = ((max_c.to_bits() >> 23) as i32) - 127 + 1 + 15;
+    exp_shared = exp_shared.clamp(0, 31);
+    let mut denom = 2.0f32.powi(exp_shared - 15 - 9);
+    let max_m = (max_c / denom + 0.5).floor() as i32;
+    if max_m == 512 {
+        denom *= 2.0;
+        exp_shared = (exp_shared + 1).min(31);
+    }
+    let rm = ((rc / denom + 0.5).floor() as u32).min(511);
+    let gm = ((gc / denom + 0.5).floor() as u32).min(511);
+    let bm = ((bc / denom + 0.5).floor() as u32).min(511);
+    rm | (gm << 9) | (bm << 18) | ((exp_shared as u32) << 27)
+}
+
+#[inline]
+fn decode_f16_rgb_pixel(src_f16: &[u8], px_idx: usize) -> [f32; 3] {
+    let off = px_idx * 8;
+    let r = f16_bits_to_f32(u16::from_le_bytes([src_f16[off], src_f16[off + 1]]));
+    let g = f16_bits_to_f32(u16::from_le_bytes([src_f16[off + 2], src_f16[off + 3]]));
+    let b = f16_bits_to_f32(u16::from_le_bytes([src_f16[off + 4], src_f16[off + 5]]));
+    [r, g, b]
+}
+
+fn write_gi_tiles_rgb9e5(
+    dst_bytes: &mut Vec<u8>,
+    total_layers: &mut u32,
+    base_layer: u32,
+    tile_offset: u32,
+    src_f16: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_tpr: u32,
+    used_tiles: u32,
+    downsample_6x6: bool,
+) {
+    if used_tiles == 0 || src_tpr == 0 {
+        return;
+    }
+    let (dst_tpr, dst_tpl, tile_stride) = if downsample_6x6 {
+        (VLM_NEIGHBOR_TPR, VLM_NEIGHBOR_TPL, 6u32)
+    } else {
+        (VLM_PRIMARY_TPR, VLM_PRIMARY_TPL, 10u32)
+    };
+    let needed_layers = base_layer + (tile_offset + used_tiles).div_ceil(dst_tpl).max(1);
+    let layer_px = (VLM_ARRAY_ATLAS_SIZE as usize) * (VLM_ARRAY_ATLAS_SIZE as usize);
+    if needed_layers > *total_layers {
+        *total_layers = needed_layers;
+        dst_bytes.resize((needed_layers as usize) * layer_px * 4, 0);
+    }
+
+    const BIN_RANGES: [(u32, u32); 6] = [(0, 1), (1, 3), (3, 5), (5, 7), (7, 9), (9, 10)];
+
+    for t in 0..used_tiles {
+        let sc = t % src_tpr;
+        let sr = t / src_tpr;
+        let sx0 = sc * 10;
+        let sy0 = sr * 10;
+        if sx0 + 10 > src_w || sy0 + 10 > src_h {
+            continue;
+        }
+
+        let global_idx = tile_offset + t;
+        let dl = base_layer + global_idx / dst_tpl;
+        let in_l = global_idx % dst_tpl;
+        let dc = in_l % dst_tpr;
+        let dr = in_l / dst_tpr;
+        let dx0 = dc * tile_stride;
+        let dy0 = dr * tile_stride;
+        let layer_off = (dl as usize) * layer_px * 4;
+
+        if downsample_6x6 {
+            for (dy, &(sy_s, sy_e)) in BIN_RANGES.iter().enumerate() {
+                for (dx, &(sx_s, sx_e)) in BIN_RANGES.iter().enumerate() {
+                    let mut sum = [0.0f32; 3];
+                    let mut cnt = 0.0f32;
+                    for sy in sy_s..sy_e {
+                        let row_base = ((sy0 + sy) * src_w + sx0) as usize;
+                        for sx in sx_s..sx_e {
+                            let c = decode_f16_rgb_pixel(src_f16, row_base + (sx as usize));
+                            sum[0] += c[0].max(0.0);
+                            sum[1] += c[1].max(0.0);
+                            sum[2] += c[2].max(0.0);
+                            cnt += 1.0;
+                        }
+                    }
+                    let inv = 1.0 / cnt;
+                    let packed = pack_rgb9e5(sum[0] * inv, sum[1] * inv, sum[2] * inv);
+                    let dst_px = ((dy0 + dy as u32) * VLM_ARRAY_ATLAS_SIZE + (dx0 + dx as u32)) as usize;
+                    let out_off = layer_off + dst_px * 4;
+                    dst_bytes[out_off..out_off + 4].copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+        } else {
+            for ly in 0..10u32 {
+                let src_row_base = ((sy0 + ly) * src_w + sx0) as usize;
+                let dst_row_base = ((dy0 + ly) * VLM_ARRAY_ATLAS_SIZE + dx0) as usize;
+                for lx in 0..10u32 {
+                    let c = decode_f16_rgb_pixel(src_f16, src_row_base + (lx as usize));
+                    let packed = pack_rgb9e5(c[0], c[1], c[2]);
+                    let out_off = layer_off + (dst_row_base + lx as usize) * 4;
+                    dst_bytes[out_off..out_off + 4].copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_shadow_tiles_r8(
+    dst_bytes: &mut Vec<u8>,
+    total_layers: &mut u32,
+    base_layer: u32,
+    tile_offset: u32,
+    src_r8: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_tpr: u32,
+    src_tpl: u32,
+    used_tiles: u32,
+    downsample_6x6: bool,
+) {
+    if used_tiles == 0 || src_tpr == 0 || src_tpl == 0 {
+        return;
+    }
+    let (dst_tpr, dst_tpl, tile_stride) = if downsample_6x6 {
+        (VLM_NEIGHBOR_TPR, VLM_NEIGHBOR_TPL, 6u32)
+    } else {
+        (VLM_PRIMARY_TPR, VLM_PRIMARY_TPL, 10u32)
+    };
+    let needed_layers = base_layer + (tile_offset + used_tiles).div_ceil(dst_tpl).max(1);
+    let layer_px = (VLM_ARRAY_ATLAS_SIZE as usize) * (VLM_ARRAY_ATLAS_SIZE as usize);
+    if needed_layers > *total_layers {
+        *total_layers = needed_layers;
+        dst_bytes.resize((needed_layers as usize) * layer_px, 255u8);
+    }
+
+    const BIN_RANGES: [(u32, u32); 6] = [(0, 1), (1, 3), (3, 5), (5, 7), (7, 9), (9, 10)];
+    let src_layer_bytes = (src_w as usize) * (src_h as usize);
+
+    for t in 0..used_tiles {
+        let sl = t / src_tpl;
+        let in_sl = t % src_tpl;
+        let sc = in_sl % src_tpr;
+        let sr = in_sl / src_tpr;
+        let sx0 = sc * 10;
+        let sy0 = sr * 10;
+        let src_layer_off = (sl as usize) * src_layer_bytes;
+        if sx0 + 10 > src_w || sy0 + 10 > src_h || src_layer_off + src_layer_bytes > src_r8.len() {
+            continue;
+        }
+
+        let global_idx = tile_offset + t;
+        let dl = base_layer + global_idx / dst_tpl;
+        let in_dl = global_idx % dst_tpl;
+        let dc = in_dl % dst_tpr;
+        let dr = in_dl / dst_tpr;
+        let dx0 = dc * tile_stride;
+        let dy0 = dr * tile_stride;
+        let dst_layer_off = (dl as usize) * layer_px;
+
+        if downsample_6x6 {
+            for (dy, &(sy_s, sy_e)) in BIN_RANGES.iter().enumerate() {
+                for (dx, &(sx_s, sx_e)) in BIN_RANGES.iter().enumerate() {
+                    let mut sum = 0u32;
+                    let mut cnt = 0u32;
+                    for sy in sy_s..sy_e {
+                        let row_base = src_layer_off + ((sy0 + sy) * src_w + sx0) as usize;
+                        for sx in sx_s..sx_e {
+                            sum += src_r8[row_base + (sx as usize)] as u32;
+                            cnt += 1;
+                        }
+                    }
+                    let avg = ((sum + (cnt >> 1)) / cnt) as u8;
+                    let d_off = dst_layer_off
+                        + ((dy0 + dy as u32) * VLM_ARRAY_ATLAS_SIZE + (dx0 + dx as u32)) as usize;
+                    dst_bytes[d_off] = avg;
+                }
+            }
+        } else {
+            for ly in 0..10u32 {
+                let s_off = src_layer_off + ((sy0 + ly) * src_w + sx0) as usize;
+                let d_off = dst_layer_off + ((dy0 + ly) * VLM_ARRAY_ATLAS_SIZE + dx0) as usize;
+                dst_bytes[d_off..d_off + 10].copy_from_slice(&src_r8[s_off..s_off + 10]);
+            }
+        }
+    }
+}
+
+fn parse_vlm_bytes(bytes: &[u8]) -> Result<ParsedVlmRaw, VirtualLightmapLoaderError> {
+    if bytes.len() < VLM_V1_HEADER_BYTES {
+        return Err(VirtualLightmapLoaderError::CorruptedData);
+    }
+    if &bytes[0..8] != VLM_FILE_MAGIC {
+        return Err(VirtualLightmapLoaderError::InvalidMagic);
+    }
+
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    };
+    let read_f32 = |off: usize| -> f32 {
+        f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    };
+
+    let version = read_u32(8);
+    if version != 1 && version != 2 && version != 3 {
+        return Err(VirtualLightmapLoaderError::UnsupportedVersion(version));
+    }
+    let header_bytes = if version >= 2 {
+        if bytes.len() < VLM_V2_HEADER_BYTES {
+            return Err(VirtualLightmapLoaderError::CorruptedData);
+        }
+        VLM_V2_HEADER_BYTES
+    } else {
+        VLM_V1_HEADER_BYTES
+    };
+
+    let _tile_size = read_u32(12);
+    let table_capacity = read_u32(16);
+    let used_tile_count = read_u32(20);
+    let search_count = read_u32(24);
+    let tiles_per_row = read_u32(28);
+    let atlas_width = read_u32(32);
+    let atlas_height = read_u32(36);
+    let level_count = read_u32(40);
+    let texel_size_min = read_f32(44);
+
+    if table_capacity == 0
+        || !table_capacity.is_power_of_two()
+        || atlas_width == 0
+        || atlas_height == 0
+    {
+        return Err(VirtualLightmapLoaderError::CorruptedData);
+    }
+
+    let (
+        shadow_table_capacity,
+        shadow_used_tile_count,
+        shadow_search_count,
+        shadow_tiles_per_row,
+        shadow_tiles_per_layer,
+        shadow_atlas_width,
+        shadow_atlas_height,
+        shadow_atlas_layers,
+        shadow_level_count,
+        shadow_texel_size_min,
+        sun_dir_to_light,
+        has_directional_gradient,
+    ) = if version >= 2 {
+        let s_cap = read_u32(48);
+        let s_used = read_u32(52);
+        let s_search = read_u32(56);
+        let s_tpr = read_u32(60);
+        let s_tpl = read_u32(64);
+        let s_w = read_u32(68);
+        let s_h = read_u32(72);
+        let s_layers = read_u32(76);
+        let s_levels = read_u32(80);
+        let s_texel = read_f32(84);
+        let sun_dir = Vec3::new(read_f32(88), read_f32(92), read_f32(96)).normalize_or(Vec3::Y);
+        let flags = if version >= 3 { read_u32(100) } else { 0 };
+        if s_used > 0
+            && (s_cap == 0
+                || !s_cap.is_power_of_two()
+                || s_w == 0
+                || s_h == 0
+                || s_layers == 0
+                || s_tpr == 0
+                || s_tpl == 0)
+        {
+            return Err(VirtualLightmapLoaderError::CorruptedData);
+        }
+        (
+            if s_used > 0 { s_cap } else { 0 },
+            s_used,
+            s_search,
+            s_tpr,
+            s_tpl,
+            s_w,
+            s_h,
+            s_layers,
+            s_levels,
+            s_texel,
+            sun_dir,
+            version >= 3 && (flags & VLM_FLAG_DIRECTIONAL_GRADIENT) != 0,
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, Vec3::Y, false)
+    };
+
+    let mut decoder = FrameDecoder::new(&bytes[header_bytes..]);
+    let total_table_len = (table_capacity as usize) + (shadow_table_capacity as usize);
+    let mut tile_table_vec = vec![[0u32; 2]; total_table_len];
+    decoder.read_exact(bytemuck::cast_slice_mut(
+        &mut tile_table_vec[..table_capacity as usize],
+    ))?;
+
+    let atlas_byte_len = (atlas_width as usize) * (atlas_height as usize) * 8;
+    let mut atlas_bytes = vec![0u8; atlas_byte_len];
+    decoder.read_exact(&mut atlas_bytes)?;
+
+    let shadow_atlas_bytes = if shadow_used_tile_count > 0 {
+        decoder.read_exact(bytemuck::cast_slice_mut(
+            &mut tile_table_vec[table_capacity as usize..],
+        ))?;
+        let sh_len = (shadow_atlas_width as usize)
+            * (shadow_atlas_height as usize)
+            * (shadow_atlas_layers as usize);
+        let mut sh_bytes = vec![0u8; sh_len];
+        decoder.read_exact(&mut sh_bytes)?;
+        sh_bytes
+    } else {
+        vec![255u8]
+    };
+
+    let gradient_atlas_bytes = if has_directional_gradient {
+        let grad_len = (atlas_width as usize) * (atlas_height as usize) * 4;
+        let mut g_bytes = vec![0u8; grad_len];
+        decoder.read_exact(&mut g_bytes)?;
+        g_bytes
+    } else {
+        vec![0xFFu8, 0xDF, 0xFD, 0xDF]
+    };
+
+    Ok(ParsedVlmRaw {
+        texel_size_min,
+        level_count,
+        table_capacity,
+        used_tile_count,
+        search_count,
+        tiles_per_row,
+        atlas_width,
+        atlas_height,
+        shadow_texel_size_min,
+        shadow_level_count,
+        shadow_table_capacity,
+        shadow_used_tile_count,
+        shadow_search_count,
+        shadow_tiles_per_row,
+        shadow_tiles_per_layer,
+        shadow_atlas_width,
+        shadow_atlas_height,
+        shadow_atlas_layers,
+        sun_dir_to_light,
+        has_directional_gradient,
+        tile_table: tile_table_vec,
+        atlas_bytes,
+        shadow_atlas_bytes,
+        gradient_atlas_bytes,
+    })
+}
+
+fn default_vlm_sampler() -> ImageSamplerDescriptor {
+    let mut sampler_desc = ImageSamplerDescriptor::linear();
+    sampler_desc.set_address_mode(ImageAddressMode::ClampToEdge);
+    sampler_desc.set_filter(ImageFilterMode::Linear);
+    sampler_desc.anisotropy_clamp = 1;
+    sampler_desc
+}
+
 impl AssetLoader for VirtualLightmapLoader {
     type Asset = VirtualLightmapAsset;
     type Settings = ();
@@ -91,167 +525,74 @@ impl AssetLoader for VirtualLightmapLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        if bytes.len() < VLM_V1_HEADER_BYTES {
-            return Err(VirtualLightmapLoaderError::CorruptedData);
-        }
-        if &bytes[0..8] != VLM_FILE_MAGIC {
-            return Err(VirtualLightmapLoaderError::InvalidMagic);
-        }
+        let raw = parse_vlm_bytes(&bytes)?;
+        drop(bytes);
 
-        let read_u32 = |off: usize| -> u32 {
-            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
-        };
-        let read_f32 = |off: usize| -> f32 {
-            f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
-        };
+        let sampler_desc = default_vlm_sampler();
+        let has_shadow = raw.shadow_used_tile_count > 0;
+        let use_packed_gi = has_shadow && !raw.has_directional_gradient;
 
-        let version = read_u32(8);
-        if version != 1 && version != 2 && version != 3 {
-            return Err(VirtualLightmapLoaderError::UnsupportedVersion(version));
-        }
-        let header_bytes = if version >= 2 {
-            if bytes.len() < VLM_V2_HEADER_BYTES {
-                return Err(VirtualLightmapLoaderError::CorruptedData);
-            }
-            VLM_V2_HEADER_BYTES
-        } else {
-            VLM_V1_HEADER_BYTES
-        };
-
-        let _tile_size = read_u32(12);
-        let table_capacity = read_u32(16);
-        let used_tile_count = read_u32(20);
-        let search_count = read_u32(24);
-        let tiles_per_row = read_u32(28);
-        let atlas_width = read_u32(32);
-        let atlas_height = read_u32(36);
-        let level_count = read_u32(40);
-        let texel_size_min = read_f32(44);
-
-        if table_capacity == 0
-            || !table_capacity.is_power_of_two()
-            || atlas_width == 0
-            || atlas_height == 0
-        {
-            return Err(VirtualLightmapLoaderError::CorruptedData);
-        }
-
-        let (
-            shadow_table_capacity,
-            shadow_used_tile_count,
-            shadow_search_count,
-            shadow_tiles_per_row,
-            shadow_tiles_per_layer,
-            shadow_atlas_width,
-            shadow_atlas_height,
-            shadow_atlas_layers,
-            shadow_level_count,
-            shadow_texel_size_min,
-            sun_dir_to_light,
-            has_directional_gradient,
-        ) = if version >= 2 {
-            let s_cap = read_u32(48);
-            let s_used = read_u32(52);
-            let s_search = read_u32(56);
-            let s_tpr = read_u32(60);
-            let s_tpl = read_u32(64);
-            let s_w = read_u32(68);
-            let s_h = read_u32(72);
-            let s_layers = read_u32(76);
-            let s_levels = read_u32(80);
-            let s_texel = read_f32(84);
-            let sun_dir = Vec3::new(read_f32(88), read_f32(92), read_f32(96)).normalize_or(Vec3::Y);
-            let flags = if version >= 3 { read_u32(100) } else { 0 };
-            if s_used > 0
-                && (s_cap == 0
-                    || !s_cap.is_power_of_two()
-                    || s_w == 0
-                    || s_h == 0
-                    || s_layers == 0
-                    || s_tpr == 0
-                    || s_tpl == 0)
-            {
-                return Err(VirtualLightmapLoaderError::CorruptedData);
-            }
+        let (mut atlas_img, atlas_w, atlas_h, gi_tpr, gi_tpl) = if use_packed_gi {
+            let mut packed_bytes = Vec::new();
+            let mut layers = 0u32;
+            write_gi_tiles_rgb9e5(
+                &mut packed_bytes,
+                &mut layers,
+                0,
+                0,
+                &raw.atlas_bytes,
+                raw.atlas_width,
+                raw.atlas_height,
+                raw.tiles_per_row,
+                raw.used_tile_count,
+                false,
+            );
+            let img = Image::new(
+                Extent3d {
+                    width: VLM_ARRAY_ATLAS_SIZE,
+                    height: VLM_ARRAY_ATLAS_SIZE,
+                    depth_or_array_layers: layers.max(1),
+                },
+                TextureDimension::D2,
+                packed_bytes,
+                TextureFormat::Rgb9e5Ufloat,
+                RenderAssetUsages::RENDER_WORLD,
+            );
             (
-                if s_used > 0 { s_cap } else { 0 },
-                s_used,
-                s_search,
-                s_tpr,
-                s_tpl,
-                s_w,
-                s_h,
-                s_layers,
-                s_levels,
-                s_texel,
-                sun_dir,
-                version >= 3 && (flags & VLM_FLAG_DIRECTIONAL_GRADIENT) != 0,
+                img,
+                VLM_ARRAY_ATLAS_SIZE,
+                VLM_ARRAY_ATLAS_SIZE,
+                VLM_PRIMARY_TPR,
+                VLM_PRIMARY_TPL,
             )
         } else {
-            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, Vec3::Y, false)
+            let img = Image::new(
+                Extent3d {
+                    width: raw.atlas_width,
+                    height: raw.atlas_height,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                raw.atlas_bytes,
+                TextureFormat::Rgba16Float,
+                RenderAssetUsages::RENDER_WORLD,
+            );
+            (img, raw.atlas_width, raw.atlas_height, raw.tiles_per_row, u32::MAX / 2)
         };
-
-        let mut decoder = FrameDecoder::new(&bytes[header_bytes..]);
-        let total_table_len = (table_capacity as usize) + (shadow_table_capacity as usize);
-        let mut tile_table_vec = vec![[0u32; 2]; total_table_len];
-        decoder.read_exact(bytemuck::cast_slice_mut(
-            &mut tile_table_vec[..table_capacity as usize],
-        ))?;
-
-        let atlas_byte_len = (atlas_width as usize) * (atlas_height as usize) * 8;
-        let mut atlas_bytes = vec![0u8; atlas_byte_len];
-        decoder.read_exact(&mut atlas_bytes)?;
-
-        let shadow_atlas_bytes = if shadow_used_tile_count > 0 {
-            decoder.read_exact(bytemuck::cast_slice_mut(
-                &mut tile_table_vec[table_capacity as usize..],
-            ))?;
-            let sh_len = (shadow_atlas_width as usize)
-                * (shadow_atlas_height as usize)
-                * (shadow_atlas_layers as usize);
-            let mut sh_bytes = vec![0u8; sh_len];
-            decoder.read_exact(&mut sh_bytes)?;
-            sh_bytes
-        } else {
-            vec![255u8]
-        };
-
-        let gradient_atlas_bytes = if has_directional_gradient {
-            let grad_len = (atlas_width as usize) * (atlas_height as usize) * 4;
-            let mut g_bytes = vec![0u8; grad_len];
-            decoder.read_exact(&mut g_bytes)?;
-            g_bytes
-        } else {
-            vec![0xFFu8, 0xDF, 0xFD, 0xDF]
-        };
-
-        // 显式使用 ClampToEdge + Linear 硬件双线性采样（配合 10x10 物理砖块 1px 邻居边框实现单次无缝采样）
-        let mut sampler_desc = ImageSamplerDescriptor::linear();
-        sampler_desc.set_address_mode(ImageAddressMode::ClampToEdge);
-        sampler_desc.set_filter(ImageFilterMode::Linear);
-        sampler_desc.anisotropy_clamp = 1;
-
-        let mut atlas_img = Image::new(
-            Extent3d {
-                width: atlas_width,
-                height: atlas_height,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            atlas_bytes,
-            TextureFormat::Rgba16Float,
-            RenderAssetUsages::RENDER_WORLD,
-        );
+        atlas_img.texture_view_descriptor = Some(TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         atlas_img.sampler = ImageSampler::Descriptor(sampler_desc.clone());
 
         let mut shadow_img = Image::new(
             Extent3d {
-                width: shadow_atlas_width.max(1),
-                height: shadow_atlas_height.max(1),
-                depth_or_array_layers: shadow_atlas_layers.max(1),
+                width: raw.shadow_atlas_width.max(1),
+                height: raw.shadow_atlas_height.max(1),
+                depth_or_array_layers: raw.shadow_atlas_layers.max(1),
             },
             TextureDimension::D2,
-            shadow_atlas_bytes,
+            raw.shadow_atlas_bytes,
             TextureFormat::R8Unorm,
             RenderAssetUsages::RENDER_WORLD,
         );
@@ -263,39 +604,78 @@ impl AssetLoader for VirtualLightmapLoader {
 
         let mut gradient_img = Image::new(
             Extent3d {
-                width: if has_directional_gradient { atlas_width } else { 1 },
-                height: if has_directional_gradient { atlas_height } else { 1 },
+                width: if raw.has_directional_gradient {
+                    raw.atlas_width
+                } else {
+                    1
+                },
+                height: if raw.has_directional_gradient {
+                    raw.atlas_height
+                } else {
+                    1
+                },
                 depth_or_array_layers: 1,
             },
             TextureDimension::D2,
-            gradient_atlas_bytes,
+            raw.gradient_atlas_bytes,
             TextureFormat::Rgb10a2Unorm,
             RenderAssetUsages::RENDER_WORLD,
         );
         gradient_img.sampler = ImageSampler::Descriptor(sampler_desc);
 
+        let mut zones = [GpuVirtualLightmapZone::default(); 4];
+        zones[0] = GpuVirtualLightmapZone {
+            gi_table: UVec4::new(
+                0,
+                raw.table_capacity.saturating_sub(1),
+                raw.search_count.clamp(1, 256),
+                0,
+            ),
+            gi_atlas: UVec4::new(gi_tpr.max(1), gi_tpl.max(1), 10 | (8 << 16), 0),
+            shd_table: if has_shadow {
+                UVec4::new(
+                    raw.table_capacity,
+                    raw.shadow_table_capacity.saturating_sub(1),
+                    raw.shadow_search_count.clamp(1, 256),
+                    0,
+                )
+            } else {
+                UVec4::ZERO
+            },
+            shd_atlas: UVec4::new(
+                raw.shadow_tiles_per_row.max(1),
+                raw.shadow_tiles_per_layer.max(1),
+                10 | (8 << 16),
+                0,
+            ),
+            bounds_xz: Vec4::ZERO,
+        };
+
         Ok(VirtualLightmapAsset {
-            texel_size_min,
-            level_count,
-            table_capacity,
-            used_tile_count,
-            search_count,
-            tiles_per_row,
-            atlas_width,
-            atlas_height,
-            shadow_texel_size_min,
-            shadow_level_count,
-            shadow_table_capacity,
-            shadow_used_tile_count,
-            shadow_search_count,
-            shadow_tiles_per_row,
-            shadow_tiles_per_layer,
-            shadow_atlas_width,
-            shadow_atlas_height,
-            shadow_atlas_layers,
-            sun_dir_to_light,
-            has_directional_gradient,
-            tile_table: tile_table_vec.into(),
+            texel_size_min: raw.texel_size_min,
+            level_count: raw.level_count,
+            table_capacity: raw.table_capacity,
+            used_tile_count: raw.used_tile_count,
+            search_count: raw.search_count,
+            tiles_per_row: gi_tpr,
+            atlas_width: atlas_w,
+            atlas_height: atlas_h,
+            shadow_texel_size_min: raw.shadow_texel_size_min,
+            shadow_level_count: raw.shadow_level_count,
+            shadow_table_capacity: raw.shadow_table_capacity,
+            shadow_used_tile_count: raw.shadow_used_tile_count,
+            shadow_search_count: raw.shadow_search_count,
+            shadow_tiles_per_row: raw.shadow_tiles_per_row,
+            shadow_tiles_per_layer: raw.shadow_tiles_per_layer,
+            shadow_atlas_width: raw.shadow_atlas_width,
+            shadow_atlas_height: raw.shadow_atlas_height,
+            shadow_atlas_layers: raw.shadow_atlas_layers,
+            sun_dir_to_light: raw.sun_dir_to_light,
+            has_directional_gradient: raw.has_directional_gradient,
+            zone_grid: Vec4::new(0.0, 0.0, 1.0, 0.0),
+            primary_bounds_xz: Vec4::ZERO,
+            zones,
+            tile_table: raw.tile_table.into(),
             pending_atlas_image: Arc::new(Mutex::new(Some(atlas_img))),
             pending_shadow_atlas_image: Arc::new(Mutex::new(Some(shadow_img))),
             pending_gradient_atlas_image: Arc::new(Mutex::new(Some(gradient_img))),
@@ -330,6 +710,7 @@ pub struct ResolvedLightingZone {
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub vlm_asset_path: String,
+    pub vlm_disk_path: PathBuf,
     pub irradiance_asset_path: Option<String>,
     pub irradiance_bounds_min: Option<Vec3>,
     pub irradiance_bounds_max: Option<Vec3>,
@@ -407,12 +788,27 @@ enum VlmUploadStage {
     },
 }
 
+type WindowKey = (usize, [Option<usize>; 4]);
+
+#[derive(Clone)]
+struct WindowZoneInput {
+    id: String,
+    disk_path: PathBuf,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+}
+
 #[derive(Resource, Default)]
 struct VlmRuntime {
     handle: Option<Handle<VirtualLightmapAsset>>,
     pending_handle: Option<Handle<VirtualLightmapAsset>>,
     pending_zone_id: Option<String>,
     active_zone_idx: Option<usize>,
+    active_quadrant: Option<(u8, u8)>,
+    active_window_key: Option<WindowKey>,
+    building_window_key: Option<WindowKey>,
+    building_label: Option<String>,
+    pending_build_rx: Option<Mutex<Receiver<Result<VirtualLightmapAsset, String>>>>,
     spawned_probe_zones: HashMap<usize, Entity>,
     upload_stage: VlmUploadStage,
     applied: bool,
@@ -471,6 +867,293 @@ fn zone_xz_distance(cam: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
     (dx * dx + dz * dz).sqrt()
 }
 
+fn zone_contains_xz(z: &ResolvedLightingZone, x: f32, z_coord: f32) -> bool {
+    const EPS: f32 = 0.25;
+    x >= z.bounds_min.x - EPS
+        && x <= z.bounds_max.x + EPS
+        && z_coord >= z.bounds_min.z - EPS
+        && z_coord <= z.bounds_max.z + EPS
+}
+
+fn find_zone_at_xz(zones: &[ResolvedLightingZone], x: f32, z_coord: f32) -> Option<usize> {
+    zones
+        .iter()
+        .enumerate()
+        .find(|(_, z)| zone_contains_xz(z, x, z_coord))
+        .map(|(i, _)| i)
+}
+
+fn build_merged_vlm_window(
+    primary_slot: usize,
+    slot_specs: [Option<WindowZoneInput>; 4],
+    split_x: f32,
+    split_z: f32,
+    primary_bounds_xz: Vec4,
+) -> Result<VirtualLightmapAsset, String> {
+    let mut merged_table: Vec<[u32; 2]> = Vec::new();
+    let mut gi_bytes: Vec<u8> = Vec::new();
+    let mut shd_bytes: Vec<u8> = Vec::new();
+    let mut gpu_zones = [GpuVirtualLightmapZone::default(); 4];
+
+    let mut total_gi_tiles = 0u32;
+    let mut total_shd_tiles = 0u32;
+    let mut total_gi_layers = 0u32;
+    let mut total_shd_layers = 0u32;
+    let mut ref_texel = 0.085f32;
+    let mut ref_levels = 2u32;
+    let mut ref_shd_texel = 0.067f32;
+    let mut ref_shd_levels = 1u32;
+    let mut ref_sun = Vec3::Y;
+
+    // 先处理中心主区以确保全局参数优先取自中心区
+    let mut order = [0usize; 4];
+    order[0] = primary_slot;
+    let mut oi = 1usize;
+    for s in 0..4 {
+        if s != primary_slot {
+            order[oi] = s;
+            oi += 1;
+        }
+    }
+
+    let mut neighbor_gi_base_layer = 0u32;
+    let mut neighbor_gi_cursor = 0u32;
+    let mut neighbor_shd_base_layer = 0u32;
+    let mut neighbor_shd_cursor = 0u32;
+
+    for &slot in &order {
+        let Some(ref spec) = slot_specs[slot] else {
+            continue;
+        };
+        let file_bytes = std::fs::read(&spec.disk_path)
+            .map_err(|e| format!("读取分区 '{}' ({}) 失败: {e}", spec.id, spec.disk_path.display()))?;
+        let raw = parse_vlm_bytes(&file_bytes)
+            .map_err(|e| format!("解析分区 '{}' 失败: {e}", spec.id))?;
+        drop(file_bytes);
+
+        if slot == primary_slot {
+            ref_texel = raw.texel_size_min;
+            ref_levels = raw.level_count;
+            ref_shd_texel = raw.shadow_texel_size_min;
+            ref_shd_levels = raw.shadow_level_count;
+            ref_sun = raw.sun_dir_to_light;
+        }
+
+        let is_primary = slot == primary_slot;
+        let gi_off = merged_table.len() as u32;
+        merged_table.extend_from_slice(&raw.tile_table[..raw.table_capacity as usize]);
+
+        let (gi_layer_off, gi_tile_off) = if is_primary {
+            write_gi_tiles_rgb9e5(
+                &mut gi_bytes,
+                &mut total_gi_layers,
+                0,
+                0,
+                &raw.atlas_bytes,
+                raw.atlas_width,
+                raw.atlas_height,
+                raw.tiles_per_row,
+                raw.used_tile_count,
+                false,
+            );
+            neighbor_gi_base_layer = total_gi_layers;
+            (0, 0)
+        } else {
+            let off = neighbor_gi_cursor;
+            write_gi_tiles_rgb9e5(
+                &mut gi_bytes,
+                &mut total_gi_layers,
+                neighbor_gi_base_layer,
+                off,
+                &raw.atlas_bytes,
+                raw.atlas_width,
+                raw.atlas_height,
+                raw.tiles_per_row,
+                raw.used_tile_count,
+                true,
+            );
+            neighbor_gi_cursor = neighbor_gi_cursor.saturating_add(raw.used_tile_count);
+            (neighbor_gi_base_layer, off)
+        };
+        total_gi_tiles = total_gi_tiles.saturating_add(raw.used_tile_count);
+
+        let (shd_table, shd_atlas) = if raw.shadow_used_tile_count > 0 {
+            let so = merged_table.len() as u32;
+            merged_table.extend_from_slice(&raw.tile_table[raw.table_capacity as usize..]);
+            let (sl_off, st_off, shd_atlas_vec) = if is_primary {
+                write_shadow_tiles_r8(
+                    &mut shd_bytes,
+                    &mut total_shd_layers,
+                    0,
+                    0,
+                    &raw.shadow_atlas_bytes,
+                    raw.shadow_atlas_width,
+                    raw.shadow_atlas_height,
+                    raw.shadow_tiles_per_row,
+                    raw.shadow_tiles_per_layer,
+                    raw.shadow_used_tile_count,
+                    false,
+                );
+                neighbor_shd_base_layer = total_shd_layers;
+                (0, 0, UVec4::new(VLM_PRIMARY_TPR, VLM_PRIMARY_TPL, 10 | (8 << 16), 0))
+            } else {
+                let off = neighbor_shd_cursor;
+                write_shadow_tiles_r8(
+                    &mut shd_bytes,
+                    &mut total_shd_layers,
+                    neighbor_shd_base_layer,
+                    off,
+                    &raw.shadow_atlas_bytes,
+                    raw.shadow_atlas_width,
+                    raw.shadow_atlas_height,
+                    raw.shadow_tiles_per_row,
+                    raw.shadow_tiles_per_layer,
+                    raw.shadow_used_tile_count,
+                    true,
+                );
+                neighbor_shd_cursor = neighbor_shd_cursor.saturating_add(raw.shadow_used_tile_count);
+                (
+                    neighbor_shd_base_layer,
+                    off,
+                    UVec4::new(VLM_NEIGHBOR_TPR, VLM_NEIGHBOR_TPL, 6 | (4 << 16), off),
+                )
+            };
+            let _ = st_off;
+            total_shd_tiles = total_shd_tiles.saturating_add(raw.shadow_used_tile_count);
+            (
+                UVec4::new(
+                    so,
+                    raw.shadow_table_capacity.saturating_sub(1),
+                    raw.shadow_search_count.clamp(1, 256),
+                    sl_off,
+                ),
+                shd_atlas_vec,
+            )
+        } else {
+            (UVec4::ZERO, UVec4::ZERO)
+        };
+
+        gpu_zones[slot] = GpuVirtualLightmapZone {
+            gi_table: UVec4::new(
+                gi_off,
+                raw.table_capacity.saturating_sub(1),
+                raw.search_count.clamp(1, 256),
+                gi_layer_off,
+            ),
+            gi_atlas: if is_primary {
+                UVec4::new(VLM_PRIMARY_TPR, VLM_PRIMARY_TPL, 10 | (8 << 16), gi_tile_off)
+            } else {
+                UVec4::new(VLM_NEIGHBOR_TPR, VLM_NEIGHBOR_TPL, 6 | (4 << 16), gi_tile_off)
+            },
+            shd_table,
+            shd_atlas,
+            bounds_xz: Vec4::new(
+                spec.bounds_min.x,
+                spec.bounds_min.z,
+                spec.bounds_max.x,
+                spec.bounds_max.z,
+            ),
+        };
+    }
+
+    if total_gi_layers == 0 || gi_bytes.is_empty() {
+        return Err("2x2 VLM 窗口未包含有效 GI 砖块".to_string());
+    }
+    if total_shd_layers == 0 || shd_bytes.is_empty() {
+        total_shd_layers = 1;
+        shd_bytes.resize(
+            (VLM_ARRAY_ATLAS_SIZE as usize) * (VLM_ARRAY_ATLAS_SIZE as usize),
+            255u8,
+        );
+    }
+
+    let sampler_desc = default_vlm_sampler();
+    let mut atlas_img = Image::new(
+        Extent3d {
+            width: VLM_ARRAY_ATLAS_SIZE,
+            height: VLM_ARRAY_ATLAS_SIZE,
+            depth_or_array_layers: total_gi_layers,
+        },
+        TextureDimension::D2,
+        gi_bytes,
+        TextureFormat::Rgb9e5Ufloat,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    atlas_img.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    atlas_img.sampler = ImageSampler::Descriptor(sampler_desc.clone());
+
+    let mut shadow_img = Image::new(
+        Extent3d {
+            width: VLM_ARRAY_ATLAS_SIZE,
+            height: VLM_ARRAY_ATLAS_SIZE,
+            depth_or_array_layers: total_shd_layers,
+        },
+        TextureDimension::D2,
+        shd_bytes,
+        TextureFormat::R8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    shadow_img.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    shadow_img.sampler = ImageSampler::Descriptor(sampler_desc.clone());
+
+    let mut gradient_img = Image::new(
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        vec![0xFFu8, 0xDF, 0xFD, 0xDF],
+        TextureFormat::Rgb10a2Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    gradient_img.sampler = ImageSampler::Descriptor(sampler_desc);
+
+    let zone_slots_present = gpu_zones.iter().filter(|z| z.gi_table.z > 0).count().max(1);
+    Ok(VirtualLightmapAsset {
+        texel_size_min: ref_texel,
+        level_count: ref_levels,
+        table_capacity: gpu_zones[primary_slot].gi_table.y.saturating_add(1),
+        used_tile_count: total_gi_tiles,
+        search_count: gpu_zones[primary_slot].gi_table.z,
+        tiles_per_row: VLM_PRIMARY_TPR,
+        atlas_width: VLM_ARRAY_ATLAS_SIZE,
+        atlas_height: VLM_ARRAY_ATLAS_SIZE,
+        shadow_texel_size_min: ref_shd_texel,
+        shadow_level_count: ref_shd_levels,
+        shadow_table_capacity: if total_shd_tiles > 0 {
+            gpu_zones[primary_slot].shd_table.y.saturating_add(1)
+        } else {
+            0
+        },
+        shadow_used_tile_count: total_shd_tiles,
+        shadow_search_count: gpu_zones[primary_slot].shd_table.z,
+        shadow_tiles_per_row: VLM_PRIMARY_TPR,
+        shadow_tiles_per_layer: VLM_PRIMARY_TPL,
+        shadow_atlas_width: VLM_ARRAY_ATLAS_SIZE,
+        shadow_atlas_height: VLM_ARRAY_ATLAS_SIZE,
+        shadow_atlas_layers: total_shd_layers,
+        sun_dir_to_light: ref_sun,
+        has_directional_gradient: false,
+        zone_grid: Vec4::new(split_x, split_z, zone_slots_present.max(2) as f32, 4.0),
+        primary_bounds_xz,
+        zones: gpu_zones,
+        tile_table: merged_table.into(),
+        pending_atlas_image: Arc::new(Mutex::new(Some(atlas_img))),
+        pending_shadow_atlas_image: Arc::new(Mutex::new(Some(shadow_img))),
+        pending_gradient_atlas_image: Arc::new(Mutex::new(Some(gradient_img))),
+        atlas_image: Arc::new(Mutex::new(None)),
+        shadow_atlas_image: Arc::new(Mutex::new(None)),
+        gradient_atlas_image: Arc::new(Mutex::new(None)),
+    })
+}
+
 fn update_zone_lighting(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
@@ -501,7 +1184,7 @@ fn update_zone_lighting(
         target_idx = Some(cur_idx);
     }
 
-    let chosen_idx = target_idx.unwrap_or_else(|| {
+    let primary_idx = target_idx.unwrap_or_else(|| {
         config
             .zones
             .iter()
@@ -514,83 +1197,180 @@ fn update_zone_lighting(
             .unwrap_or(0)
     });
 
-    if Some(chosen_idx) == runtime.active_zone_idx {
+    let pzone = &config.zones[primary_idx];
+    let pcx = (pzone.bounds_min.x + pzone.bounds_max.x) * 0.5;
+    let pcz = (pzone.bounds_min.z + pzone.bounds_max.z) * 0.5;
+    let zw = (pzone.bounds_max.x - pzone.bounds_min.x).max(4.0);
+    let zd = (pzone.bounds_max.z - pzone.bounds_min.z).max(4.0);
+
+    const QUAD_HYSTERESIS_M: f32 = 2.5;
+    let (qx, qz) = if runtime.active_zone_idx == Some(primary_idx)
+        && let Some((old_qx, old_qz)) = runtime.active_quadrant
+    {
+        let next_qx = if old_qx == 0 {
+            if cam_pos.x > pcx + QUAD_HYSTERESIS_M { 1 } else { 0 }
+        } else if cam_pos.x < pcx - QUAD_HYSTERESIS_M {
+            0
+        } else {
+            1
+        };
+        let next_qz = if old_qz == 0 {
+            if cam_pos.z > pcz + QUAD_HYSTERESIS_M { 1 } else { 0 }
+        } else if cam_pos.z < pcz - QUAD_HYSTERESIS_M {
+            0
+        } else {
+            1
+        };
+        (next_qx, next_qz)
+    } else {
+        (
+            if cam_pos.x >= pcx { 1u8 } else { 0u8 },
+            if cam_pos.z >= pcz { 1u8 } else { 0u8 },
+        )
+    };
+    runtime.active_quadrant = Some((qx, qz));
+
+    // primary 占象限 (px_in_win, pz_in_win) 使得窗口中心对齐 split 十字线
+    let (px_in_win, split_x) = if qx == 1 {
+        (0usize, pzone.bounds_max.x)
+    } else {
+        (1usize, pzone.bounds_min.x)
+    };
+    let (pz_in_win, split_z) = if qz == 1 {
+        (0usize, pzone.bounds_max.z)
+    } else {
+        (1usize, pzone.bounds_min.z)
+    };
+    let primary_slot = px_in_win + pz_in_win * 2;
+
+    let mut slots: [Option<usize>; 4] = [None; 4];
+    for sz in 0..2usize {
+        for sx in 0..2usize {
+            let slot = sx + sz * 2;
+            if slot == primary_slot {
+                slots[slot] = Some(primary_idx);
+            } else {
+                let sample_x = split_x + if sx == 0 { -zw * 0.5 } else { zw * 0.5 };
+                let sample_z = split_z + if sz == 0 { -zd * 0.5 } else { zd * 0.5 };
+                slots[slot] = find_zone_at_xz(&config.zones, sample_x, sample_z);
+            }
+        }
+    }
+
+    let window_key: WindowKey = (primary_idx, slots);
+    if Some(primary_idx) != runtime.active_zone_idx {
+        runtime.active_zone_idx = Some(primary_idx);
+        // 保留激活 Zone 与最近最多 4 个邻区（共 <= 5 个）IrradianceVolume 以平滑混合动态角色光照
+        let mut ranked: Vec<(usize, f32)> = config
+            .zones
+            .iter()
+            .enumerate()
+            .filter(|(_, z)| {
+                z.irradiance_asset_path.is_some()
+                    && z.irradiance_bounds_min.is_some()
+                    && z.irradiance_bounds_max.is_some()
+            })
+            .map(|(i, z)| {
+                let d = if i == primary_idx {
+                    -1.0
+                } else {
+                    zone_xz_distance(cam_pos, z.bounds_min, z.bounds_max)
+                };
+                (i, d)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        ranked.truncate(5);
+
+        let keep_indices: Vec<usize> = ranked.iter().map(|(i, _)| *i).collect();
+        runtime.spawned_probe_zones.retain(|idx, entity| {
+            if keep_indices.contains(idx) {
+                true
+            } else {
+                commands.entity(*entity).despawn();
+                false
+            }
+        });
+
+        let irr_intensity = if irradiance_config.enabled {
+            irradiance_config.intensity
+        } else {
+            0.0
+        };
+        for idx in keep_indices {
+            if runtime.spawned_probe_zones.contains_key(&idx) {
+                continue;
+            }
+            let z = &config.zones[idx];
+            let (Some(path), Some(bmin), Some(bmax)) = (
+                z.irradiance_asset_path.as_ref(),
+                z.irradiance_bounds_min,
+                z.irradiance_bounds_max,
+            ) else {
+                continue;
+            };
+            let tf = Transform::from_translation((bmin + bmax) * 0.5)
+                .with_scale((bmax - bmin).max(Vec3::splat(0.1)));
+            let entity = commands
+                .spawn((
+                    Name::new(format!("ZoneProbe:{}", z.id)),
+                    tf,
+                    LightProbe::default(),
+                    IrradianceVolume {
+                        voxels: asset_server.load(path),
+                        intensity: irr_intensity,
+                        affects_lightmapped_meshes: false,
+                    },
+                ))
+                .id();
+            runtime.spawned_probe_zones.insert(idx, entity);
+        }
+    }
+
+    if Some(window_key) == runtime.active_window_key || Some(window_key) == runtime.building_window_key {
         return;
     }
 
-    let zone = &config.zones[chosen_idx];
-    info!("切换光照分区 Zone -> '{}' ({})", zone.id, zone.vlm_asset_path);
-    runtime.active_zone_idx = Some(chosen_idx);
-    runtime.pending_handle = Some(asset_server.load(&zone.vlm_asset_path));
-    runtime.pending_zone_id = Some(zone.id.clone());
-    runtime.upload_stage = VlmUploadStage::Idle;
-    runtime.applied = false;
+    let loaded_cnt = slots.iter().filter(|s| s.is_some()).count();
+    let label = format!("{} [2x2:{}z]", pzone.id, loaded_cnt);
+    info!(
+        "后台构建 2x2 VLM 滑窗 -> '{}' (split=({:.1}, {:.1}), zones={:?})",
+        label, split_x, split_z, slots
+    );
 
-    // 保留激活 Zone 与最近最多 4 个邻区（共 <= 5 个）IrradianceVolume 以平滑混合动态角色光照
-    let mut ranked: Vec<(usize, f32)> = config
-        .zones
-        .iter()
-        .enumerate()
-        .filter(|(_, z)| {
-            z.irradiance_asset_path.is_some()
-                && z.irradiance_bounds_min.is_some()
-                && z.irradiance_bounds_max.is_some()
+    let slot_specs: [Option<WindowZoneInput>; 4] = std::array::from_fn(|s| {
+        slots[s].map(|zi| {
+            let z = &config.zones[zi];
+            WindowZoneInput {
+                id: z.id.clone(),
+                disk_path: z.vlm_disk_path.clone(),
+                bounds_min: z.bounds_min,
+                bounds_max: z.bounds_max,
+            }
         })
-        .map(|(i, z)| {
-            let d = if i == chosen_idx {
-                -1.0
-            } else {
-                zone_xz_distance(cam_pos, z.bounds_min, z.bounds_max)
-            };
-            (i, d)
-        })
-        .collect();
-    ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
-    ranked.truncate(5);
-
-    let keep_indices: Vec<usize> = ranked.iter().map(|(i, _)| *i).collect();
-    runtime.spawned_probe_zones.retain(|idx, entity| {
-        if keep_indices.contains(idx) {
-            true
-        } else {
-            commands.entity(*entity).despawn();
-            false
-        }
     });
+    let primary_bounds_xz = Vec4::new(
+        pzone.bounds_min.x,
+        pzone.bounds_min.z,
+        pzone.bounds_max.x,
+        pzone.bounds_max.z,
+    );
 
-    let irr_intensity = if irradiance_config.enabled {
-        irradiance_config.intensity
-    } else {
-        0.0
-    };
-    for idx in keep_indices {
-        if runtime.spawned_probe_zones.contains_key(&idx) {
-            continue;
-        }
-        let z = &config.zones[idx];
-        let (Some(path), Some(bmin), Some(bmax)) = (
-            z.irradiance_asset_path.as_ref(),
-            z.irradiance_bounds_min,
-            z.irradiance_bounds_max,
-        ) else {
-            continue;
-        };
-        let tf = Transform::from_translation((bmin + bmax) * 0.5)
-            .with_scale((bmax - bmin).max(Vec3::splat(0.1)));
-        let entity = commands
-            .spawn((
-                Name::new(format!("ZoneProbe:{}", z.id)),
-                tf,
-                LightProbe::default(),
-                IrradianceVolume {
-                    voxels: asset_server.load(path),
-                    intensity: irr_intensity,
-                    affects_lightmapped_meshes: false,
-                },
-            ))
-            .id();
-        runtime.spawned_probe_zones.insert(idx, entity);
-    }
+    let (tx, rx) = mpsc::channel();
+    runtime.pending_build_rx = Some(Mutex::new(rx));
+    runtime.building_window_key = Some(window_key);
+    runtime.building_label = Some(label);
+    AsyncComputeTaskPool::get()
+        .spawn(async move {
+            let _ = tx.send(build_merged_vlm_window(
+                primary_slot,
+                slot_specs,
+                split_x,
+                split_z,
+                primary_bounds_xz,
+            ));
+        })
+        .detach();
 }
 
 fn activate_vlm_when_ready(
@@ -598,9 +1378,47 @@ fn activate_vlm_when_ready(
     config: Res<VlmConfig>,
     mut runtime: ResMut<VlmRuntime>,
     mut status: ResMut<VlmStatus>,
-    vlm_assets: Res<Assets<VirtualLightmapAsset>>,
+    mut vlm_assets: ResMut<Assets<VirtualLightmapAsset>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    if let Some(ref rx_mutex) = runtime.pending_build_rx {
+        let try_res = rx_mutex.lock().ok().map(|rx| rx.try_recv());
+        match try_res {
+            Some(Ok(Ok(built_asset))) => {
+                // 先释放旧滑窗 VLM 显存再分帧上传新窗口，消除切窗瞬间双份 VLM + staging 峰值 OOM
+                let had_prev = runtime.handle.is_some();
+                if had_prev {
+                    commands.remove_resource::<VirtualLightmap>();
+                    runtime.handle = None;
+                }
+                let h = vlm_assets.add(built_asset);
+                runtime.pending_handle = Some(h.clone());
+                runtime.pending_zone_id = runtime.building_label.take();
+                runtime.active_window_key = runtime.building_window_key.take();
+                runtime.pending_build_rx = None;
+                runtime.upload_stage = VlmUploadStage::PrepareDrain {
+                    handle: h,
+                    wait_frames: if had_prev { 4 } else { 2 },
+                };
+                runtime.applied = false;
+                status.uploading = true;
+                return;
+            }
+            Some(Ok(Err(err))) => {
+                error!("后台构建 2x2 VLM 滑窗失败: {err}");
+                runtime.pending_build_rx = None;
+                runtime.building_window_key = None;
+                runtime.building_label = None;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
+                runtime.pending_build_rx = None;
+                runtime.building_window_key = None;
+                runtime.building_label = None;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {}
+        }
+    }
+
     if runtime.applied {
         status.uploading = false;
         return;
@@ -659,7 +1477,7 @@ fn activate_vlm_when_ready(
             runtime.upload_stage = VlmUploadStage::GiUploaded {
                 handle,
                 atlas_handle,
-                wait_frames: 4,
+                wait_frames: 5,
             };
         }
         VlmUploadStage::GiUploaded {
@@ -823,6 +1641,9 @@ fn activate_vlm_when_ready(
                 level_angle: 0.5,
                 revision: runtime.revision,
                 near_rt_shadow_fade: config.near_rt_shadow_fade,
+                zone_grid: asset.zone_grid,
+                primary_bounds_xz: asset.primary_bounds_xz,
+                zones: asset.zones,
             };
 
             info!(
@@ -905,4 +1726,114 @@ fn adjust_vlm_intensity(
     vlm_res.intensity = config.intensity;
     status.intensity = config.intensity;
     info!("Virtual Lightmap 强度调整为: {:.2}x", config.intensity);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_to_f16_bits_simple(val: f32) -> u16 {
+        let b = val.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = (b >> 13) & 0x03FF;
+        if val == 0.0 {
+            sign
+        } else if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((exp as u16) << 10) | (mant as u16)
+        }
+    }
+
+    fn unpack_rgb9e5(packed: u32) -> [f32; 3] {
+        let exp = ((packed >> 27) & 0x1F) as i32;
+        let scale = 2.0f32.powi(exp - 15 - 9);
+        [
+            ((packed & 0x1FF) as f32) * scale,
+            (((packed >> 9) & 0x1FF) as f32) * scale,
+            (((packed >> 18) & 0x1FF) as f32) * scale,
+        ]
+    }
+
+    #[test]
+    fn test_f16_and_rgb9e5_roundtrip() {
+        for &v in &[0.0f32, 0.5, 1.0, 4.25] {
+            let f16b = f32_to_f16_bits_simple(v);
+            assert!((f16_bits_to_f32(f16b) - v).abs() < 1e-3);
+        }
+        let p = pack_rgb9e5(0.25, 1.5, 4.0);
+        let u = unpack_rgb9e5(p);
+        assert!((u[0] - 0.25).abs() < 0.02);
+        assert!((u[1] - 1.5).abs() < 0.02);
+        assert!((u[2] - 4.0).abs() < 0.02);
+        assert_eq!(pack_rgb9e5(-1.0, f32::NAN, 0.0), 0);
+    }
+
+    #[test]
+    fn test_repack_gi_6x6_downsample_preserves_borders() {
+        let mut src = vec![0u8; 10 * 10 * 8];
+        for y in 0..10usize {
+            for x in 0..10usize {
+                let off = (y * 10 + x) * 8;
+                let val = if x == 0 || y == 0 || x == 9 || y == 9 { 2.0f32 } else { 0.5f32 };
+                let bits = f32_to_f16_bits_simple(val).to_le_bytes();
+                src[off..off + 2].copy_from_slice(&bits);
+                src[off + 2..off + 4].copy_from_slice(&bits);
+                src[off + 4..off + 6].copy_from_slice(&bits);
+            }
+        }
+        let mut dst = Vec::new();
+        let mut layers = 0u32;
+        write_gi_tiles_rgb9e5(&mut dst, &mut layers, 0, 0, &src, 10, 10, 1, 1, true);
+        assert_eq!(layers, 1);
+
+        let read_px = |x: u32, y: u32| -> f32 {
+            let off = ((y * VLM_ARRAY_ATLAS_SIZE + x) * 4) as usize;
+            let p = u32::from_le_bytes(dst[off..off + 4].try_into().unwrap());
+            unpack_rgb9e5(p)[0]
+        };
+        assert!((read_px(0, 0) - 2.0).abs() < 0.02);
+        assert!((read_px(5, 5) - 2.0).abs() < 0.02);
+        assert!((read_px(1, 1) - 0.5).abs() < 0.02);
+        assert!((read_px(4, 4) - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn test_shared_6x6_shadow_and_gi_compaction() {
+        let mut gi_dst = Vec::new();
+        let mut gi_layers = 1u32;
+        let layer_px = (VLM_ARRAY_ATLAS_SIZE as usize) * (VLM_ARRAY_ATLAS_SIZE as usize);
+        gi_dst.resize(layer_px * 4, 0);
+
+        let mut src_gi = vec![0u8; 10 * 10 * 8];
+        let mut src_shd = vec![200u8; 10 * 10];
+        for y in 0..10usize {
+            for x in 0..10usize {
+                let off = (y * 10 + x) * 8;
+                let bits = f32_to_f16_bits_simple(1.25f32).to_le_bytes();
+                src_gi[off..off + 2].copy_from_slice(&bits);
+                src_gi[off + 2..off + 4].copy_from_slice(&bits);
+                src_gi[off + 4..off + 6].copy_from_slice(&bits);
+                if x >= 1 && x <= 8 && y >= 1 && y <= 8 {
+                    src_shd[y * 10 + x] = 40;
+                }
+            }
+        }
+        write_gi_tiles_rgb9e5(&mut gi_dst, &mut gi_layers, 1, 0, &src_gi, 10, 10, 1, 1, true);
+        write_gi_tiles_rgb9e5(&mut gi_dst, &mut gi_layers, 1, 1, &src_gi, 10, 10, 1, 1, true);
+        assert_eq!(gi_layers, 2);
+
+        let mut shd_dst = Vec::new();
+        let mut shd_layers = 0u32;
+        write_shadow_tiles_r8(&mut shd_dst, &mut shd_layers, 0, 0, &src_shd, 10, 10, 1, 1, 1, true);
+        write_shadow_tiles_r8(&mut shd_dst, &mut shd_layers, 0, 1, &src_shd, 10, 10, 1, 1, 1, true);
+        assert_eq!(shd_layers, 1);
+
+        // Tile #1 lives at col=1 (x=6..12) on layer 0
+        assert_eq!(shd_dst[6], 200);
+        assert_eq!(shd_dst[(VLM_ARRAY_ATLAS_SIZE as usize) + 7], 40);
+    }
 }

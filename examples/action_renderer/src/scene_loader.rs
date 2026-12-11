@@ -716,11 +716,16 @@ fn setup_meshlet_scene(
                     mesh3d_handles: HashMap::new(),
                     active_material_ids: HashSet::new(),
                     acquired_materials: HashMap::new(),
+                    mesh3d_active_material_ids: HashSet::new(),
+                    mesh3d_acquired_materials: HashMap::new(),
                     spawned_entities: Vec::new(),
+                    spawned_mesh3d_entities: Vec::new(),
                     loaded: false,
+                    mesh3d_loaded: false,
                     pending_meshlet_cursor: 0,
                     pending_mesh3d_load_cursor: 0,
                     out_of_range_timer: 0.0,
+                    mesh3d_out_of_range_timer: 0.0,
                 },
             ));
         }
@@ -1101,11 +1106,16 @@ fn setup_meshlet_scene(
                 mesh3d_handles: HashMap::new(),
                 active_material_ids: HashSet::new(),
                 acquired_materials: HashMap::new(),
+                mesh3d_active_material_ids: HashSet::new(),
+                mesh3d_acquired_materials: HashMap::new(),
                 spawned_entities: Vec::new(),
+                spawned_mesh3d_entities: Vec::new(),
                 loaded: false,
+                mesh3d_loaded: false,
                 pending_meshlet_cursor: 0,
                 pending_mesh3d_load_cursor: 0,
                 out_of_range_timer: 0.0,
+                mesh3d_out_of_range_timer: 0.0,
             },
         ));
         spawn_default_light(&mut commands, config.shadows_enabled, &config);
