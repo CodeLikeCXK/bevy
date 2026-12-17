@@ -42,7 +42,7 @@ cargo build --release --package makemeshlet
 
 ### 1.1 可选图形界面前端（`makemeshlet-gui`）
 
-如果希望免去手动输入命令行参数、支持拖入 `.glb`/`.gltf` 并实时查看烘焙日志与阶段进度，可启用 `gui` feature 同时编译 CLI 与 GUI 前端：
+如果希望免去手动输入命令行参数、支持拖入 `.glb`/`.gltf` 并实时查看烘焙日志与阶段进度，可启用 `gui` feature 同时编译 CLI 与 GUI 前端。GUI 参数面板覆盖 `--help` 中的全部 CLI 选项（含裁剪/过滤、预简化、探针、HDRI/太阳覆盖、多 Zone 与断点续传等），底部会实时生成并支持复制等效命令行：
 
 ```powershell
 cargo build --release --package makemeshlet --features gui --bins

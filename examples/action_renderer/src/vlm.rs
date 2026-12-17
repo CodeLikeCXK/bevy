@@ -63,6 +63,7 @@ pub struct VirtualLightmapAsset {
     pub shadow_atlas_layers: u32,
     pub sun_dir_to_light: Vec3,
     pub has_directional_gradient: bool,
+    pub packed_gi_rgb9e5: bool,
     pub zone_grid: Vec4,
     pub primary_bounds_xz: Vec4,
     pub zones: [GpuVirtualLightmapZone; 4],
@@ -174,6 +175,87 @@ fn decode_f16_rgb_pixel(src_f16: &[u8], px_idx: usize) -> [f32; 3] {
     let g = f16_bits_to_f32(u16::from_le_bytes([src_f16[off + 2], src_f16[off + 3]]));
     let b = f16_bits_to_f32(u16::from_le_bytes([src_f16[off + 4], src_f16[off + 5]]));
     [r, g, b]
+}
+
+#[inline]
+fn decode_f16_alpha_pixel(src_f16: &[u8], px_idx: usize) -> f32 {
+    let off = px_idx * 8;
+    f16_bits_to_f32(u16::from_le_bytes([src_f16[off + 6], src_f16[off + 7]]))
+}
+
+/// 从 `Rgba16Float` 源图集提取每个 GI 砖块内部 2×2 四象限（每象限 4×4 纹素，~0.34m）的平均粗太阳可见度（各 2-bit，0..=3），
+/// 打包进单个 `u8` 以存入 `Rgb9e5Ufloat` 哈希表项高 8 位，消除稀疏阴影回退至 GI 时的大砖块锯齿。
+fn compute_gi_tile_sun_vis_u8(
+    src_f16: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_tpr: u32,
+    used_tiles: u32,
+) -> Vec<u8> {
+    if used_tiles == 0 || src_tpr == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![255u8; used_tiles as usize];
+    for t in 0..used_tiles {
+        let sc = t % src_tpr;
+        let sr = t / src_tpr;
+        let sx0 = sc * 10;
+        let sy0 = sr * 10;
+        if sx0 + 10 > src_w || sy0 + 10 > src_h {
+            continue;
+        }
+        let mut packed = 0u8;
+        for qy in 0..2u32 {
+            for qx in 0..2u32 {
+                let mut sum = 0.0f32;
+                let y_start = 1 + qy * 4;
+                let x_start = 1 + qx * 4;
+                for ly in y_start..y_start + 4 {
+                    let row_base = ((sy0 + ly) * src_w + sx0) as usize;
+                    for lx in x_start..x_start + 4 {
+                        let a = decode_f16_alpha_pixel(src_f16, row_base + (lx as usize));
+                        if a.is_finite() {
+                            sum += a.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                let avg = (sum / 16.0).clamp(0.0, 1.0);
+                let q = (avg * 3.0).round().clamp(0.0, 3.0) as u8;
+                packed |= q << ((qx + qy * 2) * 2);
+            }
+        }
+        out[t as usize] = packed;
+    }
+    out
+}
+
+/// 将单区 `Rgba16Float`（8 字节/像素）GI 图集原位重打包为 `Rgb9e5Ufloat`（4 字节/像素），
+/// 保持原有宽高与砖块行列布局不变，使 `vlm_gradient_atlas_texture` UV 1:1 完全兼容同时减半显存带宽。
+fn repack_gi_atlas_inplace_rgb9e5(src_f16: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let px_count = (width as usize).saturating_mul(height as usize);
+    let mut out = vec![0u8; px_count * 4];
+    let available_px = (src_f16.len() / 8).min(px_count);
+    for i in 0..available_px {
+        let c = decode_f16_rgb_pixel(src_f16, i);
+        let packed = pack_rgb9e5(c[0], c[1], c[2]);
+        let off = i * 4;
+        out[off..off + 4].copy_from_slice(&packed.to_le_bytes());
+    }
+    out
+}
+
+/// 将每砖粗太阳可见度 `u8` 打包进 GI 哈希表 `[key, tile_idx]` 的 `tile_idx` 高 8 位 `[24..32)`。
+fn pack_gi_table_sun_vis(table_slice: &mut [[u32; 2]], tile_sun_vis: &[u8]) {
+    for entry in table_slice.iter_mut() {
+        if entry[0] == 0 {
+            continue;
+        }
+        let tid = entry[1] & 0x00FF_FFFF;
+        if tid < 0x00FF_FFFF {
+            let vis = tile_sun_vis.get(tid as usize).copied().unwrap_or(255) as u32;
+            entry[1] = tid | (vis << 24);
+        }
+    }
 }
 
 fn write_gi_tiles_rgb9e5(
@@ -525,46 +607,83 @@ impl AssetLoader for VirtualLightmapLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let raw = parse_vlm_bytes(&bytes)?;
+        let mut raw = parse_vlm_bytes(&bytes)?;
         drop(bytes);
 
         let sampler_desc = default_vlm_sampler();
         let has_shadow = raw.shadow_used_tile_count > 0;
-        let use_packed_gi = has_shadow && !raw.has_directional_gradient;
+        let use_packed_gi = has_shadow;
 
         let (mut atlas_img, atlas_w, atlas_h, gi_tpr, gi_tpl) = if use_packed_gi {
-            let mut packed_bytes = Vec::new();
-            let mut layers = 0u32;
-            write_gi_tiles_rgb9e5(
-                &mut packed_bytes,
-                &mut layers,
-                0,
-                0,
+            let tile_sun_vis = compute_gi_tile_sun_vis_u8(
                 &raw.atlas_bytes,
                 raw.atlas_width,
                 raw.atlas_height,
                 raw.tiles_per_row,
                 raw.used_tile_count,
-                false,
             );
-            let img = Image::new(
-                Extent3d {
-                    width: VLM_ARRAY_ATLAS_SIZE,
-                    height: VLM_ARRAY_ATLAS_SIZE,
-                    depth_or_array_layers: layers.max(1),
-                },
-                TextureDimension::D2,
-                packed_bytes,
-                TextureFormat::Rgb9e5Ufloat,
-                RenderAssetUsages::RENDER_WORLD,
+            pack_gi_table_sun_vis(
+                &mut raw.tile_table[..raw.table_capacity as usize],
+                &tile_sun_vis,
             );
-            (
-                img,
-                VLM_ARRAY_ATLAS_SIZE,
-                VLM_ARRAY_ATLAS_SIZE,
-                VLM_PRIMARY_TPR,
-                VLM_PRIMARY_TPL,
-            )
+            if raw.has_directional_gradient {
+                let packed_bytes = repack_gi_atlas_inplace_rgb9e5(
+                    &raw.atlas_bytes,
+                    raw.atlas_width,
+                    raw.atlas_height,
+                );
+                let img = Image::new(
+                    Extent3d {
+                        width: raw.atlas_width,
+                        height: raw.atlas_height,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    packed_bytes,
+                    TextureFormat::Rgb9e5Ufloat,
+                    RenderAssetUsages::RENDER_WORLD,
+                );
+                (
+                    img,
+                    raw.atlas_width,
+                    raw.atlas_height,
+                    raw.tiles_per_row,
+                    u32::MAX / 2,
+                )
+            } else {
+                let mut packed_bytes = Vec::new();
+                let mut layers = 0u32;
+                write_gi_tiles_rgb9e5(
+                    &mut packed_bytes,
+                    &mut layers,
+                    0,
+                    0,
+                    &raw.atlas_bytes,
+                    raw.atlas_width,
+                    raw.atlas_height,
+                    raw.tiles_per_row,
+                    raw.used_tile_count,
+                    false,
+                );
+                let img = Image::new(
+                    Extent3d {
+                        width: VLM_ARRAY_ATLAS_SIZE,
+                        height: VLM_ARRAY_ATLAS_SIZE,
+                        depth_or_array_layers: layers.max(1),
+                    },
+                    TextureDimension::D2,
+                    packed_bytes,
+                    TextureFormat::Rgb9e5Ufloat,
+                    RenderAssetUsages::RENDER_WORLD,
+                );
+                (
+                    img,
+                    VLM_ARRAY_ATLAS_SIZE,
+                    VLM_ARRAY_ATLAS_SIZE,
+                    VLM_PRIMARY_TPR,
+                    VLM_PRIMARY_TPL,
+                )
+            }
         } else {
             let img = Image::new(
                 Extent3d {
@@ -672,6 +791,7 @@ impl AssetLoader for VirtualLightmapLoader {
             shadow_atlas_layers: raw.shadow_atlas_layers,
             sun_dir_to_light: raw.sun_dir_to_light,
             has_directional_gradient: raw.has_directional_gradient,
+            packed_gi_rgb9e5: use_packed_gi,
             zone_grid: Vec4::new(0.0, 0.0, 1.0, 0.0),
             primary_bounds_xz: Vec4::ZERO,
             zones,
@@ -726,6 +846,10 @@ pub struct VlmConfig {
     pub direction_blend: f32,
     pub level0_max_distance: f32,
     pub near_rt_shadow_fade: Vec2,
+    pub allow_dir_gi: bool,
+    pub dir_gi_max_distance: f32,
+    pub dual_axis_max_distance: f32,
+    pub level_blend_start: f32,
 }
 
 impl Default for VlmConfig {
@@ -739,6 +863,10 @@ impl Default for VlmConfig {
             direction_blend: 0.72,
             level0_max_distance: 15.0,
             near_rt_shadow_fade: Vec2::ZERO,
+            allow_dir_gi: true,
+            dir_gi_max_distance: 10.0,
+            dual_axis_max_distance: 6.0,
+            level_blend_start: 0.86,
         }
     }
 }
@@ -756,6 +884,10 @@ pub struct VlmStatus {
     pub shadow_atlas_layers: u32,
     pub intensity: f32,
     pub has_directional_gradient: bool,
+    pub packed_gi_rgb9e5: bool,
+    pub dir_gi_max_distance: f32,
+    pub dual_axis_max_distance: f32,
+    pub vlm_quality_label: String,
     pub active_zone_id: Option<String>,
     pub zone_count: usize,
 }
@@ -809,6 +941,8 @@ struct VlmRuntime {
     building_window_key: Option<WindowKey>,
     building_label: Option<String>,
     pending_build_rx: Option<Mutex<Receiver<Result<VirtualLightmapAsset, String>>>>,
+    last_build_time_secs: Option<f32>,
+    last_build_cam_xz: Option<Vec2>,
     spawned_probe_zones: HashMap<usize, Entity>,
     upload_stage: VlmUploadStage,
     applied: bool,
@@ -831,6 +965,7 @@ impl Plugin for VlmScenePlugin {
                     activate_vlm_when_ready,
                     toggle_vlm,
                     adjust_vlm_intensity,
+                    cycle_vlm_quality,
                 )
                     .chain(),
             );
@@ -942,6 +1077,17 @@ fn build_merged_vlm_window(
         let is_primary = slot == primary_slot;
         let gi_off = merged_table.len() as u32;
         merged_table.extend_from_slice(&raw.tile_table[..raw.table_capacity as usize]);
+        let tile_sun_vis = compute_gi_tile_sun_vis_u8(
+            &raw.atlas_bytes,
+            raw.atlas_width,
+            raw.atlas_height,
+            raw.tiles_per_row,
+            raw.used_tile_count,
+        );
+        pack_gi_table_sun_vis(
+            &mut merged_table[gi_off as usize..gi_off as usize + raw.table_capacity as usize],
+            &tile_sun_vis,
+        );
 
         let (gi_layer_off, gi_tile_off) = if is_primary {
             write_gi_tiles_rgb9e5(
@@ -1141,6 +1287,7 @@ fn build_merged_vlm_window(
         shadow_atlas_layers: total_shd_layers,
         sun_dir_to_light: ref_sun,
         has_directional_gradient: false,
+        packed_gi_rgb9e5: true,
         zone_grid: Vec4::new(split_x, split_z, zone_slots_present.max(2) as f32, 4.0),
         primary_bounds_xz,
         zones: gpu_zones,
@@ -1154,9 +1301,64 @@ fn build_merged_vlm_window(
     })
 }
 
+/// 判断 2x2 VLM 滑窗是否受节流门保护：避免玩家在区界来回走动时 36 秒重建 9 次并阻塞全部流送；
+/// 初次构建、包含的可用 Zone 数量变化或主 Zone 彻底切换时立即放行。
+pub fn should_throttle_vlm_window_rebuild(
+    now_secs: f32,
+    last_build_secs: Option<f32>,
+    cam_xz: Vec2,
+    last_cam_xz: Option<Vec2>,
+    prev_primary_idx: Option<usize>,
+    new_primary_idx: usize,
+) -> bool {
+    let Some(prev_t) = last_build_secs else {
+        return false;
+    };
+    if prev_primary_idx.is_some_and(|p| p != new_primary_idx) {
+        return false;
+    }
+    let elapsed = (now_secs - prev_t).max(0.0);
+    let moved = last_cam_xz.map_or(f32::INFINITY, |p| p.distance(cam_xz));
+    elapsed < 6.0 && moved < 10.0
+}
+
+fn select_vlm_window_quadrant(
+    look_x: f32,
+    look_z: f32,
+    primary_center_x: f32,
+    primary_center_z: f32,
+    prev_quad: Option<(u8, u8)>,
+) -> (u8, u8) {
+    const QUAD_HYSTERESIS_M: f32 = 5.5;
+    let qx = match prev_quad {
+        Some((0, _)) if look_x < primary_center_x + QUAD_HYSTERESIS_M => 0,
+        Some((1, _)) if look_x > primary_center_x - QUAD_HYSTERESIS_M => 1,
+        _ => {
+            if look_x >= primary_center_x {
+                1
+            } else {
+                0
+            }
+        }
+    };
+    let qz = match prev_quad {
+        Some((_, 0)) if look_z < primary_center_z + QUAD_HYSTERESIS_M => 0,
+        Some((_, 1)) if look_z > primary_center_z - QUAD_HYSTERESIS_M => 1,
+        _ => {
+            if look_z >= primary_center_z {
+                1
+            } else {
+                0
+            }
+        }
+    };
+    (qx, qz)
+}
+
 fn update_zone_lighting(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    time: Res<Time>,
     config: Res<VlmConfig>,
     irradiance_config: Res<IrradianceConfig>,
     mut runtime: ResMut<VlmRuntime>,
@@ -1166,13 +1368,13 @@ fn update_zone_lighting(
         return;
     }
 
-    let cam_pos = camera_query
+    let (cam_pos, cam_fwd) = camera_query
         .iter()
         .next()
-        .map(|tf| tf.translation())
-        .unwrap_or(Vec3::ZERO);
+        .map(|tf| (tf.translation(), tf.forward().as_vec3()))
+        .unwrap_or((Vec3::ZERO, Vec3::NEG_Z));
 
-    const ZONE_HYSTERESIS_M: f32 = 3.0;
+    const ZONE_HYSTERESIS_M: f32 = 5.0;
     let mut target_idx = None;
     if let Some(cur_idx) = runtime.active_zone_idx
         && let Some(cur) = config.zones.get(cur_idx)
@@ -1203,31 +1405,14 @@ fn update_zone_lighting(
     let zw = (pzone.bounds_max.x - pzone.bounds_min.x).max(4.0);
     let zd = (pzone.bounds_max.z - pzone.bounds_min.z).max(4.0);
 
-    const QUAD_HYSTERESIS_M: f32 = 2.5;
-    let (qx, qz) = if runtime.active_zone_idx == Some(primary_idx)
-        && let Some((old_qx, old_qz)) = runtime.active_quadrant
-    {
-        let next_qx = if old_qx == 0 {
-            if cam_pos.x > pcx + QUAD_HYSTERESIS_M { 1 } else { 0 }
-        } else if cam_pos.x < pcx - QUAD_HYSTERESIS_M {
-            0
-        } else {
-            1
-        };
-        let next_qz = if old_qz == 0 {
-            if cam_pos.z > pcz + QUAD_HYSTERESIS_M { 1 } else { 0 }
-        } else if cam_pos.z < pcz - QUAD_HYSTERESIS_M {
-            0
-        } else {
-            1
-        };
-        (next_qx, next_qz)
+    let fwd_xz = Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or_zero();
+    let look_pos = cam_pos + fwd_xz * 4.0;
+    let prev_quad = if runtime.active_zone_idx == Some(primary_idx) {
+        runtime.active_quadrant
     } else {
-        (
-            if cam_pos.x >= pcx { 1u8 } else { 0u8 },
-            if cam_pos.z >= pcz { 1u8 } else { 0u8 },
-        )
+        None
     };
+    let (qx, qz) = select_vlm_window_quadrant(look_pos.x, look_pos.z, pcx, pcz, prev_quad);
     runtime.active_quadrant = Some((qx, qz));
 
     // primary 占象限 (px_in_win, pz_in_win) 使得窗口中心对齐 split 十字线
@@ -1258,6 +1443,7 @@ fn update_zone_lighting(
     }
 
     let window_key: WindowKey = (primary_idx, slots);
+    let prev_primary_idx = runtime.active_zone_idx;
     if Some(primary_idx) != runtime.active_zone_idx {
         runtime.active_zone_idx = Some(primary_idx);
         // 保留激活 Zone 与最近最多 4 个邻区（共 <= 5 个）IrradianceVolume 以平滑混合动态角色光照
@@ -1327,9 +1513,27 @@ fn update_zone_lighting(
         }
     }
 
-    if Some(window_key) == runtime.active_window_key || Some(window_key) == runtime.building_window_key {
+    if Some(window_key) == runtime.active_window_key
+        || Some(window_key) == runtime.building_window_key
+    {
         return;
     }
+    let now_secs = time.elapsed_secs();
+    let cam_xz = Vec2::new(cam_pos.x, cam_pos.z);
+    if runtime.active_window_key.is_some()
+        && should_throttle_vlm_window_rebuild(
+            now_secs,
+            runtime.last_build_time_secs,
+            cam_xz,
+            runtime.last_build_cam_xz,
+            prev_primary_idx,
+            primary_idx,
+        )
+    {
+        return;
+    }
+    runtime.last_build_time_secs = Some(now_secs);
+    runtime.last_build_cam_xz = Some(cam_xz);
 
     let loaded_cnt = slots.iter().filter(|s| s.is_some()).count();
     let label = format!("{} [2x2:{}z]", pzone.id, loaded_cnt);
@@ -1558,7 +1762,22 @@ fn activate_vlm_when_ready(
                 };
                 return;
             };
-            let gradient_atlas_handle = {
+            let gradient_atlas_handle = if !config.allow_dir_gi || !asset.has_directional_gradient {
+                let _ = asset.pending_gradient_atlas_image.lock().unwrap().take();
+                let mut dummy = Image::new(
+                    Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    vec![0xFFu8, 0xDF, 0xFD, 0xDF],
+                    TextureFormat::Rgb10a2Unorm,
+                    RenderAssetUsages::RENDER_WORLD,
+                );
+                dummy.sampler = ImageSampler::Descriptor(default_vlm_sampler());
+                images.add(dummy)
+            } else {
                 let mut cached = asset.gradient_atlas_image.lock().unwrap();
                 if let Some(ref h) = *cached {
                     h.clone()
@@ -1577,7 +1796,7 @@ fn activate_vlm_when_ready(
                 atlas_handle,
                 shadow_atlas_handle,
                 gradient_atlas_handle,
-                wait_frames: if asset.has_directional_gradient { 4 } else { 0 },
+                wait_frames: if asset.has_directional_gradient && config.allow_dir_gi { 4 } else { 0 },
             };
         }
         VlmUploadStage::GradientUploaded {
@@ -1608,6 +1827,12 @@ fn activate_vlm_when_ready(
 
             runtime.handle = Some(handle);
             runtime.revision += 1;
+            let effective_dir_gi = asset.has_directional_gradient && config.allow_dir_gi;
+            let effective_dir_gi_dist = if effective_dir_gi {
+                config.dir_gi_max_distance.max(0.0)
+            } else {
+                0.0
+            };
             let resource = VirtualLightmap {
                 enabled: config.enabled,
                 intensity: config.intensity,
@@ -1637,24 +1862,31 @@ fn activate_vlm_when_ready(
                 atlas_image: atlas_handle,
                 shadow_atlas_image: shadow_atlas_handle,
                 gradient_atlas_image: gradient_atlas_handle,
-                has_directional_gradient: asset.has_directional_gradient,
+                has_directional_gradient: effective_dir_gi,
                 level_angle: 0.5,
                 revision: runtime.revision,
                 near_rt_shadow_fade: config.near_rt_shadow_fade,
                 zone_grid: asset.zone_grid,
                 primary_bounds_xz: asset.primary_bounds_xz,
+                dir_gi_max_distance: effective_dir_gi_dist,
+                dual_axis_max_distance: config.dual_axis_max_distance.max(0.0),
+                level_blend_start: config.level_blend_start.clamp(0.5, 0.98),
+                packed_gi_rgb9e5: asset.packed_gi_rgb9e5,
                 zones: asset.zones,
             };
 
             info!(
-                "Virtual Lightmap 就绪: GI {} 砖块 (表长={}, Atlas {}x{}, Level0={:.1}cm, levels={}{}) | Shadow {} 砖块 ({}x{}x{}L, Level0={:.1}cm)",
+                "Virtual Lightmap 就绪: GI {} 砖块 (表长={}, Atlas {}x{} {}, Level0={:.1}cm, levels={}{}, DirGI<={:.0}m, Dual<={:.0}m) | Shadow {} 砖块 ({}x{}x{}L, Level0={:.1}cm)",
                 asset.used_tile_count,
                 asset.table_capacity,
                 asset.atlas_width,
                 asset.atlas_height,
+                if asset.packed_gi_rgb9e5 { "Rgb9e5" } else { "Rgba16F" },
                 asset.texel_size_min * 100.0,
                 asset.level_count,
-                if asset.has_directional_gradient { ", DirGI" } else { "" },
+                if effective_dir_gi { ", DirGI" } else { "" },
+                effective_dir_gi_dist,
+                config.dual_axis_max_distance.max(0.0),
                 asset.shadow_used_tile_count,
                 asset.shadow_atlas_width,
                 asset.shadow_atlas_height,
@@ -1672,7 +1904,14 @@ fn activate_vlm_when_ready(
             status.shadow_texel_size_cm = asset.shadow_texel_size_min * 100.0;
             status.shadow_atlas_layers = asset.shadow_atlas_layers;
             status.intensity = config.intensity;
-            status.has_directional_gradient = asset.has_directional_gradient;
+            status.has_directional_gradient = effective_dir_gi;
+            status.packed_gi_rgb9e5 = asset.packed_gi_rgb9e5;
+            status.dir_gi_max_distance = effective_dir_gi_dist;
+            status.dual_axis_max_distance = config.dual_axis_max_distance.max(0.0);
+            status.vlm_quality_label = classify_vlm_quality_label(
+                effective_dir_gi_dist,
+                config.dual_axis_max_distance.max(0.0),
+            );
             status.active_zone_id = runtime.pending_zone_id.clone();
             status.zone_count = config.zones.len();
 
@@ -1726,6 +1965,68 @@ fn adjust_vlm_intensity(
     vlm_res.intensity = config.intensity;
     status.intensity = config.intensity;
     info!("Virtual Lightmap 强度调整为: {:.2}x", config.intensity);
+}
+
+pub(crate) fn classify_vlm_quality_label(dir_gi_dist: f32, dual_dist: f32) -> String {
+    if dir_gi_dist <= 0.01 && dual_dist <= 0.01 {
+        "Fast".to_string()
+    } else if dir_gi_dist <= 12.0 && dual_dist <= 8.0 {
+        "Bal".to_string()
+    } else {
+        "High".to_string()
+    }
+}
+
+fn cycle_vlm_quality(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut config: ResMut<VlmConfig>,
+    mut status: ResMut<VlmStatus>,
+    mut vlm: Option<ResMut<VirtualLightmap>>,
+    mut governor: Option<ResMut<crate::scalability::ScalabilityGovernor>>,
+) {
+    if !keys.just_pressed(KeyCode::KeyG) {
+        return;
+    }
+    let Some(ref mut vlm_res) = vlm else {
+        return;
+    };
+
+    let cur_dir = vlm_res.dir_gi_max_distance;
+    let cur_dual = vlm_res.dual_axis_max_distance;
+    let (next_dir, next_dual, next_blend, label) = if cur_dir <= 0.01 && cur_dual <= 0.01 {
+        (10.0, 6.0, 0.86, "Bal")
+    } else if cur_dir <= 12.0 && cur_dual <= 8.0 {
+        (18.0, 12.0, 0.80, "High")
+    } else {
+        (0.0, 0.0, 0.90, "Fast")
+    };
+
+    let applied_dir = if vlm_res.has_directional_gradient {
+        next_dir
+    } else {
+        0.0
+    };
+    config.dir_gi_max_distance = applied_dir;
+    config.dual_axis_max_distance = next_dual;
+    config.level_blend_start = next_blend;
+    vlm_res.dir_gi_max_distance = applied_dir;
+    vlm_res.dual_axis_max_distance = next_dual;
+    vlm_res.level_blend_start = next_blend;
+
+    status.dir_gi_max_distance = applied_dir;
+    status.dual_axis_max_distance = next_dual;
+    status.vlm_quality_label = label.to_string();
+
+    if let Some(ref mut gov) = governor {
+        gov.manual_vlm_override = true;
+        gov.base_dir_gi_dist = applied_dir;
+        gov.base_dual_axis_dist = next_dual;
+    }
+
+    info!(
+        "VLM 采样质量切换为 {label}: DirGI<={:.0}m, DualAxis<={:.0}m, BlendStart={:.2}",
+        applied_dir, next_dual, next_blend
+    );
 }
 
 #[cfg(test)]
@@ -1835,5 +2136,125 @@ mod tests {
         // Tile #1 lives at col=1 (x=6..12) on layer 0
         assert_eq!(shd_dst[6], 200);
         assert_eq!(shd_dst[(VLM_ARRAY_ATLAS_SIZE as usize) + 7], 40);
+    }
+
+    #[test]
+    fn test_pack_gi_table_sun_vis_preserves_id_and_shadow() {
+        let mut src = vec![0u8; 20 * 10 * 8];
+        // Tile 0 (cols 0..10): full shadow (alpha = 0.0)
+        // Tile 1 (cols 10..20): full sun (alpha = 1.0)
+        for y in 0..10usize {
+            for x in 0..20usize {
+                let off = (y * 20 + x) * 8;
+                let a = if x >= 10 { 1.0f32 } else { 0.0f32 };
+                let bits = f32_to_f16_bits_simple(a).to_le_bytes();
+                src[off + 6..off + 8].copy_from_slice(&bits);
+            }
+        }
+        let vis = compute_gi_tile_sun_vis_u8(&src, 20, 10, 2, 2);
+        assert_eq!(vis, vec![0u8, 255u8]);
+
+        let mut table = vec![[1234u32, 0u32], [5678u32, 1u32], [0u32, u32::MAX]];
+        pack_gi_table_sun_vis(&mut table, &vis);
+        assert_eq!(table[0][1] & 0x00FF_FFFF, 0);
+        assert_eq!(table[0][1] >> 24, 0);
+        assert_ne!(table[0][1], u32::MAX);
+        assert_eq!(table[1][1] & 0x00FF_FFFF, 1);
+        assert_eq!(table[1][1] >> 24, 255);
+        assert_ne!(table[1][1], u32::MAX);
+        assert_eq!(table[2][1], u32::MAX);
+    }
+
+    #[test]
+    fn test_quad_sun_vis_separates_shadow_and_sun_halves() {
+        let mut src = vec![0u8; 10 * 10 * 8];
+        for y in 1..9usize {
+            for x in 1..9usize {
+                let off = (y * 10 + x) * 8;
+                // Left half (lx 1..5) in shadow (0.0), right half (lx 5..9) in sun (1.0)
+                let a = if x >= 5 { 1.0f32 } else { 0.0f32 };
+                let bits = f32_to_f16_bits_simple(a).to_le_bytes();
+                src[off + 6..off + 8].copy_from_slice(&bits);
+            }
+        }
+        let vis = compute_gi_tile_sun_vis_u8(&src, 10, 10, 1, 1);
+        // q00=0, q10=3 (bits 2..4), q01=0, q11=3 (bits 6..8) => 0b11_00_11_00 = 0xCC
+        assert_eq!(vis, vec![0xCCu8]);
+    }
+
+    #[test]
+    fn test_repack_gi_inplace_rgb9e5_preserves_layout_and_rgb() {
+        let mut src = vec![0u8; 2 * 2 * 8];
+        let colors = [[0.25f32, 0.5, 1.0], [2.0, 1.5, 0.5], [0.0, 0.0, 0.0], [4.0, 3.0, 2.0]];
+        for (i, c) in colors.iter().enumerate() {
+            let off = i * 8;
+            src[off..off + 2].copy_from_slice(&f32_to_f16_bits_simple(c[0]).to_le_bytes());
+            src[off + 2..off + 4].copy_from_slice(&f32_to_f16_bits_simple(c[1]).to_le_bytes());
+            src[off + 4..off + 6].copy_from_slice(&f32_to_f16_bits_simple(c[2]).to_le_bytes());
+            src[off + 6..off + 8].copy_from_slice(&f32_to_f16_bits_simple(1.0).to_le_bytes());
+        }
+        let packed = repack_gi_atlas_inplace_rgb9e5(&src, 2, 2);
+        assert_eq!(packed.len(), 2 * 2 * 4);
+        for (i, expected) in colors.iter().enumerate() {
+            let u = unpack_rgb9e5(u32::from_le_bytes(packed[i * 4..i * 4 + 4].try_into().unwrap()));
+            assert!((u[0] - expected[0]).abs() < 0.03);
+            assert!((u[1] - expected[1]).abs() < 0.03);
+            assert!((u[2] - expected[2]).abs() < 0.03);
+        }
+    }
+
+    #[test]
+    fn test_vlm_window_quadrant_lookahead_preloads_east_garden() {
+        // 相机位于 zone_0_0 (center_x = 16.0) 西侧 x = 10.0、此前窗口朝西 (0, 0)，
+        // 但玩家朝东看 (+X 12m look-ahead => look_x = 22.0 >= 16.0 + 5.5)，应提前切到东象限 qx = 1 预加载花园光照区。
+        let cam_x = 10.0f32;
+        let pcx = 16.0f32;
+        let pcz = 0.0f32;
+        let (qx_east, _) = select_vlm_window_quadrant(cam_x + 12.0, 0.0, pcx, pcz, Some((0, 0)));
+        assert_eq!(qx_east, 1, "east look-ahead should preload east garden VLM zones");
+
+        // 朝西看向王座厅 (-X 10m => look_x = 0.0) 时继续保留西侧王座厅象限
+        let (qx_west, _) = select_vlm_window_quadrant(cam_x - 10.0, 0.0, pcx, pcz, Some((0, 0)));
+        assert_eq!(qx_west, 0, "west look-ahead should keep ThroneRoom VLM zones");
+    }
+
+    #[test]
+    fn test_vlm_window_rebuild_throttled_under_cooldown_and_distance() {
+        let p0 = Vec2::new(10.0, 0.0);
+        // 同一 Zone 内仅间隔 2s、位移 3m 时，禁止频繁重建
+        assert!(should_throttle_vlm_window_rebuild(
+            12.0,
+            Some(10.0),
+            Vec2::new(13.0, 0.0),
+            Some(p0),
+            Some(7),
+            7,
+        ));
+        // 超过 6s 后放行
+        assert!(!should_throttle_vlm_window_rebuild(
+            17.0,
+            Some(10.0),
+            Vec2::new(13.0, 0.0),
+            Some(p0),
+            Some(7),
+            7,
+        ));
+        // 移动超过 10m 或切换到新主 Zone 时立即放行
+        assert!(!should_throttle_vlm_window_rebuild(
+            11.0,
+            Some(10.0),
+            Vec2::new(22.0, 0.0),
+            Some(p0),
+            Some(7),
+            7,
+        ));
+        assert!(!should_throttle_vlm_window_rebuild(
+            11.0,
+            Some(10.0),
+            Vec2::new(11.0, 0.0),
+            Some(p0),
+            Some(7),
+            8,
+        ));
     }
 }

@@ -106,6 +106,14 @@ pub struct VirtualLightmap {
     pub zone_grid: Vec4,
     /// Primary zone XZ bounds `[min_x, min_z, max_x, max_z]` for Level 0 -> Level 1 border feathering.
     pub primary_bounds_xz: Vec4,
+    /// Maximum camera distance (meters) for sampling `DirGI` gradient atlas (`<= 0.0` disables).
+    pub dir_gi_max_distance: f32,
+    /// Maximum camera distance (meters) for dual-axis VLM normal blending (`<= 0.0` disables).
+    pub dual_axis_max_distance: f32,
+    /// Normalized `eff_dist / level0_max_distance` fraction in `0.5..=0.98` where L0->L1 blending begins.
+    pub level_blend_start: f32,
+    /// True when the GI atlas uses `Rgb9e5Ufloat` with 2x2 quad sun visibility packed in tile table high 8 bits.
+    pub packed_gi_rgb9e5: bool,
     /// Per-zone hash-table & atlas slice descriptors for up to 4 sliding-window zones.
     pub zones: [GpuVirtualLightmapZone; 4],
 }
@@ -181,6 +189,7 @@ pub struct GpuVirtualLightmapParams {
     pub near_rt_shadow_fade: Vec4,
     pub zone_grid: Vec4,
     pub primary_bounds_xz: Vec4,
+    pub quality_params: Vec4,
     pub zones: [GpuVirtualLightmapZone; 4],
 }
 
@@ -404,6 +413,12 @@ fn extract_virtual_lightmap(
         ),
         zone_grid,
         primary_bounds_xz: vlm.primary_bounds_xz,
+        quality_params: Vec4::new(
+            if has_grad { vlm.dir_gi_max_distance.max(0.0) } else { 0.0 },
+            vlm.dual_axis_max_distance.max(0.0),
+            vlm.level_blend_start.clamp(0.5, 0.98),
+            if vlm.packed_gi_rgb9e5 { 1.0 } else { 0.0 },
+        ),
         zones,
     };
     extracted.atlas_image_id = Some(vlm.atlas_image.id());

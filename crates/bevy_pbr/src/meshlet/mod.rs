@@ -201,6 +201,7 @@ impl Plugin for MeshletPlugin {
                 Core3d,
                 (
                     meshlet_visibility_buffer_raster
+                        .before(Core3dSystems::Prepass)
                         .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>),
                     meshlet_prepass
                         .after(per_view_shadow_pass::<EARLY_SHADOW_PASS>)

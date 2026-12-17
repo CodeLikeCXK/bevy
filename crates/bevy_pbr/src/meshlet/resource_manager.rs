@@ -385,6 +385,7 @@ impl ResourceManager {
 #[derive(Component)]
 pub struct MeshletViewResources {
     pub scene_instance_count: u32,
+    pub visible_instance_count: u32,
     pub rightmost_slot: u32,
     pub max_bvh_depth: u32,
     instance_visibility: Buffer,
@@ -502,19 +503,31 @@ pub fn prepare_meshlet_per_frame_resources(
         let vec = instance_visibility.get_mut();
         vec.clear();
         vec.resize(word_count, 0);
+        let mut visible_instance_count = 0u32;
+        let instance_material_ids = instance_manager.instance_material_ids.get();
         for (instance_index, (_, layers, not_shadow_caster)) in
             instance_manager.instances.iter().enumerate()
         {
-            // If either the layers don't match the view's layers or this is a shadow view
-            // and the instance is not a shadow caster, hide the instance for this view
+            let missing_material = not_shadow_view
+                && instance_material_ids
+                    .get(instance_index)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0;
+            // If either the layers don't match the view's layers, this is a shadow view
+            // and the instance is not a shadow caster, or material_id is 0 on a main view,
+            // hide the instance for this view
             if !render_layers
                 .unwrap_or(&RenderLayers::default())
                 .intersects(layers)
                 || (shadow_view.is_some() && *not_shadow_caster)
+                || missing_material
             {
                 let index = instance_index / 32;
                 let bit = instance_index - index * 32;
                 vec[index] |= 1 << bit;
+            } else {
+                visible_instance_count += 1;
             }
         }
         instance_visibility.write_buffer(&render_device, &render_queue);
@@ -686,6 +699,7 @@ pub fn prepare_meshlet_per_frame_resources(
 
         commands.entity(view_entity).insert(MeshletViewResources {
             scene_instance_count: instance_manager.scene_instance_count,
+            visible_instance_count,
             rightmost_slot: resource_manager.cull_queue_rightmost_slot,
             max_bvh_depth: instance_manager.max_bvh_depth,
             instance_visibility,

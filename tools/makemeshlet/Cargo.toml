@@ -23,6 +23,7 @@ gui = ["dep:eframe", "dep:rfd"]
 bevy_mesh = { path = "../../crates/bevy_mesh" }
 bevy_pbr = { path = "../../crates/bevy_pbr", features = ["meshlet", "meshlet_processor"] }
 bevy_asset = { path = "../../crates/bevy_asset" }
+bevy_image = { path = "../../crates/bevy_image", features = ["ktx2", "zstd_rust", "png", "jpeg"] }
 bevy_math = { path = "../../crates/bevy_math" }
 bevy_tasks = { path = "../../crates/bevy_tasks", features = ["multi_threaded"] }
 gltf = { version = "1.4.0", default-features = false, features = ["names", "utils", "import", "KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_materials_ior", "KHR_materials_specular", "KHR_texture_transform", "extras", "extensions"] }

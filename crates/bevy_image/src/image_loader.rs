@@ -238,6 +238,14 @@ impl AssetLoader for ImageLoader {
 
         let expand_grayscale = settings.expand_grayscale
             && !settings.texture_format.is_some_and(|f| f.components() <= 2);
+        let path_lc = load_context
+            .path()
+            .path()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let is_hlod_atlas =
+            path_lc.contains("_hlod_") && (path_lc.contains("_albedo.") || path_lc.contains("_normal."));
+        let ktx2_max_size_override = is_hlod_atlas.then_some(0);
         let mut image = Image::from_buffer_inner(
             &bytes,
             image_type,
@@ -246,6 +254,7 @@ impl AssetLoader for ImageLoader {
             expand_grayscale,
             settings.sampler.clone(),
             settings.asset_usage,
+            ktx2_max_size_override,
         )
         .map_err(|err| FileTextureError {
             error: err,

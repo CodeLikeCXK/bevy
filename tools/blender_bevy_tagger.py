@@ -86,6 +86,65 @@ BEVY_TAG_REGISTRY = [
         (0.90, 0.20, 0.20, 1.0),  # 红色
         {},
     ),
+    (
+        "VIS_ROOM",
+        "室内可视区盒 (VIS_ROOM)",
+        "标记封闭室内空间 AABB（不导出渲染网格），人在内部时剔除门洞视野外的外部区块",
+        (0.65, 0.25, 0.90, 1.0),  # 紫色
+        {"bevy_spawn_group": "VIS_ROOM"},
+    ),
+    (
+        "VIS_PORTAL",
+        "门洞可视窗口 (VIS_PORTAL)",
+        "标记室内外门洞/大窗连通区（不导出渲染网格），面向门洞时自动解除对应室外遮挡",
+        (0.95, 0.35, 0.75, 1.0),  # 粉紫
+        {"bevy_spawn_group": "VIS_PORTAL"},
+    ),
+    (
+        "HLOD_PROXY",
+        "手工 HLOD 远景代理",
+        "绑定的自定义低模远景代理（不参与 Meshlet/VLM，自动替代同组建筑远景）",
+        (0.45, 0.30, 0.95, 1.0),  # 靛蓝
+        {"bevy_hlod_group": "hlod_group_01"},
+    ),
+]
+
+
+# ==============================================================================
+# 1.5 流送层级注册表（运行期分距离加载、内存分级保护与远景省贴图）
+#     导出 glTF 时写入 `bevy_stream_tier` / `bevy_cull_dist` 并支持父节点向下继承
+# ==============================================================================
+BEVY_STREAM_TIER_REGISTRY = [
+    (
+        "Landmark",
+        "地标常驻 (Landmark)",
+        "远景大建筑/穹顶/城墙（>=10m）：180m+ 常驻可见、永不被内存预算淘汰，远距自动切换省贴图材质",
+        (0.15, 0.45, 0.98, 1.0),  # 深蓝
+    ),
+    (
+        "Architecture",
+        "主建筑结构 (Architecture)",
+        "立柱/主墙/楼板/阶梯（4~10m）：90m 可见，远距自动切换 albedo-only 省贴图材质",
+        (0.15, 0.80, 0.90, 1.0),  # 天青
+    ),
+    (
+        "Prop",
+        "中型道具 (Prop)",
+        "栏杆/雕像/灯笼/掩体（1.5~4m）：38m 加载、50m 卸载",
+        (0.95, 0.78, 0.15, 1.0),  # 金黄
+    ),
+    (
+        "Small",
+        "近景小件 (Small)",
+        "碎石/花盆/门饰（<1.5m）：20m 加载、28m 卸载，预算紧张时最先淘汰让位给建筑",
+        (0.65, 0.65, 0.70, 1.0),  # 浅灰
+    ),
+    (
+        "Foliage",
+        "短距植被/半透明 (Foliage)",
+        "草木/藤蔓/玻璃：16~28m 外硬消失并直接卸载，保护帧率与显存",
+        (0.20, 0.85, 0.30, 1.0),  # 翠绿
+    ),
 ]
 
 
@@ -160,6 +219,14 @@ class BevyPipelineSettings(bpy.types.PropertyGroup):
         name="投射实时阴影",
         description="取消勾选后写入 bevy_cast_shadow=False，Meshlet/Mesh3d 将挂载 NotShadowCaster 跳过阴影光栅化（适合高密藤蔓/碎物）",
         default=True,
+    )
+    cull_dist: FloatProperty(
+        name="自定义流送/剔除距离 (m)",
+        description="写入 bevy_cull_dist（米）；0 表示跟随流送层级默认距离（如 Landmark 180m / Small 20m / Foliage 18m）",
+        default=0.0,
+        min=0.0,
+        max=500.0,
+        precision=1,
     )
     spawn_group: StringProperty(
         name="Gameplay 分组",
@@ -304,6 +371,31 @@ class BevyPipelineSettings(bpy.types.PropertyGroup):
         description="将转换后的植物材质设为纯不透明（断开 Alpha 输入），使 makemeshlet 将其编入静态 Meshlet 簇而非 AlphaMask Mesh3d",
         default=True,
     )
+    hlod_group: StringProperty(
+        name="HLOD 手动分组",
+        description="写入 bevy_hlod_group（空字符串时清除分组并走自动空间网格 HLOD）",
+        default="",
+    )
+    hlod_dist: FloatProperty(
+        name="HLOD 切换距离 (m)",
+        description="写入 bevy_hlod_dist（米）；0 表示跟随烘焙/运行期全局切换距离（推荐 45m）",
+        default=45.0,
+        min=0.0,
+        max=500.0,
+        precision=1,
+    )
+    hlod_tris: IntProperty(
+        name="HLOD 目标面数",
+        description="自动合并或生成手工 HLOD 代理草稿时的目标三角面数预算",
+        default=4000,
+        min=200,
+        max=50000,
+    )
+    hlod_draft_bake_atlas: BoolProperty(
+        name="代理草稿重建 Smart UV",
+        description="生成手工 HLOD 代理草稿时自动重展轻量 Smart UV，便于后续烘焙 256/512px 图集",
+        default=False,
+    )
     audit_summary: StringProperty(default="")
     audit_heavy_top: StringProperty(default="")
 
@@ -342,8 +434,9 @@ class BEVY_OT_apply_tag(bpy.types.Operator):
         try:
             for idx, obj in enumerate(targets):
                 # 写入核心角标 ID（仅在值变化时写入，避免万级物体触发多余 RNA 脏标记）
-                if obj.get("bevy_tag") != self.tag_id:
-                    obj["bevy_tag"] = self.tag_id
+                export_tag = "GAME_SPAWN" if self.tag_id in {"VIS_ROOM", "VIS_PORTAL"} else self.tag_id
+                if obj.get("bevy_tag") != export_tag:
+                    obj["bevy_tag"] = export_tag
 
                 # 写入分块与参数（优先采用注册表默认值，若用户面板有修改则按场景需求覆盖）
                 if "bevy_chunk" in defaults:
@@ -359,10 +452,20 @@ class BEVY_OT_apply_tag(bpy.types.Operator):
                     if obj.get("bevy_lod_dists") != val:
                         obj["bevy_lod_dists"] = val
                 if "bevy_spawn_group" in defaults:
-                    val = settings.spawn_group.strip() or defaults["bevy_spawn_group"]
+                    val = (
+                        defaults["bevy_spawn_group"]
+                        if self.tag_id in {"VIS_ROOM", "VIS_PORTAL"}
+                        else (settings.spawn_group.strip() or defaults["bevy_spawn_group"])
+                    )
                     if obj.get("bevy_spawn_group") != val:
                         obj["bevy_spawn_group"] = val
-                if self.tag_id not in {"GAME_SPAWN", "GAME_COLLIDER"}:
+                if "bevy_hlod_group" in defaults:
+                    val = settings.hlod_group.strip() or defaults["bevy_hlod_group"]
+                    if obj.get("bevy_hlod_group") != val:
+                        obj["bevy_hlod_group"] = val
+                    if settings.hlod_dist > 0.0:
+                        obj["bevy_hlod_dist"] = float(settings.hlod_dist)
+                if self.tag_id not in {"GAME_SPAWN", "GAME_COLLIDER", "VIS_ROOM", "VIS_PORTAL"}:
                     if settings.cast_shadows:
                         if "bevy_cast_shadow" in obj:
                             del obj["bevy_cast_shadow"]
@@ -400,7 +503,19 @@ class BEVY_OT_clear_tag(bpy.types.Operator):
     def execute(self, context):
         settings = context.scene.bevy_pipeline_settings
         targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
-        keys = ("bevy_tag", "bevy_chunk", "bevy_lod_ratios", "bevy_lod_dists", "bevy_spawn_group", "bevy_cast_shadow", "bevy_vlm_shadow")
+        keys = (
+            "bevy_tag",
+            "bevy_chunk",
+            "bevy_lod_ratios",
+            "bevy_lod_dists",
+            "bevy_spawn_group",
+            "bevy_cast_shadow",
+            "bevy_vlm_shadow",
+            "bevy_vlm_occluder_only",
+            "bevy_foliage",
+            "bevy_stream_tier",
+            "bevy_cull_dist",
+        )
         count = 0
         for obj in targets:
             for k in keys:
@@ -649,6 +764,321 @@ class BEVY_OT_disable_foliage_shadows(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _world_aabb_diagonal(obj) -> float:
+    """计算物体在世界空间下的包围盒对角线长度（米）。"""
+    if obj.type != "MESH" or not getattr(obj, "bound_box", None):
+        return 0.0
+    mw = obj.matrix_world
+    pts = [mw @ Vector(corner) for corner in obj.bound_box]
+    xs = [p.x for p in pts]
+    ys = [p.y for p in pts]
+    zs = [p.z for p in pts]
+    return math.sqrt(
+        (max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2 + (max(zs) - min(zs)) ** 2
+    )
+
+
+def _find_stream_tier_color(tier_id: str):
+    for tid, _label, _desc, color in BEVY_STREAM_TIER_REGISTRY:
+        if tid == tier_id:
+            return color
+    return (1.0, 1.0, 1.0, 1.0)
+
+
+class BEVY_OT_set_stream_tier(bpy.types.Operator):
+    """为选中物体或集合（支持空物体父节点继承）设置 Bevy 运行期流送层级"""
+    bl_idname = "bevy.set_stream_tier"
+    bl_label = "设置 Bevy 流送层级"
+    bl_options = {"REGISTER", "UNDO"}
+
+    tier_id: StringProperty()
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
+        if not targets:
+            self.report({"WARNING"}, "未选中任何物体或激活集合为空")
+            return {"CANCELLED"}
+
+        color_rgba = _find_stream_tier_color(self.tier_id)
+        count = 0
+        for obj in targets:
+            if obj.get("bevy_stream_tier") != self.tier_id:
+                obj["bevy_stream_tier"] = self.tier_id
+            if settings.cull_dist > 0.0:
+                obj["bevy_cull_dist"] = float(settings.cull_dist)
+            elif "bevy_cull_dist" in obj and self.tier_id == "AUTO":
+                del obj["bevy_cull_dist"]
+
+            # 植被/半透明短距层级同时为 MESH3D_LOD/TRANS 收紧默认 LOD 剔除距离
+            if self.tier_id == "Foliage":
+                tag = obj.get("bevy_tag")
+                diag = _world_aabb_diagonal(obj)
+                if tag == "MESH3D_TRANS":
+                    obj["bevy_lod_dists"] = "16"
+                elif tag == "MESH3D_LOD":
+                    obj["bevy_lod_dists"] = "12,22,28" if diag >= 3.0 else "8,14,18"
+
+            obj.color = color_rgba
+            count += 1
+
+        _ensure_solid_object_color_view(context)
+        self.report({"INFO"}, f"已为 {count} 个物体设置流送层级 [{self.tier_id}]（已切换 Solid 颜色预览）")
+        return {"FINISHED"}
+
+
+class BEVY_OT_select_by_stream_tier(bpy.types.Operator):
+    """选中场景中所有带指定 bevy_stream_tier 的物体"""
+    bl_idname = "bevy.select_by_stream_tier"
+    bl_label = "按流送层级筛选选中"
+    bl_options = {"REGISTER", "UNDO"}
+
+    tier_id: StringProperty()
+
+    def execute(self, context):
+        bpy.ops.object.select_all(action="DESELECT")
+        matched = 0
+        for obj in context.scene.objects:
+            if obj.get("bevy_stream_tier") == self.tier_id:
+                obj.select_set(True)
+                matched += 1
+        self.report({"INFO"}, f"已选中 {matched} 个流送层级为 {self.tier_id} 的物体")
+        return {"FINISHED"}
+
+
+class BEVY_OT_auto_assign_stream_tiers(bpy.types.Operator):
+    """按世界包围盒尺寸与植被/半透明特征一键自动分配 5 级流送标签并着色预览"""
+    bl_idname = "bevy.auto_assign_stream_tiers"
+    bl_label = "按尺寸自动分配流送层级"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
+        if not targets:
+            targets = list(context.scene.objects)
+
+        counts = {tid: 0 for tid, _, _, _ in BEVY_STREAM_TIER_REGISTRY}
+        for obj in targets:
+            if obj.type != "MESH":
+                continue
+            tag = obj.get("bevy_tag", "")
+            if tag in {"GAME_SPAWN", "GAME_COLLIDER", "VIS_ROOM", "VIS_PORTAL"}:
+                continue
+
+            name_lower = obj.name.lower()
+            is_fol = (
+                tag in {"MESH3D_LOD", "MESH3D_TRANS"}
+                or bool(obj.get("bevy_foliage", False))
+                or any(kw in name_lower for kw in FOLIAGE_KEYWORDS)
+            )
+            diag = _world_aabb_diagonal(obj)
+            if is_fol:
+                tier_id = "Foliage"
+                if tag == "MESH3D_TRANS":
+                    obj["bevy_lod_dists"] = "16"
+                elif tag == "MESH3D_LOD":
+                    obj["bevy_lod_dists"] = "12,22,28" if diag >= 3.0 else "8,14,18"
+            elif diag >= 10.0:
+                tier_id = "Landmark"
+            elif diag >= 4.0:
+                tier_id = "Architecture"
+            elif diag >= 1.5:
+                tier_id = "Prop"
+            else:
+                tier_id = "Small"
+
+            obj["bevy_stream_tier"] = tier_id
+            obj.color = _find_stream_tier_color(tier_id)
+            counts[tier_id] += 1
+
+        _ensure_solid_object_color_view(context)
+        summary = ", ".join(f"{k}:{v}" for k, v in counts.items())
+        self.report({"INFO"}, f"自动分层完成 ({summary})")
+        return {"FINISHED"}
+
+
+class BEVY_OT_set_hlod_group(bpy.types.Operator):
+    """为选中物体或集合设置/清除手动 HLOD 分组（空串则退回自动网格 HLOD）"""
+    bl_idname = "bevy.set_hlod_group"
+    bl_label = "应用 HLOD 分组"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
+        if not targets:
+            self.report({"WARNING"}, "未选中任何物体或激活集合为空")
+            return {"CANCELLED"}
+
+        grp = settings.hlod_group.strip()
+        updated = 0
+        for obj in targets:
+            if not grp:
+                for key in ("bevy_hlod_group", "bevy_hlod_dist", "bevy_hlod_tris"):
+                    if key in obj:
+                        del obj[key]
+                updated += 1
+                continue
+
+            obj["bevy_hlod_group"] = grp
+            if settings.hlod_dist > 0.0:
+                obj["bevy_hlod_dist"] = float(settings.hlod_dist)
+            elif "bevy_hlod_dist" in obj:
+                del obj["bevy_hlod_dist"]
+            if settings.hlod_tris > 0:
+                obj["bevy_hlod_tris"] = int(settings.hlod_tris)
+            updated += 1
+
+        msg = (
+            f"已清除 {updated} 个物体的手动 HLOD 分组（回退自动网格）"
+            if not grp
+            else f"已将 {updated} 个物体绑定至 HLOD 分组 '{grp}' (dist={settings.hlod_dist:.0f}m, tris={settings.hlod_tris})"
+        )
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class BEVY_OT_set_hlod_exclude(bpy.types.Operator):
+    """切换物体是否被排除出 HLOD 合并（如动态门、室内小件）"""
+    bl_idname = "bevy.set_hlod_exclude"
+    bl_label = "切换 HLOD 排除状态"
+    bl_options = {"REGISTER", "UNDO"}
+
+    exclude: BoolProperty(default=True)
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = _collect_target_objects(context, settings.target_scope == "COLLECTION")
+        if not targets:
+            self.report({"WARNING"}, "未选中任何物体或激活集合为空")
+            return {"CANCELLED"}
+        for obj in targets:
+            if self.exclude:
+                obj["bevy_hlod_exclude"] = True
+            elif "bevy_hlod_exclude" in obj:
+                del obj["bevy_hlod_exclude"]
+        self.report(
+            {"INFO"},
+            f"已将 {len(targets)} 个物体设为 {'排除出 HLOD' if self.exclude else '允许参与 HLOD'}",
+        )
+        return {"FINISHED"}
+
+
+class BEVY_OT_select_by_hlod_group(bpy.types.Operator):
+    """按当前 HLOD 分组名称一键选中同组建筑与代理"""
+    bl_idname = "bevy.select_by_hlod_group"
+    bl_label = "选中同 HLOD 分组物体"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        grp = settings.hlod_group.strip()
+        if not grp:
+            self.report({"WARNING"}, "请先填写 HLOD 手动分组名称")
+            return {"CANCELLED"}
+        bpy.ops.object.select_all(action="DESELECT")
+        matched = 0
+        for obj in context.scene.objects:
+            if obj.get("bevy_hlod_group") == grp:
+                obj.select_set(True)
+                matched += 1
+        self.report({"INFO"}, f"已选中 HLOD 分组 '{grp}' 下的 {matched} 个物体")
+        return {"FINISHED"}
+
+
+class BEVY_OT_generate_hlod_proxy_draft(bpy.types.Operator):
+    """非破坏性复制选中建筑网格并塌陷合并为手工 HLOD 远景代理草稿（自动打标 HLOD_PROXY）"""
+    bl_idname = "bevy.generate_hlod_proxy_draft"
+    bl_label = "生成手工 HLOD 代理草稿"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.bevy_pipeline_settings
+        targets = [
+            obj
+            for obj in _collect_target_objects(context, settings.target_scope == "COLLECTION")
+            if obj.type == "MESH"
+            and obj.data
+            and obj.get("bevy_tag") not in {"HLOD_PROXY", "GAME_SPAWN", "GAME_COLLIDER", "VIS_ROOM", "VIS_PORTAL"}
+        ]
+        if not targets:
+            self.report({"WARNING"}, "请先选中至少一个要制作 HLOD 代理的静态建筑网格")
+            return {"CANCELLED"}
+
+        grp = settings.hlod_group.strip() or "hlod_group_01"
+        settings.hlod_group = grp
+        target_tris = max(200, int(settings.hlod_tris))
+
+        col = bpy.data.collections.get("HLOD_Proxies")
+        if col is None:
+            col = bpy.data.collections.new("HLOD_Proxies")
+            context.scene.collection.children.link(col)
+
+        copies = []
+        src_tris_total = 0
+        for src in targets:
+            src["bevy_hlod_group"] = grp
+            if settings.hlod_dist > 0.0:
+                src["bevy_hlod_dist"] = float(settings.hlod_dist)
+            src_tris_total += _estimate_obj_tris(src)
+
+            dup = src.copy()
+            dup.data = src.data.copy()
+            dup.matrix_world = src.matrix_world.copy()
+            col.objects.link(dup)
+            copies.append(dup)
+
+        bpy.ops.object.select_all(action="DESELECT")
+        for c in copies:
+            c.select_set(True)
+        context.view_layer.objects.active = copies[0]
+
+        if len(copies) > 1:
+            bpy.ops.object.join()
+        proxy_obj = context.view_layer.objects.active
+        proxy_obj.name = f"HLOD_Proxy_{grp}"
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+
+        cur_tris = _estimate_obj_tris(proxy_obj)
+        if cur_tris > target_tris and cur_tris > 0:
+            dec = proxy_obj.modifiers.new(name="HLOD_Decimate", type="DECIMATE")
+            dec.decimate_type = "COLLAPSE"
+            dec.ratio = max(0.01, min(1.0, float(target_tris) / float(cur_tris)))
+            try:
+                bpy.ops.object.modifier_apply(modifier=dec.name)
+            except Exception as exc:
+                print(f"[BevyPipeline] HLOD Decimate 应用失败，保留修改器: {exc}", flush=True)
+
+        if settings.hlod_draft_bake_atlas and proxy_obj.data:
+            try:
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.mesh.select_all(action="SELECT")
+                bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.02)
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception as exc:
+                try:
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                except Exception:
+                    pass
+                print(f"[BevyPipeline] HLOD Smart UV 展平跳过: {exc}", flush=True)
+
+        proxy_obj["bevy_tag"] = "HLOD_PROXY"
+        proxy_obj["bevy_hlod_group"] = grp
+        if settings.hlod_dist > 0.0:
+            proxy_obj["bevy_hlod_dist"] = float(settings.hlod_dist)
+        proxy_obj["bevy_cast_shadow"] = False
+        proxy_obj.color = (0.45, 0.30, 0.95, 1.0)
+
+        final_tris = _estimate_obj_tris(proxy_obj)
+        _ensure_solid_object_color_view(context)
+        self.report(
+            {"INFO"},
+            f"已生成手工 HLOD 代理 '{proxy_obj.name}' ({src_tris_total:,} -> {final_tris:,} tris, 组={grp})",
+        )
+        return {"FINISHED"}
+
+
 def _is_object_exportable(obj, visible_only: bool) -> bool:
     """判断物体在导出过滤下是否保留。"""
     if not visible_only:
@@ -741,7 +1171,12 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
     heavy_list = []
     hidden_skipped = 0
     total_est_tris = 0
+    foliage_est_tris = 0
     export_mesh_count = 0
+    vis_room_count = 0
+    vis_portal_count = 0
+    hlod_proxy_count = 0
+    hlod_groups = set()
     bbox_min = Vector((1e9, 1e9, 1e9))
     bbox_max = Vector((-1e9, -1e9, -1e9))
     has_bbox = False
@@ -750,6 +1185,18 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
         if not _is_object_exportable(obj, visible_only):
             hidden_skipped += 1
             continue
+
+        tag = obj.get("bevy_tag", "")
+        sg = str(obj.get("bevy_spawn_group", "")).upper()
+        if tag == "VIS_ROOM" or (tag == "GAME_SPAWN" and sg == "VIS_ROOM"):
+            vis_room_count += 1
+        elif tag == "VIS_PORTAL" or (tag == "GAME_SPAWN" and sg == "VIS_PORTAL"):
+            vis_portal_count += 1
+        elif tag == "HLOD_PROXY":
+            hlod_proxy_count += 1
+        hg = str(obj.get("bevy_hlod_group", "")).strip()
+        if hg:
+            hlod_groups.add(hg)
 
         if obj.type == "POINTCLOUD" or (
             obj.type == "MESH"
@@ -831,6 +1278,8 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
             obj.get("bevy_tag") == "MESH3D_LOD"
             or any(kw in obj.name.lower() for kw in FOLIAGE_KEYWORDS)
         )
+        if is_foliage_obj:
+            foliage_est_tris += est_tris
         if is_foliage_obj and est_tris > 100_000:
             issues["HIGH_POLY_FOLIAGE"].append(obj)
 
@@ -848,7 +1297,12 @@ def _collect_audit_issues(context, visible_only: bool, max_subsurf: int):
         "export_mesh_count": export_mesh_count,
         "hidden_skipped": hidden_skipped,
         "total_est_tris": total_est_tris,
+        "foliage_est_tris": foliage_est_tris,
         "unique_mats": len(unique_export_mats),
+        "vis_room_count": vis_room_count,
+        "vis_portal_count": vis_portal_count,
+        "hlod_group_count": len(hlod_groups),
+        "hlod_proxy_count": hlod_proxy_count,
         "world_extent": world_extent,
         "heavy_top5": heavy_list[:5],
         "issues": issues,
@@ -873,8 +1327,18 @@ class BEVY_OT_audit_scene(bpy.types.Operator):
             if report["export_mesh_count"] > 0 and 0.0 < max_dim < 3.0
             else f" | 世界尺寸: {ex:.1f}x{ey:.1f}x{ez:.1f}m"
         )
+        budget_alerts = []
+        if report["unique_mats"] > 250:
+            budget_alerts.append(f"材质超250({report['unique_mats']},需合并)")
+        if report["foliage_est_tris"] > 250_000:
+            budget_alerts.append(f"植物面数超250K({report['foliage_est_tris']:,})")
+        if max_dim > 80.0 and report["vis_room_count"] == 0:
+            budget_alerts.append("大场景未设VIS_ROOM/PORTAL")
+        alert_str = " | ".join(budget_alerts) if budget_alerts else "通过8cx/16G预算红线"
         lines = [
             f"网格: {report['export_mesh_count']} (过滤隐藏 {report['hidden_skipped']}) | 面数: {report['total_est_tris']:,} | 材质: {report['unique_mats']}{scale_warn}",
+            f"8cx/16G立项检查: {alert_str}",
+            f"HLOD组: {report['hlod_group_count']} | 手工Proxy: {report['hlod_proxy_count']} | 室内盒/门洞: {report['vis_room_count']}/{report['vis_portal_count']} | 植物总面: {report['foliage_est_tris']:,}",
             f"高细分(>L{settings.max_subsurf_level}): {len(issues['HEAVY_SUBSURF'])} | 材质风险: {len(issues['BAD_MATERIAL'])} | AlphaBlend: {len(issues['ALPHA_BLEND'])} | 点云/GN: {len(issues['POINTCLOUD_GN'])}",
             f"缺UV: {len(issues['MISSING_UV'])} | 退化面: {len(issues['DEGENERATE_MESH'])} | 高面植物: {len(issues['HIGH_POLY_FOLIAGE'])} | 异常缩放: {len(issues['BAD_SCALE'])} | 问题灯: {len(issues['ZERO_OR_AREA_LIGHT'])}",
         ]
@@ -2509,11 +2973,23 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
             cur_vlm_shadow = "参与 (静态)" if active.get("bevy_vlm_shadow", True) else "跳过 (动态植被)"
             cur_vlm_occ = "仅投影不铺砖" if active.get("bevy_vlm_occluder_only", False) else "正常铺砖"
             cur_foliage = "启用" if active.get("bevy_foliage", False) else "关闭"
+            cur_tier = active.get("bevy_stream_tier", "Auto (按尺寸)")
+            cur_cull = active.get("bevy_cull_dist", 0.0)
+            cull_str = f"{cur_cull:.1f}m" if cur_cull and cur_cull > 0.0 else "默认"
             status_box.label(text=f"当前物体: {active.name}", icon="OBJECT_DATA")
             status_box.label(text=f"当前角标: {cur_tag}", icon="BOOKMARKS")
+            status_box.label(text=f"流送层级: {cur_tier} (剔除: {cull_str})", icon="MOD_DECIM")
             status_box.label(text=f"实时阴影: {cur_shadow}", icon="LIGHT_SUN")
             status_box.label(text=f"VLM 烘焙阴影: {cur_vlm_shadow} | {cur_vlm_occ}", icon="SHADERFX")
             status_box.label(text=f"植物 Meshlet 简化: {cur_foliage}", icon="OUTLINER_OB_GREASEPENCIL")
+            if "bevy_hlod_group" in active:
+                hlod_d = active.get("bevy_hlod_dist", 0.0)
+                status_box.label(
+                    text=f"HLOD 组: {active['bevy_hlod_group']} (切换: {hlod_d:.0f}m)",
+                    icon="MESH_ICOSPHERE",
+                )
+            elif active.get("bevy_hlod_exclude", False):
+                status_box.label(text="HLOD: 已排除", icon="X")
             if "bevy_chunk" in active:
                 status_box.label(text=f"Chunk: {active['bevy_chunk']}")
         else:
@@ -2561,6 +3037,35 @@ class BEVY_PT_pipeline_panel(bpy.types.Panel):
         op_fol_off.enable_foliage = False
         tag_box.operator("bevy.disable_foliage_shadows", icon="OUTLINER_OB_FORCE_FIELD")
         tag_box.operator("bevy.clear_tag", icon="X")
+
+        # 流送层级（远景建筑常驻 + 小件/植被激进短距剔除）
+        tier_box = layout.box()
+        tier_box.label(text="流送层级（远景建筑保护 / 短距剔除）", icon="WORLD_DATA")
+        tier_box.prop(settings, "cull_dist")
+        for tid, tlabel, _tdesc, _tcol in BEVY_STREAM_TIER_REGISTRY:
+            row = tier_box.row(align=True)
+            op = row.operator("bevy.set_stream_tier", text=tlabel)
+            op.tier_id = tid
+            sel_op = row.operator("bevy.select_by_stream_tier", text="", icon="RESTRICT_SELECT_OFF")
+            sel_op.tier_id = tid
+        tier_box.operator("bevy.auto_assign_stream_tiers", icon="AUTO")
+
+        # 区块合并 HLOD（自动网格 + 手动分组 / 手工代理）
+        hlod_box = layout.box()
+        hlod_box.label(text="区块合并 HLOD（自动 / 手动代理）", icon="MESH_ICOSPHERE")
+        hlod_box.prop(settings, "hlod_group")
+        hlod_box.prop(settings, "hlod_dist")
+        hlod_box.prop(settings, "hlod_tris")
+        hlod_row = hlod_box.row(align=True)
+        hlod_row.operator("bevy.set_hlod_group", icon="GROUP")
+        hlod_row.operator("bevy.select_by_hlod_group", text="", icon="RESTRICT_SELECT_OFF")
+        hlod_ex_row = hlod_box.row(align=True)
+        op_ex_on = hlod_ex_row.operator("bevy.set_hlod_exclude", text="排除HLOD")
+        op_ex_on.exclude = True
+        op_ex_off = hlod_ex_row.operator("bevy.set_hlod_exclude", text="允许HLOD")
+        op_ex_off.exclude = False
+        hlod_box.prop(settings, "hlod_draft_bake_atlas")
+        hlod_box.operator("bevy.generate_hlod_proxy_draft", icon="MOD_DECIM")
 
         # 场景体检与非游戏资产净化区
         audit_box = layout.box()
@@ -2660,6 +3165,13 @@ CLASSES = (
     BEVY_OT_set_vlm_occluder_only,
     BEVY_OT_set_foliage_meshlet,
     BEVY_OT_disable_foliage_shadows,
+    BEVY_OT_set_stream_tier,
+    BEVY_OT_select_by_stream_tier,
+    BEVY_OT_auto_assign_stream_tiers,
+    BEVY_OT_set_hlod_group,
+    BEVY_OT_set_hlod_exclude,
+    BEVY_OT_select_by_hlod_group,
+    BEVY_OT_generate_hlod_proxy_draft,
     BEVY_OT_fix_zero_lights,
     BEVY_OT_export_glb,
     BEVY_OT_toggle_console,

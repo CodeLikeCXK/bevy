@@ -277,5 +277,6 @@ struct VirtualLightmapParams {
     near_rt_shadow_fade: vec4<f32>,
     zone_grid: vec4<f32>,
     primary_bounds_xz: vec4<f32>,
+    quality_params: vec4<f32>,
     zones: array<VirtualLightmapZone, 4>,
 }

@@ -116,23 +116,23 @@ pub fn init_meshlet_mesh_manager(
 
     let reserve_mb = GPU_RESERVE_MB.load(Ordering::Relaxed) as u64;
     if reserve_mb > 0 {
-        // 按实测的各缓冲占比拆分总预留量（positions/normals/uvs/indices 占约 96%）
+        // 按 4B 压缩 UV 后的实际各缓冲占比拆分总预留量（为 vertex_uvs 预留 22% 防止 352MiB 碎片扩容卡顿）
         let total = reserve_mb * 1024 * 1024;
         let part = |frac: f64| ((total as f64) * frac) as u64;
-        manager.vertex_positions.reserve(&render_device, part(0.200));
-        manager.vertex_normals.reserve(&render_device, part(0.290));
-        manager.vertex_uvs.reserve(&render_device, part(0.290));
-        manager.indices.reserve(&render_device, part(0.180));
+        manager.vertex_positions.reserve(&render_device, part(0.250));
+        manager.vertex_normals.reserve(&render_device, part(0.280));
+        manager.vertex_uvs.reserve(&render_device, part(0.220));
+        manager.indices.reserve(&render_device, part(0.210));
         manager.bvh_nodes.reserve(&render_device, part(0.004));
         manager.meshlets.reserve(&render_device, part(0.016));
         manager.meshlet_cull_data.reserve(&render_device, part(0.020));
         tracing::info!(
             "Meshlet GPU 缓冲已预留 {} MiB (positions {:.0} / normals {:.0} / uvs {:.0} / indices {:.0} MiB)，运行期不再逐步扩容",
             reserve_mb,
-            total as f64 * 0.200 / 1048576.0,
-            total as f64 * 0.290 / 1048576.0,
-            total as f64 * 0.290 / 1048576.0,
-            total as f64 * 0.180 / 1048576.0,
+            total as f64 * 0.250 / 1048576.0,
+            total as f64 * 0.280 / 1048576.0,
+            total as f64 * 0.220 / 1048576.0,
+            total as f64 * 0.210 / 1048576.0,
         );
     }
     commands.insert_resource(manager);

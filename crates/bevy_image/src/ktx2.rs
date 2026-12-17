@@ -69,6 +69,23 @@ pub fn ktx2_buffer_to_image(
     supported_compressed_formats: CompressedImageFormats,
     is_srgb: bool,
 ) -> Result<Image, TextureError> {
+    ktx2_buffer_to_image_with_max_size(buffer, supported_compressed_formats, is_srgb, None)
+}
+
+/// Converts KTX2 bytes to a bevy [`Image`] with an optional per-texture dimension cap override
+/// (`Some(0)` disables the runtime cap for HLOD atlases).
+///
+/// # Errors
+///
+/// Returns an error if the provided buffer contained invalid data, decompression fails, or transcoding
+/// of unsupported data formats fails.
+#[cfg(feature = "ktx2")]
+pub fn ktx2_buffer_to_image_with_max_size(
+    buffer: &[u8],
+    supported_compressed_formats: CompressedImageFormats,
+    is_srgb: bool,
+    max_size_override: Option<u32>,
+) -> Result<Image, TextureError> {
     let ktx2 = ktx2::Reader::new(buffer)
         .map_err(|err| TextureError::InvalidData(format!("Failed to parse ktx2 file: {err:?}")))?;
     let Header {
@@ -87,7 +104,7 @@ pub fn ktx2_buffer_to_image(
     let depth = depth.max(1);
 
     let mut base_mip = 0usize;
-    let max_size = runtime_ktx2_max_texture_size();
+    let max_size = max_size_override.unwrap_or_else(runtime_ktx2_max_texture_size);
     if max_size > 0
         && face_count == 1
         && layer_count == 1

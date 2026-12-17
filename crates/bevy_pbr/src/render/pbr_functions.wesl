@@ -482,20 +482,23 @@ fn apply_pbr_lighting(
     var vlm_grad = vec3<f32>(0.0);
     var vlm_has_grad = false;
     var vlm_used_fine_shadow = false;
+    var vlm_view_dist = 0.0f;
     @if(VIRTUAL_LIGHTMAP) {
-        let vlm_view_dist = length(view_bindings::view.world_position.xyz - in.world_position.xyz);
-        let vlm_sample = virtual_lightmap::sample_virtual_lightmap(
-            in.world_position.xyz,
-            normalize(in.world_normal),
-            vlm_view_dist,
-            in.V,
-        );
-        vlm_irradiance = vlm_sample.irradiance;
-        vlm_sun_shadow = vlm_sample.sun_shadow;
-        vlm_coverage = vlm_sample.coverage;
-        vlm_grad = vlm_sample.grad;
-        vlm_has_grad = vlm_sample.has_grad;
-        vlm_used_fine_shadow = vlm_sample.used_fine_shadow;
+        if ((in.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_SKIP_VIRTUAL_LIGHTMAP_BIT) == 0u) {
+            vlm_view_dist = length(view_bindings::view.world_position.xyz - in.world_position.xyz);
+            let vlm_sample = virtual_lightmap::sample_virtual_lightmap(
+                in.world_position.xyz,
+                normalize(in.world_normal),
+                vlm_view_dist,
+                in.V,
+            );
+            vlm_irradiance = vlm_sample.irradiance;
+            vlm_sun_shadow = vlm_sample.sun_shadow;
+            vlm_coverage = vlm_sample.coverage;
+            vlm_grad = vlm_sample.grad;
+            vlm_has_grad = vlm_sample.has_grad;
+            vlm_used_fine_shadow = vlm_sample.used_fine_shadow;
+        }
     }
 
     // Point lights (direct)
@@ -816,21 +819,23 @@ fn apply_pbr_lighting(
             );
             vlm_dir_mod = hemi_mod;
             @if(ENVIRONMENT_MAP) {
-                let env_geo = environment_map::sample_view_diffuse_irradiance(geo_n);
-                vlm_env_geo_luma = dot(env_geo, vlm_luma_weights);
-                if (vlm_env_geo_luma > 1e-4f && dot(in.N, geo_n) < 0.995f) {
-                    let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
-                    let floor_c = max(vlm_env_geo_luma * 0.22f, 1e-4f);
-                    let env_ratio = clamp(
-                        (env_n + vec3<f32>(floor_c)) / (env_geo + vec3<f32>(floor_c)),
-                        vec3<f32>(0.48f),
-                        vec3<f32>(1.55f),
-                    );
-                    vlm_dir_mod = clamp(
-                        env_ratio * mix(vec3<f32>(1.0f), hemi_mod, 0.35f),
-                        vec3<f32>(0.45f),
-                        vec3<f32>(1.65f),
-                    );
+                if (vlm_view_dist < 10.0f) {
+                    let env_geo = environment_map::sample_view_diffuse_irradiance(geo_n);
+                    vlm_env_geo_luma = dot(env_geo, vlm_luma_weights);
+                    if (vlm_env_geo_luma > 1e-4f && dot(in.N, geo_n) < 0.995f) {
+                        let env_n = environment_map::sample_view_diffuse_irradiance(in.N);
+                        let floor_c = max(vlm_env_geo_luma * 0.22f, 1e-4f);
+                        let env_ratio = clamp(
+                            (env_n + vec3<f32>(floor_c)) / (env_geo + vec3<f32>(floor_c)),
+                            vec3<f32>(0.48f),
+                            vec3<f32>(1.55f),
+                        );
+                        vlm_dir_mod = clamp(
+                            env_ratio * mix(vec3<f32>(1.0f), hemi_mod, 0.35f),
+                            vec3<f32>(0.45f),
+                            vec3<f32>(1.65f),
+                        );
+                    }
                 }
             }
         }

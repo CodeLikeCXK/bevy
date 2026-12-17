@@ -2,12 +2,16 @@ mod character_stub;
 mod hud;
 mod irradiance;
 mod lod_loader;
+mod scalability;
 mod scene_loader;
 mod skybox;
 mod streaming;
 mod vlm;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use bevy::{
     anti_alias::{
@@ -17,6 +21,7 @@ use bevy::{
     asset::io::AssetSourceBuilder,
     camera::RenderTarget,
     camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
+    core_pipeline::prepass::DepthPrepass,
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
     image::{
         set_runtime_ktx2_max_texture_size, ImageAddressMode, ImagePlugin, ImageSampler,
@@ -30,10 +35,12 @@ use bevy::{
     post_process::bloom::Bloom,
     prelude::*,
     render::{
+        batching::gpu_preprocessing::GpuPreprocessingSupport,
         diagnostic::RenderDiagnosticsPlugin,
+        occlusion_culling::OcclusionCulling,
         render_resource::{Extent3d, TextureFormat},
-        settings::{Backends, Dx12Compiler, WgpuSettings},
-        RenderPlugin,
+        settings::{Backends, Dx12Compiler, InstanceFlags, WgpuSettings},
+        ExtractSchedule, RenderApp, RenderPlugin,
     },
     window::{PresentMode, PrimaryWindow, WindowResized, WindowResolution},
 };
@@ -47,8 +54,12 @@ use scene_loader::{
     find_manifest_path, MeshletSceneConfig, MeshletSceneManifest, MeshletScenePlugin,
     SceneInitialView, SceneLightingZone, SceneWorldHdri,
 };
+use scalability::{
+    detect_total_ram_mb, resolve_scalability, QualityPreset, ResolvedScalability,
+    ScalabilityGovernor, SceneScaleStats, ShadowFilterChoice,
+};
 use skybox::{SkyboxConfig, SkyboxScenePlugin};
-use streaming::{StreamingConfig, StreamingPlugin};
+use streaming::{FarMaterialMode, RoomOcclusionConfig, StreamingConfig, StreamingPlugin};
 use vlm::{find_vlm_file_in_dir, ResolvedLightingZone, VlmConfig, VlmScenePlugin};
 
 #[derive(Parser, Debug)]
@@ -80,9 +91,45 @@ struct Cli {
     #[arg(long)]
     irradiance_intensity: Option<f32>,
 
+    /// 可扩展画质/预算预设: auto（按内存与场景规模自动适配）| low | medium | high | ultra
+    #[arg(long, default_value = "auto")]
+    quality: String,
+
+    /// 平行光阴影滤波模式: auto（VLM 减负时默认 Hardware2x2）| hardware2x2 | gaussian | temporal
+    #[arg(long, default_value = "auto")]
+    shadow_filter: String,
+
+    /// 场景 PBR 贴图各向异性过滤倍率 (1..=16；未指定时随 --quality 自动设定)
+    #[arg(long)]
+    anisotropy: Option<u16>,
+
+    /// 禁用 VLM v3 定向法线梯度（DirGI），并跳过梯度图集上传以节省 ~83MB 显存
+    #[arg(long, default_value_t = false)]
+    no_vlm_dir_gi: bool,
+
+    /// VLM 定向法线梯度（DirGI）最大采样距离（米，<=0 关闭梯度采样；未指定时随 --quality 自动设定）
+    #[arg(long)]
+    vlm_dir_gi_distance: Option<f32>,
+
+    /// VLM 双轴法线混合最大距离（米，<=0 关闭双轴混合；未指定时随 --quality 自动设定）
+    #[arg(long)]
+    vlm_dual_axis_distance: Option<f32>,
+
+    /// 强制将植被/叶片类 AlphaBlend 材质转为 AlphaMask 以消除树叶透明过绘
+    #[arg(long, default_value_t = false)]
+    foliage_alpha_mask: bool,
+
+    /// 禁止自动将植被类 AlphaBlend 材质转为 AlphaMask
+    #[arg(long, default_value_t = false)]
+    no_foliage_alpha_mask: bool,
+
     /// 禁用按距离流送（全部实例常驻）
     #[arg(long, default_value_t = false)]
     no_streaming: bool,
+
+    /// 即使场景被判定为 Compact（如 Sponza），也强制开启分块距离流送
+    #[arg(long, default_value_t = false)]
+    force_streaming: bool,
 
     /// 场景最大实时局部光激活上限（依靠视锥前向优先 + GPU Clustered Lighting；0 表示不限制）
     #[arg(long, default_value_t = 16)]
@@ -96,9 +143,21 @@ struct Cli {
     #[arg(long, default_value_t = 32)]
     max_mesh3d_spawns_per_frame: usize,
 
-    /// 运行期 `Mesh3d` 非透明植被 LOD 切换距离缩放因子（0.2..=2.0；< 1.0 可零重烘削减远景植被面数）
+    /// 运行期 `Mesh3d` 非透明植被 LOD 切换距离缩放因子（0.2..=2.0；未指定时随 --quality 自动设定）
+    #[arg(long)]
+    mesh3d_lod_scale: Option<f32>,
+
+    /// 常驻 `Mesh3d` 植被估算三角面总上限（0 表示不限制；未指定时随 --quality 自动设定，防止百万面植被压垮集显）
+    #[arg(long)]
+    max_mesh3d_tris: Option<usize>,
+
+    /// HLOD 切换距离倍率（默认 1.0；调小可更远保持 HLOD 以省内存，调大更早切入高精 Meshlet）
     #[arg(long, default_value_t = 1.0)]
-    mesh3d_lod_scale: f32,
+    hlod_distance_scale: f32,
+
+    /// 禁用离线区块合并 HLOD 代理，直接流送原始远景建筑（用于性能对照测试）
+    #[arg(long, default_value_t = false)]
+    no_hlod: bool,
 
     /// 手动覆盖初始相机世界坐标（格式 `x,y,z`，如 `--camera-pos -36,5,0`）
     #[arg(long, allow_hyphen_values = true)]
@@ -120,40 +179,96 @@ struct Cli {
     #[arg(long, default_value_t = 0.0)]
     mesh3d_unload_distance: f32,
 
+    /// 地标级大建筑（>=10m 或 bevy_stream_tier=Landmark）加载距离（米，0 表示全图常驻；未指定时随场景规模自动设定）
+    #[arg(long)]
+    landmark_load_distance: Option<f32>,
+
+    /// 地标级大建筑滞后卸载距离（米）
+    #[arg(long)]
+    landmark_unload_distance: Option<f32>,
+
+    /// 主建筑结构（4~10m 或 Architecture）加载距离（米）
+    #[arg(long)]
+    arch_load_distance: Option<f32>,
+
+    /// 主建筑结构滞后卸载距离（米）
+    #[arg(long)]
+    arch_unload_distance: Option<f32>,
+
+    /// 中型道具（1.5~4m 或 Prop）加载距离（米）
+    #[arg(long)]
+    prop_load_distance: Option<f32>,
+
+    /// 中型道具滞后卸载距离（米）
+    #[arg(long)]
+    prop_unload_distance: Option<f32>,
+
+    /// 近景小件（<1.5m 或 Small）加载距离（米）
+    #[arg(long)]
+    small_load_distance: Option<f32>,
+
+    /// 近景小件滞后卸载距离（米）
+    #[arg(long)]
+    small_unload_distance: Option<f32>,
+
+    /// 矮草/灌木/半透明件激进加载与硬消失距离（米）
+    #[arg(long)]
+    foliage_near_distance: Option<f32>,
+
+    /// 高大乔木/大型藤蔓激进加载与硬消失距离（米）
+    #[arg(long)]
+    foliage_far_distance: Option<f32>,
+
+    /// 常驻 Mesh3d_LOD 实例总数硬上限（超限时优先卸载最远植被，0 表示不限制）
+    #[arg(long, default_value_t = 2500)]
+    max_mesh3d_resident: usize,
+
+    /// 远景建筑（Landmark/Architecture）切换省贴图材质的距离阈值（米）
+    #[arg(long)]
+    far_material_distance: Option<f32>,
+
+    /// 超远距建筑（Landmark/Architecture）退化为零贴图纯色材质的距离阈值（米）
+    #[arg(long)]
+    color_material_distance: Option<f32>,
+
+    /// 远景建筑省贴图材质模式: albedo-only（仅留反照率省Normal/ORM）| color-only（纯材质底色）| full（关闭）
+    #[arg(long)]
+    far_material_mode: Option<String>,
+
     /// 双层流送 Layer 1 高精细节升格距离（米，结合前向速度预取焦点）
-    #[arg(long, default_value_t = 18.0)]
-    detail_distance: f32,
+    #[arg(long)]
+    detail_distance: Option<f32>,
 
     /// 双层流送 Layer 1 高精细节回落至 Layer 0 代理的卸载距离（米）
-    #[arg(long, default_value_t = 28.0)]
-    detail_unload_distance: f32,
+    #[arg(long)]
+    detail_unload_distance: Option<f32>,
 
     /// 双层流送 Layer 1 高精细节常驻预算上限 (MB)
-    #[arg(long, default_value_t = 450)]
-    detail_budget_mb: u64,
+    #[arg(long)]
+    detail_budget_mb: Option<u64>,
 
     /// 每帧最多发起的 Layer 1 高精网格异步升格数量
     #[arg(long, default_value_t = 2)]
     max_detail_upgrades_per_frame: usize,
 
     /// 运行期 2D `.ktx2` 贴图最大边长上限（像素，0 表示按磁盘原分辨率加载；设为 512 可无需重烘跳过 1024px 顶层 Mip 以节省 ~1GB 显存）
-    #[arg(long, default_value_t = 0)]
-    runtime_tex_max_size: u32,
+    #[arg(long)]
+    runtime_tex_max_size: Option<u32>,
 
     /// Meshlet 磁盘资产常驻预算上限 (MB，防止超大型场景突破 DX12 2GiB 单缓冲上限；0 表示不限制)
-    #[arg(long, default_value_t = 1800)]
-    meshlet_budget_mb: u64,
+    #[arg(long)]
+    meshlet_budget_mb: Option<u64>,
 
     /// 启动时一次性预留的 Meshlet GPU 几何缓冲总量 (MiB，0 表示关闭预留、运行期按需逐步扩容)。
     /// 逐步扩容时「旧缓冲 + 新缓冲」同时驻留，常驻约 2 GB 时会因瞬时峰值触发 Out of Memory；
     /// 建议设为略高于 --meshlet-budget-mb 的值（例如预算 2200 -> 预留 2600）。
-    #[arg(long, default_value_t = 0)]
-    gpu_reserve_mb: u32,
+    #[arg(long)]
+    gpu_reserve_mb: Option<u32>,
 
     /// VLM 光照贴图 Level 0（精细 texel）使用的最大视距（米）；超过后改用 2 倍粗的 Level 1，
     /// 远处高大穹顶/天花板出现方块状光照时可调大（会增加精细 tile 的采样范围）
-    #[arg(long, default_value_t = 15.0)]
-    vlm_level0_distance: f32,
+    #[arg(long)]
+    vlm_level0_distance: Option<f32>,
     /// 窗口渲染宽度（像素，默认 960 适配 8cx Gen 3 等集显以兼顾阴影与 30+ FPS；可指定 1280）
     #[arg(long, default_value_t = 960)]
     width: u32,
@@ -166,9 +281,9 @@ struct Cli {
     #[arg(long, default_value_t = 1.0)]
     scale_factor: f32,
 
-    /// 平行光阴影贴图尺寸（2 的幂，默认 512 适配集显配合 VLM 静态阴影；0 表示关闭实时阴影投射）
-    #[arg(long, default_value_t = 512)]
-    shadow_size: usize,
+    /// 平行光阴影贴图尺寸（2 的幂，0 表示关闭实时阴影投射；未指定时随 --quality 自动设定）
+    #[arg(long)]
+    shadow_size: Option<usize>,
 
     /// 平行光阴影覆盖最远半径（米）
     #[arg(long, default_value_t = 12.0)]
@@ -197,6 +312,22 @@ struct Cli {
     /// 开启 GPU Pass 级耗时诊断日志（RenderDiagnosticsPlugin）
     #[arg(long, default_value_t = false)]
     gpu_profile: bool,
+
+    /// 开启轻量级 GPU Debug Markers / Shader 调试信息（wgpu InstanceFlags::DEBUG，不影响正常帧率）
+    #[arg(long, default_value_t = false)]
+    gpu_debug: bool,
+
+    /// 开启重型 DX12/Vulkan API 校验层（InstanceFlags::VALIDATION，会严重拖慢帧率，仅用于排查 DeviceLost/Validation）
+    #[arg(long, default_value_t = false)]
+    gpu_validation: bool,
+
+    /// 开启每 2 秒一次的流送诊断摘要日志（输出 Base/Detail/M3D 占用与 HLOD 缺块详情）
+    #[arg(long, default_value_t = false)]
+    debug_stream: bool,
+
+    /// 覆盖日志过滤表达式（例如 info,wgpu=warn,naga=warn,action_renderer=debug）
+    #[arg(long)]
+    log_filter: Option<String>,
 
     /// 开启 Bloom 泛光后处理（默认关闭以节省集显显存带宽）
     #[arg(long, default_value_t = false)]
@@ -266,13 +397,13 @@ struct Cli {
     #[arg(long, default_value_t = 0.0)]
     max_render_scale: f32,
 
-    /// 固定 3D 内部渲染宽度（像素，0 表示跟随窗口尺寸 × --render-scale；指定后窗口拖拽缩放不跌破该基准）
-    #[arg(long, default_value_t = 0)]
-    internal_width: u32,
+    /// 固定 3D 内部渲染宽度（像素，0 表示跟随窗口尺寸 × --render-scale；未指定时随 --quality 与场景自动设定）
+    #[arg(long)]
+    internal_width: Option<u32>,
 
     /// 固定 3D 内部渲染高度（像素，0 表示跟随窗口尺寸 × --render-scale）
-    #[arg(long, default_value_t = 0)]
-    internal_height: u32,
+    #[arg(long)]
+    internal_height: Option<u32>,
 
     /// 内置 Contrast Adaptive Sharpening (CAS) 锐化强度 (0.0..=1.0；<= 0 表示关闭，仅作用于 3D 相机后处理)
     #[arg(long, default_value_t = 0.0)]
@@ -286,25 +417,25 @@ struct Cli {
     #[arg(long)]
     vlm: Option<String>,
 
-    /// Virtual Lightmap 烘焙漫反射强度倍率（默认 1.0，运行时可按 ; / ' 微调）
-    #[arg(long, default_value_t = 1.0)]
-    vlm_intensity: f32,
+    /// Virtual Lightmap 烘焙漫反射强度倍率（未指定时随场景规模自动设定，运行时可按 ; / ' 微调）
+    #[arg(long)]
+    vlm_intensity: Option<f32>,
 
-    /// 启用 VLM 时仍在近景 (0..~14m) 保留静态场景实时太阳阴影（默认开启，平滑过渡至 VLM 静态阴影；可用 --no-static-realtime-shadows 关闭）
-    #[arg(long, default_value_t = false)]
+    /// 启用 VLM 时仍在近景 (0..~14m) 保留静态场景实时太阳阴影（默认关闭，仅动态角色投射实时阴影以防室内门洞漏光与浮雕锯齿）
+    #[arg(long, visible_alias = "static-rt-shadows", default_value_t = false)]
     static_realtime_shadows: bool,
 
     /// 禁用启用 VLM 时的近景静态实时太阳阴影，仅动态角色投射实时阴影（静态表面纯用 VLM）
     #[arg(long, default_value_t = false)]
     no_static_realtime_shadows: bool,
 
-    /// Meshlet 屏幕空间 LOD 误差阈值（渲染像素，默认 0.45 保持近景几何结构完整性；可用 , / . 键实时调节）
-    #[arg(long, default_value_t = 0.45)]
-    meshlet_lod_error: f32,
+    /// Meshlet 屏幕空间 LOD 误差阈值（渲染像素，未指定时随 --quality 自动设定；可用 , / . 键实时调节）
+    #[arg(long)]
+    meshlet_lod_error: Option<f32>,
 
-    /// 远景 Meshlet 屏幕 LOD 误差阈值（渲染像素，默认 1.8；<= --meshlet-lod-error 或 <= 0 表示全距离统一阈值）
-    #[arg(long, default_value_t = 1.8)]
-    meshlet_lod_far_error: f32,
+    /// 远景 Meshlet 屏幕 LOD 误差阈值（渲染像素，<= --meshlet-lod-error 或 <= 0 表示全距离统一阈值）
+    #[arg(long)]
+    meshlet_lod_far_error: Option<f32>,
 
     /// Meshlet 远景 LOD 放宽起始距离（米，实例包围球距相机距离）
     #[arg(long, default_value_t = 6.0)]
@@ -322,17 +453,83 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_auto_lod: bool,
 
-    /// Meshlet LOD 自动调节的目标帧率 (FPS，默认 60.0)
-    #[arg(long, default_value_t = 60.0)]
-    target_fps: f32,
+    /// Meshlet LOD 自动调节的目标帧率 (FPS，未指定时随 --quality 与场景自动设定)
+    #[arg(long)]
+    target_fps: Option<f32>,
 
-    /// AutoLOD 放宽时的近景最大误差上限（渲染像素，默认 1.40）
-    #[arg(long, default_value_t = 1.40)]
-    auto_lod_max_near: f32,
+    /// AutoLOD 放宽时的近景最大误差上限（渲染像素）
+    #[arg(long)]
+    auto_lod_max_near: Option<f32>,
 
-    /// AutoLOD 放宽时的远景最大误差上限（渲染像素，默认 4.80）
-    #[arg(long, default_value_t = 4.80)]
-    auto_lod_max_far: f32,
+    /// AutoLOD 放宽时的远景最大误差上限（渲染像素）
+    #[arg(long)]
+    auto_lod_max_far: Option<f32>,
+
+    /// 禁用基于 Room/Portal 的室内外区块遮挡剔除（默认开启，进入大殿后自动隐藏门洞视野外的外部区块）
+    #[arg(long, default_value_t = false)]
+    no_room_occlusion: bool,
+
+    /// 为标准 Mesh3d / HLOD 启用实验性 GPU Hi-Z 遮挡剔除（会挂载 DepthPrepass + OcclusionCulling；默认关闭以防与 meshlet_prepass 冲突）
+    #[arg(long, default_value_t = false)]
+    gpu_occlusion_culling: bool,
+
+    /// 动作游戏移动/冲刺速度上限 (m/s，Shift 加速)；默认 8.0 m/s 匹配无缝流送评测标准
+    #[arg(long, default_value_t = 8.0)]
+    camera_speed: f32,
+
+    /// 普通步行速度 (m/s)；默认 4.5 m/s
+    #[arg(long, default_value_t = 4.5)]
+    walk_speed: f32,
+
+    /// 解锁鼠标滚轮自由缩放相机速度（默认开启 Walk/Action 限速模式，按 [C] 可在运行期切换 Walk / Action / Free）
+    #[arg(long, default_value_t = false)]
+    unlock_camera_speed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraSpeedPreset {
+    Walk,
+    Action,
+    Free,
+}
+
+#[derive(Resource, Clone, Debug)]
+pub struct CameraSpeedConfig {
+    pub preset: CameraSpeedPreset,
+    pub action_walk_speed: f32,
+    pub action_run_speed: f32,
+    pub scroll_unlocked: bool,
+}
+
+impl CameraSpeedConfig {
+    pub fn active_speeds(&self) -> (f32, f32, f32) {
+        let locked_scroll = if self.scroll_unlocked { 0.06 } else { 0.0 };
+        match self.preset {
+            CameraSpeedPreset::Walk => (3.0, 4.5, locked_scroll),
+            CameraSpeedPreset::Action => (
+                self.action_walk_speed,
+                self.action_run_speed,
+                locked_scroll,
+            ),
+            CameraSpeedPreset::Free => (14.0, 28.0, 0.1),
+        }
+    }
+
+    pub fn cycle_next(&mut self) {
+        self.preset = match self.preset {
+            CameraSpeedPreset::Action => CameraSpeedPreset::Free,
+            CameraSpeedPreset::Free => CameraSpeedPreset::Walk,
+            CameraSpeedPreset::Walk => CameraSpeedPreset::Action,
+        };
+    }
+
+    pub fn label(&self) -> String {
+        match self.preset {
+            CameraSpeedPreset::Walk => "Walk 4.5m/s".to_string(),
+            CameraSpeedPreset::Action => format!("Action {:.1}m/s", self.action_run_speed),
+            CameraSpeedPreset::Free => "Free 28m/s".to_string(),
+        }
+    }
 }
 
 #[derive(Resource, Clone)]
@@ -351,6 +548,8 @@ pub struct AutoMeshletLod {
 struct RenderOptions {
     enable_bloom: bool,
     cas_strength: f32,
+    shadow_filter: ShadowFilterChoice,
+    gpu_occlusion_culling: bool,
 }
 
 #[derive(Resource, Clone, Copy, Debug)]
@@ -441,9 +640,10 @@ struct PeekedManifestExtras {
     irradiance_bounds_min: Option<[f32; 3]>,
     irradiance_bounds_max: Option<[f32; 3]>,
     lighting_zones: Vec<SceneLightingZone>,
+    scale_stats: SceneScaleStats,
 }
 
-fn peek_manifest_extras(scene_dir: &Path, manifest_file: Option<&str>) -> PeekedManifestExtras {
+fn peek_manifest_extras(scene_dir: &Path, manifest_file: Option<&str>, no_hlod: bool) -> PeekedManifestExtras {
     let Some(manifest_path) = find_manifest_path(scene_dir, manifest_file) else {
         return PeekedManifestExtras::default();
     };
@@ -453,6 +653,30 @@ fn peek_manifest_extras(scene_dir: &Path, manifest_file: Option<&str>) -> Peeked
     let Ok(manifest) = serde_json::from_slice::<MeshletSceneManifest>(&bytes) else {
         return PeekedManifestExtras::default();
     };
+    let mut unique_meshes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut has_proxies = false;
+    let mut estimated_meshlet_disk_bytes = 0u64;
+    for inst in &manifest.meshlet_instances {
+        if inst.proxy_mesh.is_some() {
+            has_proxies = true;
+        }
+        if unique_meshes.insert(inst.mesh.as_str()) {
+            let mesh_path = scene_dir.join(inst.mesh.replace('\\', "/"));
+            estimated_meshlet_disk_bytes = estimated_meshlet_disk_bytes
+                .saturating_add(std::fs::metadata(&mesh_path).map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    let hlod_cluster_count = manifest.hlod_clusters.len();
+    let scale_stats = SceneScaleStats {
+        meshlet_instance_count: manifest.meshlet_instances.len(),
+        mesh3d_instance_count: manifest.mesh3d_instances.len(),
+        material_count: manifest.materials.len(),
+        lighting_zone_count: manifest.lighting_zones.len(),
+        has_proxies,
+        estimated_meshlet_disk_bytes,
+        has_hlod: !no_hlod && hlod_cluster_count > 0,
+        hlod_cluster_count,
+    };
     PeekedManifestExtras {
         world_hdri: manifest.world_hdri,
         vlm_file: manifest.vlm_file,
@@ -460,6 +684,7 @@ fn peek_manifest_extras(scene_dir: &Path, manifest_file: Option<&str>) -> Peeked
         irradiance_bounds_min: manifest.irradiance_bounds_min,
         irradiance_bounds_max: manifest.irradiance_bounds_max,
         lighting_zones: manifest.lighting_zones,
+        scale_stats,
     }
 }
 
@@ -479,8 +704,6 @@ fn resolve_scene_or_external_asset(
 
 fn main() {
     let cli = Cli::parse();
-    set_meshlet_gpu_reserve_mb(cli.gpu_reserve_mb);
-    set_runtime_ktx2_max_texture_size(cli.runtime_tex_max_size);
     let bevy_assets_dir = resolve_bevy_assets_dir();
     let scene_dir_str = cli.scene_dir.to_string_lossy().to_string();
 
@@ -490,7 +713,7 @@ fn main() {
         AssetSourceBuilder::platform_default(&scene_dir_str, None),
     );
 
-    let peeked = peek_manifest_extras(&cli.scene_dir, cli.manifest.as_deref());
+    let peeked = peek_manifest_extras(&cli.scene_dir, cli.manifest.as_deref(), cli.no_hlod);
     let manifest_hdri = if cli.no_skybox {
         None
     } else {
@@ -554,21 +777,154 @@ fn main() {
     });
     let vlm_active = vlm_asset_path.is_some() || !resolved_zones.is_empty();
     let static_rt_shadows = cli.static_realtime_shadows && !cli.no_static_realtime_shadows;
-    let near_rt_shadow_fade = if vlm_active && static_rt_shadows && cli.shadow_size > 0 {
-        let near_max = cli.first_cascade_distance.clamp(8.0, 18.0);
-        Vec2::new(near_max * 0.72, near_max * 0.95)
+
+    let total_ram_mb = detect_total_ram_mb();
+    let requested_quality = QualityPreset::from_cli_str(&cli.quality);
+    let scalability = resolve_scalability(
+        requested_quality,
+        total_ram_mb,
+        &peeked.scale_stats,
+        vlm_active,
+        static_rt_shadows,
+    );
+
+    let resolved_shadow_filter = match ShadowFilterChoice::from_cli_str(&cli.shadow_filter) {
+        ShadowFilterChoice::Auto => scalability.shadow_filter,
+        explicit => explicit,
+    };
+    let resolved_anisotropy = cli.anisotropy.unwrap_or(scalability.anisotropy_clamp).clamp(1, 16);
+    let resolved_foliage_alpha_mask = if cli.no_foliage_alpha_mask {
+        false
+    } else if cli.foliage_alpha_mask {
+        true
+    } else {
+        scalability.foliage_alpha_mask
+    };
+    let resolved_no_streaming = if cli.force_streaming {
+        false
+    } else {
+        cli.no_streaming || scalability.no_streaming
+    };
+    let resolved_runtime_tex_max_size = cli
+        .runtime_tex_max_size
+        .unwrap_or(scalability.runtime_tex_max_size);
+    let resolved_gpu_reserve_mb = cli.gpu_reserve_mb.unwrap_or(scalability.gpu_reserve_mb);
+    let resolved_meshlet_budget_mb = cli
+        .meshlet_budget_mb
+        .unwrap_or(scalability.meshlet_budget_mb);
+    let resolved_detail_budget_mb = cli
+        .detail_budget_mb
+        .unwrap_or(scalability.detail_budget_mb);
+    let resolved_detail_distance = cli.detail_distance.unwrap_or(scalability.detail_distance);
+    let resolved_detail_unload_distance = cli
+        .detail_unload_distance
+        .unwrap_or_else(|| scalability.detail_unload_distance.max(resolved_detail_distance + 6.0));
+    let resolved_landmark_load_distance = cli
+        .landmark_load_distance
+        .unwrap_or(scalability.landmark_load_distance);
+    let resolved_landmark_unload_distance = cli
+        .landmark_unload_distance
+        .unwrap_or_else(|| {
+            if resolved_landmark_load_distance <= 0.0 {
+                0.0
+            } else {
+                resolved_landmark_load_distance + 40.0
+            }
+        });
+    let resolved_arch_load_distance = cli
+        .arch_load_distance
+        .unwrap_or(scalability.arch_load_distance);
+    let resolved_arch_unload_distance = cli
+        .arch_unload_distance
+        .unwrap_or(resolved_arch_load_distance + 20.0);
+    let resolved_prop_load_distance = cli
+        .prop_load_distance
+        .unwrap_or(scalability.prop_load_distance);
+    let resolved_prop_unload_distance = cli
+        .prop_unload_distance
+        .unwrap_or(resolved_prop_load_distance + 12.0);
+    let resolved_small_load_distance = cli
+        .small_load_distance
+        .unwrap_or(scalability.small_load_distance);
+    let resolved_small_unload_distance = cli
+        .small_unload_distance
+        .unwrap_or(resolved_small_load_distance + 8.0);
+    let resolved_foliage_near_distance = cli
+        .foliage_near_distance
+        .unwrap_or(scalability.foliage_near_distance);
+    let resolved_foliage_far_distance = cli
+        .foliage_far_distance
+        .unwrap_or(scalability.foliage_far_distance);
+    let resolved_far_material_distance = cli
+        .far_material_distance
+        .unwrap_or(scalability.far_material_distance);
+    let resolved_color_material_distance = cli
+        .color_material_distance
+        .unwrap_or(scalability.color_material_distance);
+    let resolved_far_material_mode = cli
+        .far_material_mode
+        .as_deref()
+        .map(FarMaterialMode::from_cli_str)
+        .unwrap_or(scalability.far_material_mode);
+    let resolved_vlm_level0_distance = cli
+        .vlm_level0_distance
+        .unwrap_or(scalability.vlm_level0_distance)
+        .max(1.0);
+    let resolved_dir_gi_distance = if cli.no_vlm_dir_gi {
+        0.0
+    } else {
+        cli.vlm_dir_gi_distance
+            .unwrap_or(scalability.vlm_dir_gi_max_distance)
+            .max(0.0)
+    };
+    let resolved_dual_axis_distance = cli
+        .vlm_dual_axis_distance
+        .unwrap_or(scalability.vlm_dual_axis_max_distance)
+        .max(0.0);
+    let resolved_shadow_size = cli.shadow_size.unwrap_or(scalability.shadow_size);
+    let resolved_internal_width = cli.internal_width.unwrap_or(scalability.internal_width);
+    let resolved_internal_height = cli.internal_height.unwrap_or(scalability.internal_height);
+    let resolved_lod_error = cli.meshlet_lod_error.unwrap_or(scalability.meshlet_lod_error);
+    let resolved_lod_far_error = cli
+        .meshlet_lod_far_error
+        .unwrap_or(scalability.meshlet_lod_far_error);
+    let resolved_target_fps = cli.target_fps.unwrap_or(scalability.target_fps);
+    let resolved_auto_lod_max_near = cli
+        .auto_lod_max_near
+        .unwrap_or(scalability.auto_lod_max_near);
+    let resolved_auto_lod_max_far = cli.auto_lod_max_far.unwrap_or(scalability.auto_lod_max_far);
+
+    set_meshlet_gpu_reserve_mb(resolved_gpu_reserve_mb);
+    set_runtime_ktx2_max_texture_size(resolved_runtime_tex_max_size);
+
+    let near_rt_shadow_fade = if vlm_active && static_rt_shadows && resolved_shadow_size > 0 {
+        let max_cov = if cli.shadow_cascades.clamp(1, 4) <= 1 {
+            cli.shadow_distance.min(cli.first_cascade_distance.max(8.0))
+        } else {
+            cli.first_cascade_distance
+        };
+        let near_max = max_cov.clamp(6.0, 16.0);
+        Vec2::new(near_max * 0.55, near_max * 0.88)
     } else {
         Vec2::ZERO
     };
+    let resolved_vlm_intensity = cli.vlm_intensity.unwrap_or(scalability.vlm_intensity);
+    let resolved_mesh3d_lod_scale = cli.mesh3d_lod_scale.unwrap_or(scalability.mesh3d_lod_scale);
+    let resolved_max_mesh3d_tris = cli.max_mesh3d_tris.unwrap_or(scalability.max_mesh3d_tris);
     let vlm_config = VlmConfig {
         asset_path: vlm_asset_path,
         zones: resolved_zones.clone(),
         enabled: vlm_active,
-        intensity: cli.vlm_intensity,
-        level0_max_distance: cli.vlm_level0_distance.max(1.0),
+        intensity: resolved_vlm_intensity,
+        level0_max_distance: resolved_vlm_level0_distance,
         near_rt_shadow_fade,
+        allow_dir_gi: !cli.no_vlm_dir_gi,
+        dir_gi_max_distance: resolved_dir_gi_distance,
+        dual_axis_max_distance: resolved_dual_axis_distance,
+        level_blend_start: scalability.vlm_level_blend_start,
         ..default()
     };
+    let vlm_governor = ScalabilityGovernor::new(resolved_dir_gi_distance, resolved_dual_axis_distance);
 
     // 解析 3D Irradiance Volume：
     // 1. CLI 显式覆盖 (--irradiance-ktx2 / --irradiance-meta)
@@ -675,9 +1031,9 @@ fn main() {
         enabled: !cli.no_skybox,
     };
 
-    let shadows_enabled = cli.shadow_size > 0;
+    let shadows_enabled = resolved_shadow_size > 0;
     let shadow_map_size = if shadows_enabled {
-        cli.shadow_size.next_power_of_two().max(256)
+        resolved_shadow_size.next_power_of_two().max(256)
     } else {
         256
     };
@@ -685,7 +1041,7 @@ fn main() {
     // 将默认贴图寻址模式设为 Repeat + 各向异性过滤，作为平铺 UV（Sponza/Bistro 墙砖/地面）的全局兜底
     let mut default_sampler = ImageSamplerDescriptor::linear();
     default_sampler.set_address_mode(ImageAddressMode::Repeat);
-    default_sampler.anisotropy_clamp = 4;
+    default_sampler.anisotropy_clamp = resolved_anisotropy;
 
     let mut render_scale = cli.render_scale.clamp(0.25, 1.0);
     let min_drs = cli.min_render_scale.clamp(0.25, 1.0);
@@ -729,7 +1085,7 @@ fn main() {
         ((cli.width as f32) * cli.scale_factor).round().max(1.0) as u32,
         ((cli.height as f32) * cli.scale_factor).round().max(1.0) as u32,
     );
-    let fixed_internal_size = match (cli.internal_width, cli.internal_height) {
+    let fixed_internal_size = match (resolved_internal_width, resolved_internal_height) {
         (w, h) if w > 0 && h > 0 => Some(UVec2::new(w.max(64), h.max(64))),
         (w, 0) if w > 0 => {
             let h = ((w as f32) * (initial_output_size.y.max(1) as f32)
@@ -750,15 +1106,15 @@ fn main() {
     let initial_internal_size =
         compute_scaled_size(initial_output_size, render_scale, fixed_internal_size);
 
-    let lod_near_error = if cli.meshlet_lod_error.is_finite() {
-        cli.meshlet_lod_error.clamp(0.1, 8.0)
+    let lod_near_error = if resolved_lod_error.is_finite() {
+        resolved_lod_error.clamp(0.1, 8.0)
     } else {
         0.5
     };
-    let lod_far_error = if cli.meshlet_lod_far_error.is_finite()
-        && cli.meshlet_lod_far_error > lod_near_error + 0.001
+    let lod_far_error = if resolved_lod_far_error.is_finite()
+        && resolved_lod_far_error > lod_near_error + 0.001
     {
-        Some(cli.meshlet_lod_far_error.clamp(lod_near_error, 8.0))
+        Some(resolved_lod_far_error.clamp(lod_near_error, 8.0))
     } else {
         None
     };
@@ -786,15 +1142,13 @@ fn main() {
     };
 
     let base_far_error = lod_far_error.unwrap_or(lod_near_error.max(1.8));
-    let max_near_error = cli
-        .auto_lod_max_near
+    let max_near_error = resolved_auto_lod_max_near
         .clamp(lod_near_error.max(0.25), 8.0);
-    let max_far_error = cli
-        .auto_lod_max_far
+    let max_far_error = resolved_auto_lod_max_far
         .clamp(base_far_error.max(max_near_error + 0.4), 10.0);
     let auto_meshlet_lod = AutoMeshletLod {
         enabled: !cli.no_auto_lod,
-        target_fps: cli.target_fps.clamp(24.0, 120.0),
+        target_fps: resolved_target_fps.clamp(24.0, 120.0),
         base_near_error: lod_near_error,
         base_far_error,
         max_near_error,
@@ -803,9 +1157,26 @@ fn main() {
         motion_boost: 1.0,
     };
 
+    let mut wgpu_instance_flags = WgpuSettings::default().instance_flags;
+    if cli.gpu_debug {
+        wgpu_instance_flags.insert(InstanceFlags::DEBUG);
+    }
+    if cli.gpu_validation {
+        wgpu_instance_flags.insert(InstanceFlags::VALIDATION);
+    } else {
+        wgpu_instance_flags.remove(InstanceFlags::VALIDATION);
+    }
+    let resolved_log_filter = cli
+        .log_filter
+        .clone()
+        .or_else(|| std::env::var("RUST_LOG").ok())
+        .unwrap_or_else(|| "info,wgpu=warn,naga=warn".to_string());
+
     app.insert_resource(meshlet_lod_settings)
         .insert_resource(auto_meshlet_lod)
         .insert_resource(dynamic_render_scale)
+        .insert_resource(scalability.clone())
+        .insert_resource(vlm_governor)
         .insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
         brightness: 0.02,
@@ -821,6 +1192,8 @@ fn main() {
         } else {
             0.0
         },
+        shadow_filter: resolved_shadow_filter,
+        gpu_occlusion_culling: cli.gpu_occlusion_culling,
     })
     .insert_resource(RenderResolutionConfig {
         scale: render_scale,
@@ -846,6 +1219,10 @@ fn main() {
         default_point_lumens: cli.default_point_lumens,
         vlm_active,
         static_realtime_shadows: static_rt_shadows,
+        anisotropy_clamp: resolved_anisotropy,
+        foliage_alpha_mask: resolved_foliage_alpha_mask,
+        effective_shadow_cascades: cli.shadow_cascades.clamp(1, 4),
+        shadow_filter_label: resolved_shadow_filter.label().to_string(),
     })
     .insert_resource(irradiance_config)
     .insert_resource(vlm_config)
@@ -854,32 +1231,67 @@ fn main() {
         cli.camera_pos.as_deref().and_then(parse_vec3_csv),
     ))
     .insert_resource(StreamingConfig {
-        enabled: !cli.no_streaming,
+        enabled: !resolved_no_streaming,
         load_distance: cli.load_distance,
         unload_distance: cli.unload_distance.max(cli.load_distance + 8.0),
         mesh3d_load_distance: cli.mesh3d_load_distance.max(0.0),
         mesh3d_unload_distance: cli.mesh3d_unload_distance.max(0.0),
+        landmark_load_distance: resolved_landmark_load_distance.max(0.0),
+        landmark_unload_distance: if resolved_landmark_load_distance <= 0.0 {
+            0.0
+        } else {
+            resolved_landmark_unload_distance
+                .max(resolved_landmark_load_distance + 15.0)
+        },
+        arch_load_distance: resolved_arch_load_distance.max(10.0),
+        arch_unload_distance: resolved_arch_unload_distance.max(resolved_arch_load_distance + 12.0),
+        prop_load_distance: resolved_prop_load_distance.max(6.0),
+        prop_unload_distance: resolved_prop_unload_distance.max(resolved_prop_load_distance + 8.0),
+        small_load_distance: resolved_small_load_distance.max(4.0),
+        small_unload_distance: resolved_small_unload_distance.max(resolved_small_load_distance + 6.0),
+        foliage_near_distance: resolved_foliage_near_distance.max(4.0),
+        foliage_far_distance: resolved_foliage_far_distance.max(6.0),
+        max_mesh3d_resident: cli.max_mesh3d_resident,
+        max_mesh3d_tris: resolved_max_mesh3d_tris,
+        far_material_distance: resolved_far_material_distance.max(8.0),
+        color_material_distance: resolved_color_material_distance.max(resolved_far_material_distance + 15.0),
+        far_material_mode: resolved_far_material_mode,
         max_spawns_per_frame: cli.max_spawns_per_frame,
         max_mesh3d_spawns_per_frame: cli.max_mesh3d_spawns_per_frame,
-        meshlet_budget_bytes: cli.meshlet_budget_mb.saturating_mul(1024 * 1024),
-        total_meshlet_budget_bytes: if cli.gpu_reserve_mb > 0 {
-            ((cli.gpu_reserve_mb as u64) * 90 / 100).saturating_mul(1024 * 1024)
+        meshlet_budget_bytes: resolved_meshlet_budget_mb.saturating_mul(1024 * 1024),
+        total_meshlet_budget_bytes: if !resolved_no_streaming
+            && resolved_meshlet_budget_mb > 0
+            && resolved_gpu_reserve_mb > 0
+        {
+            // 磁盘 .meshlet_mesh 含 LZ4 压缩（解压进 GPU 后膨胀约 1.35x~1.6x）；
+            // 将磁盘总盘预算封顶在预留缓冲的 58%，从根源杜绝运行时 PersistentGpuBuffer 扩容拷贝 OOM
+            ((resolved_gpu_reserve_mb as u64) * 58 / 100).saturating_mul(1024 * 1024)
         } else {
             0
         },
-        detail_distance: cli.detail_distance.max(4.0),
-        detail_unload_distance: cli.detail_unload_distance.max(cli.detail_distance + 4.0),
-        detail_budget_bytes: cli.detail_budget_mb.saturating_mul(1024 * 1024),
+        detail_distance: resolved_detail_distance.max(4.0),
+        detail_unload_distance: resolved_detail_unload_distance.max(resolved_detail_distance + 4.0),
+        detail_budget_bytes: resolved_detail_budget_mb.saturating_mul(1024 * 1024),
         max_detail_upgrades_per_frame: cli.max_detail_upgrades_per_frame,
-        mesh3d_lod_scale: if cli.mesh3d_lod_scale.is_finite() {
-            cli.mesh3d_lod_scale.clamp(0.2, 2.0)
+        mesh3d_lod_scale: if resolved_mesh3d_lod_scale.is_finite() {
+            resolved_mesh3d_lod_scale.clamp(0.2, 2.0)
         } else {
             1.0
         },
+        static_rt_shadows,
         ..default()
     })
+        .insert_resource(streaming::HlodConfig {
+            enabled: !cli.no_hlod,
+            distance_scale: cli.hlod_distance_scale.clamp(0.3, 3.0),
+        })
         .add_plugins((
             DefaultPlugins
+                .set(bevy::log::LogPlugin {
+                    filter: resolved_log_filter,
+                    level: bevy::log::Level::INFO,
+                    ..default()
+                })
                 .set(AssetPlugin {
                     file_path: bevy_assets_dir,
                     ..default()
@@ -902,6 +1314,7 @@ fn main() {
                 .set(RenderPlugin {
                     render_creation: WgpuSettings {
                         backends: Some(Backends::DX12 | Backends::VULKAN),
+                        instance_flags: wgpu_instance_flags,
                         dx12_shader_compiler: Dx12Compiler::DynamicDxc {
                             dxc_path: "dxcompiler.dll".to_string(),
                         },
@@ -931,10 +1344,121 @@ fn main() {
         app.add_plugins(RenderDiagnosticsPlugin);
     }
 
-    app.add_systems(Startup, setup_camera)
-        .add_systems(PostStartup, apply_initial_camera_pose)
-        .add_systems(Update, sync_scaled_render_target_on_resize)
-        .run();
+    if cli.gpu_occlusion_culling
+        && let Some(render_app) = app.get_sub_app_mut(RenderApp)
+    {
+        render_app.add_systems(ExtractSchedule, detect_gpu_occlusion_culling_support);
+    }
+
+    let resolved_run_speed = if cli.camera_speed.is_finite() {
+        cli.camera_speed.clamp(1.0, 60.0)
+    } else {
+        8.0
+    };
+    let resolved_walk_speed = if cli.walk_speed.is_finite() {
+        cli.walk_speed.clamp(0.5, resolved_run_speed)
+    } else {
+        4.5f32.min(resolved_run_speed)
+    };
+
+    app.insert_resource(CameraSpeedConfig {
+        preset: CameraSpeedPreset::Action,
+        action_walk_speed: resolved_walk_speed,
+        action_run_speed: resolved_run_speed,
+        scroll_unlocked: cli.unlock_camera_speed,
+    })
+    .insert_resource(RoomOcclusionConfig {
+        enabled: !cli.no_room_occlusion,
+        ..default()
+    })
+    .insert_resource(streaming::StreamProgressStatus {
+        debug_diag_log: cli.debug_stream,
+        ..default()
+    })
+    .add_systems(Startup, (setup_camera, log_scalability_profile))
+    .add_systems(PostStartup, apply_initial_camera_pose)
+    .add_systems(
+        Update,
+        (
+            sync_scaled_render_target_on_resize,
+            auto_disable_unsupported_gpu_occlusion_culling,
+        ),
+    )
+    .run();
+}
+
+static GPU_CULLING_CHECKED: AtomicBool = AtomicBool::new(false);
+static GPU_CULLING_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+fn detect_gpu_occlusion_culling_support(
+    support: Option<Res<GpuPreprocessingSupport>>,
+    mut done: Local<bool>,
+) {
+    if *done {
+        return;
+    }
+    if let Some(sup) = support {
+        GPU_CULLING_SUPPORTED.store(sup.is_culling_supported(), Ordering::Relaxed);
+        GPU_CULLING_CHECKED.store(true, Ordering::Release);
+        *done = true;
+    }
+}
+
+fn auto_disable_unsupported_gpu_occlusion_culling(
+    mut commands: Commands,
+    render_opts: Res<RenderOptions>,
+    cams: Query<Entity, (With<Camera3d>, With<OcclusionCulling>)>,
+    mut handled: Local<bool>,
+) {
+    if *handled || !render_opts.gpu_occlusion_culling {
+        return;
+    }
+    if !GPU_CULLING_CHECKED.load(Ordering::Acquire) {
+        return;
+    }
+    *handled = true;
+    if !GPU_CULLING_SUPPORTED.load(Ordering::Relaxed) {
+        for entity in &cams {
+            commands
+                .entity(entity)
+                .remove::<(DepthPrepass, OcclusionCulling)>();
+        }
+        warn!(
+            "当前 GPU 不支持 GPU Preprocessing / Indirect Drawing，--gpu-occlusion-culling 无法执行硬件遮挡剔除且会白跑 DepthPrepass；已自动移除 DepthPrepass/OcclusionCulling 以恢复帧率"
+        );
+    }
+}
+
+fn log_scalability_profile(
+    scalability: Res<ResolvedScalability>,
+    scene_config: Res<MeshletSceneConfig>,
+    streaming: Res<StreamingConfig>,
+    hlod_config: Res<streaming::HlodConfig>,
+    vlm_config: Res<VlmConfig>,
+    shadow_map: Res<DirectionalLightShadowMap>,
+) {
+    info!(
+        "可扩展配置就绪: RAM={}MB | Scene={} (hlod={}x{:.2}) | Quality={} (req={}) | Target={:.0}fps | Shadow={}px {} | Aniso={}x | FoliageMask={} | Streaming={} | GpuReserve={}MB | Base={:.0}MB | Detail={:.0}MB | TotalCap={:.0}MB | VLM(L0<={:.0}m, DirGI<={:.0}m, Dual<={:.0}m)",
+        scalability.total_ram_mb,
+        scalability.scene_scale.label(),
+        hlod_config.enabled,
+        hlod_config.distance_scale,
+        scalability.effective_quality.label(),
+        scalability.requested_quality.label(),
+        scalability.target_fps,
+        shadow_map.size,
+        scene_config.shadow_filter_label,
+        scene_config.anisotropy_clamp,
+        scene_config.foliage_alpha_mask,
+        streaming.enabled,
+        scalability.gpu_reserve_mb,
+        (streaming.meshlet_budget_bytes as f64) / (1024.0 * 1024.0),
+        (streaming.detail_budget_bytes as f64) / (1024.0 * 1024.0),
+        (streaming.total_meshlet_budget_bytes as f64) / (1024.0 * 1024.0),
+        vlm_config.level0_max_distance,
+        vlm_config.dir_gi_max_distance,
+        vlm_config.dual_axis_max_distance,
+    );
 }
 
 fn apply_initial_camera_pose(
@@ -1034,6 +1558,7 @@ fn setup_camera(
     drs: Res<DynamicRenderScale>,
     mut resolution_cfg: ResMut<RenderResolutionConfig>,
     skybox_config: Res<SkyboxConfig>,
+    speed_cfg: Res<CameraSpeedConfig>,
     mut images: ResMut<Assets<Image>>,
     primary_window: Option<Single<&Window, With<PrimaryWindow>>>,
 ) {
@@ -1055,6 +1580,7 @@ fn setup_camera(
         // MeshletPlugin 强制要求关闭 MSAA；保留 FXAA 避免触发 Bevy 主干 meshlet_prepass 的 bind_group 槽位 bug
         Msaa::Off,
         Fxaa::default(),
+        render_opts.shadow_filter.to_bevy(),
         AoDebugView::default(),
         EnvironmentMapLight {
             diffuse_map: asset_server.load("environment_maps/pisa_diffuse_rgb9e5_zstd.ktx2"),
@@ -1062,7 +1588,12 @@ fn setup_camera(
             intensity: skybox_config.env_intensity,
             ..default()
         },
-        FreeCamera::default(),
+        FreeCamera {
+            walk_speed: speed_cfg.active_speeds().0,
+            run_speed: speed_cfg.active_speeds().1,
+            scroll_factor: speed_cfg.active_speeds().2,
+            ..default()
+        },
     ));
     if render_opts.cas_strength > 0.001 {
         cam.insert(ContrastAdaptiveSharpening {
@@ -1073,6 +1604,10 @@ fn setup_camera(
     }
     if render_opts.enable_bloom {
         cam.insert(Bloom::NATURAL);
+    }
+    if render_opts.gpu_occlusion_culling {
+        cam.insert((DepthPrepass, OcclusionCulling));
+        info!("已为 Camera3d 启用实验性 GPU Hi-Z 遮挡剔除 (DepthPrepass + OcclusionCulling)");
     }
 
     if resolution_cfg.fixed_internal_size.is_some()

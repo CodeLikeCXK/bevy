@@ -197,6 +197,9 @@ pub fn meshlet_visibility_buffer_raster(
         meshlet_view_resources,
     ) in view_light_query.iter()
     {
+        if meshlet_view_resources.visible_instance_count == 0 {
+            continue;
+        }
         let is_directional_shadow = matches!(light_type, LightEntity::Directional { .. });
         let shadow_visibility_buffer_hardware_raster_pipeline = if is_directional_shadow {
             visibility_buffer_hardware_raster_shadow_view_unclipped_pipeline

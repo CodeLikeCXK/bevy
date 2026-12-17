@@ -1602,6 +1602,7 @@ impl Image {
             true,
             image_sampler,
             asset_usage,
+            None,
         )
     }
 
@@ -1617,6 +1618,11 @@ impl Image {
         expand_grayscale: bool,
         image_sampler: ImageSampler,
         asset_usage: RenderAssetUsages,
+        #[cfg_attr(
+            not(feature = "ktx2"),
+            expect(unused_variables, reason = "only used with ktx2 feature")
+        )]
+        ktx2_max_size_override: Option<u32>,
     ) -> Result<Image, TextureError> {
         let format = image_type.to_image_format()?;
 
@@ -1634,9 +1640,12 @@ impl Image {
             #[cfg(feature = "dds")]
             ImageFormat::Dds => dds_buffer_to_image(buffer, supported_compressed_formats, is_srgb)?,
             #[cfg(feature = "ktx2")]
-            ImageFormat::Ktx2 => {
-                ktx2_buffer_to_image(buffer, supported_compressed_formats, is_srgb)?
-            }
+            ImageFormat::Ktx2 => ktx2_buffer_to_image_with_max_size(
+                buffer,
+                supported_compressed_formats,
+                is_srgb,
+                ktx2_max_size_override,
+            )?,
             #[expect(
                 clippy::allow_attributes,
                 reason = "`unreachable_patterns` may not always lint"

@@ -7,7 +7,10 @@ use crate::{
     RenderMaterialInstances,
 };
 use bevy_asset::{AssetEvent, AssetId, AssetServer, Assets, UntypedAssetId};
-use bevy_camera::{visibility::RenderLayers, Camera3d};
+use bevy_camera::{
+    visibility::{InheritedVisibility, RenderLayers, ViewVisibility},
+    Camera3d,
+};
 use bevy_ecs::{
     entity::{Entities, Entity, EntityHashMap},
     message::MessageReader,
@@ -225,6 +228,8 @@ pub fn extract_meshlet_mesh_entities(
                     &GlobalTransform,
                     Option<&PreviousGlobalTransform>,
                     Option<&RenderLayers>,
+                    Option<&InheritedVisibility>,
+                    Option<&ViewVisibility>,
                     Has<NotShadowReceiver>,
                     Has<NotShadowCaster>,
                 )>,
@@ -279,6 +284,8 @@ pub fn extract_meshlet_mesh_entities(
         transform,
         previous_transform,
         render_layers,
+        inherited_visibility,
+        view_visibility,
         not_shadow_receiver,
         not_shadow_caster,
     ) in &instances_query
@@ -313,6 +320,15 @@ pub fn extract_meshlet_mesh_entities(
             }
         };
         pending_reloads.remove(&asset_id);
+
+        // Hidden entities still complete GPU meshlet uploads above (for HLOD preloading),
+        // but must not be rasterized into the visibility buffer (otherwise extract_mesh_materials
+        // strips their material and they overwrite the frame with material_id == 0 black silhouettes).
+        if inherited_visibility.is_some_and(|v| !v.get())
+            || view_visibility.is_some_and(|v| !v.get())
+        {
+            continue;
+        }
 
         // Add the instance's data to the instance manager
         instance_manager.add_instance(

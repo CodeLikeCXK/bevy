@@ -1,5 +1,6 @@
 mod ao_baker;
 mod gltf_stream;
+mod hlod_baker;
 mod ktx2_writer;
 mod lod_mesh;
 mod probe_baker;
@@ -13,6 +14,7 @@ use std::time::Instant;
 
 use ao_baker::{bake_vertex_ao, AoBakeConfig, AoBvh};
 use gltf_stream::{MeshViewCache, StreamingGltf};
+use hlod_baker::{HlodBakeConfig, HlodSimplifyMode};
 use probe_baker::ProbeBakeConfig;
 use regex::Regex;
 use vlm_baker::VlmBakeConfig;
@@ -310,6 +312,74 @@ struct Args {
     /// 双层流送 Layer 0 保拓扑代理 Meshlet 面数上限（>0 时为高模生成伴随 `*_proxy.meshlet_mesh`）
     #[arg(long, default_value_t = 0)]
     proxy_max_tris: usize,
+
+    /// 增量重烘所有伴随 `*_proxy.meshlet_mesh`（配合 --resume 跳过已导出的贴图与完好高模，仅重生成代理网格）
+    #[arg(long, default_value_t = false)]
+    rebuild_proxies: bool,
+
+    /// 局部代理面数加成规则，格式: REGEX=MAX_TRIS（例如 WallArchGrate=15000，可多次指定）
+    #[arg(long = "proxy-boost-rule")]
+    proxy_boost_rules: Vec<String>,
+
+    /// 在 --rebuild-proxies 模式下仅重生成命中 --proxy-boost-rule 的代理，其余保持原样
+    #[arg(long, default_value_t = false)]
+    proxy_boost_only: bool,
+
+    /// 仅从现有 `.mesh3d_lod` 并行重算多级 LOD1/LOD2（应用离散叶片抽稀，跳过 glTF 遍历）
+    #[arg(long, default_value_t = false)]
+    rebuild_mesh3d_lods: bool,
+
+    /// 多 Zone 模式下仅烘焙匹配的分区 ID 子串（逗号分隔，如 zone_1_0,zone_1_-1,zone_2_0；其余分区保留磁盘已有结果）
+    #[arg(long)]
+    zone_filter: Option<String>,
+
+    /// 开启自动网格空间合并 HLOD（将远景 Architecture/Landmark 静态分块烘焙为 `Mesh3dLod` 低面双桶代理）
+    #[arg(long, default_value_t = false)]
+    hlod_auto: bool,
+
+    /// 仅对已有 `.meshlet_scene.json`（或 `.glb`）执行 HLOD 烘焙并更新清单 `hlod_clusters`，跳过 Meshlet/VLM/贴图构建
+    #[arg(long, default_value_t = false)]
+    hlod_only: bool,
+
+    /// HLOD 自动合批网格边长（米，默认 16.0）
+    #[arg(long, default_value_t = 16.0)]
+    hlod_cell_size: f32,
+
+    /// HLOD 与精细 Meshlet 子块切换距离阈值（米，默认 25.0）
+    #[arg(long, default_value_t = 25.0)]
+    hlod_switch_dist: f32,
+
+    /// 单个 HLOD 集群简化后的最大目标三角面数（默认 12000）
+    #[arg(long, default_value_t = 12000)]
+    hlod_target_tris: usize,
+
+    /// 允许纳入 HLOD 的分级标签白名单（逗号分隔，默认 Landmark,Architecture）
+    #[arg(long, default_value = "Landmark,Architecture")]
+    hlod_tiers: String,
+
+    /// 可选手动分组规则与排除正则 JSON 配置文件路径
+    #[arg(long)]
+    hlod_groups_json: Option<PathBuf>,
+
+    /// HLOD 简化策略: auto(高密自动体素外壳,默认) | simplify(拓扑简化) | remesh(强制体素 Surface Nets 外壳)
+    #[arg(long, default_value = "auto")]
+    hlod_mode: String,
+
+    /// HLOD 体素外壳重网格化体素边长（米，默认 0.12，仅 remesh/auto 生效）
+    #[arg(long, default_value_t = 0.12)]
+    hlod_voxel_size: f32,
+
+    /// HLOD 离线烘焙 Albedo+AO 贴图图集尺寸（像素，默认 512；设为 0 禁用贴图退回纯顶点色）
+    #[arg(long, default_value_t = 512)]
+    hlod_atlas_size: u32,
+
+    /// HLOD 单资产预减面参考绝对误差（米，默认 0.03，范围 0.005..=0.25）
+    #[arg(long, default_value_t = 0.03)]
+    hlod_asset_error: f32,
+
+    /// HLOD 单资产预减面面数安全阀倍率（默认 2.0，范围 0.5..=4.0；16GB 内存保护下可能自动降档）
+    #[arg(long, default_value_t = 2.0)]
+    hlod_asset_cap_scale: f32,
 }
 
 fn parse_csv_f32<const N: usize>(raw: &str, name: &str) -> Result<[f32; N], Box<dyn std::error::Error>> {
@@ -355,10 +425,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 初始化多线程任务池（供 METIS 与 Meshlet 简化算法并行加速）
     AsyncComputeTaskPool::get_or_init(TaskPool::default);
 
-    let scene_mode = args.scene || args.vlm_only;
+    let hlod_config = HlodBakeConfig {
+        enabled: args.hlod_auto || args.hlod_only,
+        hlod_only: args.hlod_only,
+        cell_size: args.hlod_cell_size.max(8.0),
+        switch_distance: args.hlod_switch_dist.max(8.0),
+        target_tris: args.hlod_target_tris.max(200),
+        tiers: args
+            .hlod_tiers
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        groups_json: args.hlod_groups_json.clone(),
+        mode: HlodSimplifyMode::from_cli_str(&args.hlod_mode),
+        voxel_size: args.hlod_voxel_size.clamp(0.07, 1.0),
+        atlas_size: args.hlod_atlas_size,
+        asset_error: args.hlod_asset_error.clamp(0.005, 0.25),
+        asset_cap_scale: args.hlod_asset_cap_scale.clamp(0.5, 4.0),
+        sun_dir_to_light: None,
+    };
+
+    if args.hlod_only
+        && args
+            .input
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("json"))
+            .unwrap_or(false)
+    {
+        if !args.input.exists() {
+            return Err(format!("输入清单文件不存在: {}", args.input.display()).into());
+        }
+        let out_dir = args
+            .output
+            .clone()
+            .unwrap_or_else(|| args.input.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+        return hlod_baker::bake_hlod_from_manifest(&args.input, &out_dir, &hlod_config);
+    }
+
+    if args.rebuild_mesh3d_lods
+        && args
+            .input
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("json"))
+            .unwrap_or(false)
+    {
+        if !args.input.exists() {
+            return Err(format!("输入清单文件不存在: {}", args.input.display()).into());
+        }
+        let out_dir = args
+            .output
+            .clone()
+            .unwrap_or_else(|| args.input.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+        return scene::rebuild_mesh3d_lods_from_manifest(&args.input, &out_dir);
+    }
+
+    let scene_mode = args.scene || args.vlm_only || args.hlod_only;
 
     let ao_config = AoBakeConfig {
-        enabled: !args.no_ao && !args.vlm_only,
+        enabled: !args.no_ao && !args.vlm_only && !args.hlod_only,
         samples: args.ao_samples,
         radius: args.ao_radius,
         power: args.ao_power,
@@ -366,7 +493,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let vlm_config = VlmBakeConfig {
-        enabled: (!args.no_vlm) || args.vlm_only,
+        enabled: (!args.no_vlm && !args.hlod_only) || args.vlm_only,
         texel_size: args.vlm_texel_size,
         levels: args.vlm_levels,
         samples: args.vlm_samples,
@@ -425,6 +552,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let proxy_boost_rules: Vec<(Regex, usize)> = args
+        .proxy_boost_rules
+        .iter()
+        .map(|raw| -> Result<(Regex, usize), Box<dyn std::error::Error>> {
+            let (pat, tris_str) = raw.rsplit_once('=').ok_or_else(|| {
+                format!("--proxy-boost-rule 格式应为 REGEX=MAX_TRIS，实际为 '{raw}'")
+            })?;
+            let re = Regex::new(pat.trim())
+                .map_err(|e| format!("--proxy-boost-rule 正则 '{pat}' 无效: {e}"))?;
+            let max_tris: usize = tris_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("--proxy-boost-rule 三角数 '{tris_str}' 无效: {e}"))?;
+            if max_tris == 0 {
+                return Err(format!("--proxy-boost-rule 三角数必须 > 0，实际为 '{raw}'").into());
+            }
+            Ok((re, max_tris))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let detail_boost_rules: Vec<(Regex, usize, f32)> = args
         .detail_boost_rules
         .iter()
@@ -450,6 +597,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => 3.0,
             };
             Ok((re, max_tris.max(1000), (err_mm * 0.001).clamp(0.0005, 0.05)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let proxy_boost_rules: Vec<(Regex, usize)> = args
+        .proxy_boost_rules
+        .iter()
+        .map(|raw| -> Result<(Regex, usize), Box<dyn std::error::Error>> {
+            let (pat, tris_str) = raw.rsplit_once('=').ok_or_else(|| {
+                format!("--proxy-boost-rule 格式应为 REGEX=MAX_TRIS，实际为 '{raw}'")
+            })?;
+            let re = Regex::new(pat.trim())
+                .map_err(|e| format!("--proxy-boost-rule 正则 '{pat}' 无效: {e}"))?;
+            let max_tris: usize = tris_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("--proxy-boost-rule 三角数 '{tris_str}' 无效: {e}"))?;
+            if max_tris == 0 {
+                return Err(format!("--proxy-boost-rule 三角数必须 > 0，实际为 '{raw}'").into());
+            }
+            Ok((re, max_tris))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -491,6 +658,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("量化因子: {} (精度: 1/2^{} cm)", args.quantization, args.quantization);
     if args.vlm_only {
         println!("模式: 仅烘焙 Virtual Lightmap (--vlm-only，跳过 Meshlet/LOD/AO/贴图导出)");
+    } else if hlod_config.hlod_only {
+        println!("模式: 仅烘焙 HLOD (--hlod-only，跳过 Meshlet/VLM/AO/贴图导出)");
+    }
+    if hlod_config.enabled {
+        println!(
+            "区块合并 HLOD: ON (mode={}, voxel={:.2}m, atlas={}px, cell={:.0}m, switch={:.0}m, target_tris={}, tiers={:?})",
+            hlod_config.mode.as_str(),
+            hlod_config.voxel_size,
+            hlod_config.atlas_size,
+            hlod_config.cell_size,
+            hlod_config.switch_distance,
+            hlod_config.target_tris,
+            hlod_config.tiers
+        );
     }
     if let Some((cmin, cmax)) = crop_aabb {
         println!(
@@ -558,70 +739,115 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("输入文件不存在: {}", args.input.display()).into());
     }
 
+    let input_dir = args.input.parent().unwrap_or_else(|| Path::new("."));
+    let is_json_input = args
+        .input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    let input_stem = if is_json_input {
+        args.input
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".meshlet_scene.json"))
+            .or_else(|| args.input.file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("output")
+    } else {
+        args.input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output")
+    };
+
+    let zone_filters: Vec<String> = args
+        .zone_filter
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let out_dir = args.output.clone().unwrap_or_else(|| input_dir.to_path_buf());
+    let eff_proxy_max_tris = if is_json_input && args.rebuild_proxies && args.proxy_max_tris == 0 {
+        6000
+    } else {
+        args.proxy_max_tris
+    };
+    let options = SceneExportOptions {
+        input: &args.input,
+        out_dir: &out_dir,
+        input_stem,
+        quantization: args.quantization,
+        merge_by_material: !args.no_merge,
+        dynamic_prefixes: &args.dynamic_prefixes,
+        export_textures: args.export_textures,
+        max_texture_size: args.max_texture_size,
+        max_normal_size: args.max_normal_size.unwrap_or(args.max_texture_size),
+        max_orm_size: args.max_orm_size.unwrap_or(args.max_texture_size),
+        pack_orm: !args.no_pack_orm,
+        grid_size: args.grid_size,
+        max_batch_tris: args.max_batch_tris,
+        auto_instance_min: args.auto_instance_min,
+        ao: ao_config,
+        ao_max_tris: args.ao_max_tris,
+        vlm: vlm_config,
+        probes: probe_config,
+        lod_keep_blend: args.lod_keep_blend,
+        vlm_only: args.vlm_only,
+        foliage_meshlet: args.foliage_meshlet,
+        crop_aabb,
+        filter_node_regexes: &filter_node_regexes,
+        skip_node_regexes: &skip_node_regexes,
+        skip_mesh_regexes: &skip_mesh_regexes,
+        presimplify_ratio: args.presimplify_ratio.map(|r| r.clamp(0.01, 1.0)),
+        presimplify_rules: &presimplify_rules,
+        detail_boost_rules: &detail_boost_rules,
+        max_prim_tris: args.max_prim_tris,
+        proxy_max_tris: eff_proxy_max_tris,
+        rebuild_proxies: args.rebuild_proxies,
+        proxy_boost_rules: &proxy_boost_rules,
+        proxy_boost_only: args.proxy_boost_only,
+        zone_filter: &zone_filters,
+        resume: args.resume,
+        zone_size: args.zone_size.max(0.0),
+        zone_overlap: args.zone_overlap.max(0.0),
+        vlm_max_tris: args.vlm_max_tris,
+        hdri_override: args.hdri.as_deref(),
+        hdri_strength: args.hdri_strength,
+        hdri_yaw: args.hdri_yaw,
+        sun_dir,
+        sun_color,
+        sun_illuminance: args.sun_illuminance,
+        foliage_lod_dists: foliage_lod_dists.as_deref(),
+        hlod: hlod_config,
+    };
+
+    if is_json_input {
+        if args.vlm_only {
+            return scene::bake_vlm_from_manifest(&args.input, &options);
+        }
+        if args.rebuild_proxies {
+            return scene::rebuild_proxies_from_manifest(&args.input, &options);
+        }
+        if args.rebuild_mesh3d_lods {
+            return scene::rebuild_mesh3d_lods_from_manifest(&args.input, &out_dir);
+        }
+        return Err(
+            "输入 .json 清单文件仅支持配合 --hlod-only、--rebuild-proxies、--rebuild-mesh3d-lods 或 --vlm-only 使用"
+                .into(),
+        );
+    }
+
     // 1. 流式解析 glTF JSON（严禁整包 gltf::import，按需切片解压 .bin / EXT_meshopt_compression）
     println!("\n[1/4] 正在流式解析 GLTF JSON 结构...");
     let start_load = Instant::now();
     let streaming_gltf = StreamingGltf::open(&args.input)?;
     println!("      JSON 解析完成，耗时 {:.2}ms", start_load.elapsed().as_secs_f64() * 1000.0);
 
-    let input_dir = args.input.parent().unwrap_or_else(|| Path::new("."));
-    let input_stem = args
-        .input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-
-    if args.max_prim_tris > 0 || args.proxy_max_tris > 0 {
-        println!(
-            "Meshlet 精度预算: detail max_prim_tris={}, proxy_max_tris={}",
-            args.max_prim_tris, args.proxy_max_tris
-        );
-    }
     if scene_mode {
-        let out_dir = args.output.clone().unwrap_or_else(|| input_dir.to_path_buf());
-        let options = SceneExportOptions {
-            input: &args.input,
-            out_dir: &out_dir,
-            input_stem,
-            quantization: args.quantization,
-            merge_by_material: !args.no_merge,
-            dynamic_prefixes: &args.dynamic_prefixes,
-            export_textures: args.export_textures,
-            max_texture_size: args.max_texture_size,
-            max_normal_size: args.max_normal_size.unwrap_or(args.max_texture_size),
-            max_orm_size: args.max_orm_size.unwrap_or(args.max_texture_size),
-            pack_orm: !args.no_pack_orm,
-            grid_size: args.grid_size,
-            max_batch_tris: args.max_batch_tris,
-            auto_instance_min: args.auto_instance_min,
-            ao: ao_config,
-            ao_max_tris: args.ao_max_tris,
-            vlm: vlm_config,
-            probes: probe_config,
-            lod_keep_blend: args.lod_keep_blend,
-            vlm_only: args.vlm_only,
-            foliage_meshlet: args.foliage_meshlet,
-            crop_aabb,
-            filter_node_regexes: &filter_node_regexes,
-            skip_node_regexes: &skip_node_regexes,
-            skip_mesh_regexes: &skip_mesh_regexes,
-            presimplify_ratio: args.presimplify_ratio.map(|r| r.clamp(0.01, 1.0)),
-            presimplify_rules: &presimplify_rules,
-            detail_boost_rules: &detail_boost_rules,
-            max_prim_tris: args.max_prim_tris,
-            proxy_max_tris: args.proxy_max_tris,
-            resume: args.resume,
-            zone_size: args.zone_size.max(0.0),
-            zone_overlap: args.zone_overlap.max(0.0),
-            vlm_max_tris: args.vlm_max_tris,
-            hdri_override: args.hdri.as_deref(),
-            hdri_strength: args.hdri_strength,
-            hdri_yaw: args.hdri_yaw,
-            sun_dir,
-            sun_color,
-            sun_illuminance: args.sun_illuminance,
-            foliage_lod_dists: foliage_lod_dists.as_deref(),
-        };
         return scene::run_scene_export(&streaming_gltf, &options);
     }
 
@@ -633,6 +859,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total_primitives += mesh.primitives().count();
     }
     println!("      场景包含 {} 个 Mesh, 共 {} 个 Primitive", total_meshes, total_primitives);
+    if total_primitives > 10 {
+        eprintln!(
+            "\n[警告] 当前处于单模型转换模式（未传 --scene），场景却包含 {} 个图元！\n      若要烘焙完整场景（如 Zorah/Sponza），请加上 --scene（或使用 run_zorah_test.ps1），否则只会逐一导出裸 .meshlet_mesh 而不会生成 .meshlet_scene.json / 贴图 / VLM。",
+            total_primitives
+        );
+    }
 
     let mut processed_count = 0;
     let mut mesh_cache = MeshViewCache::default();
@@ -697,21 +929,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let tri_count = indices.len() / 3;
             println!("  三角形数: {}", tri_count);
-
-            // 构造符合 Bevy 规范的纯净 Mesh (严格白名单：Position, Normal, UV_0)
-            let mut bevy_mesh =
-                Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
-            bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-
-            if let Some(normals) = normals {
-                bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-            } else {
-                println!("  [提示] 自动计算平滑法线 (compute_smooth_normals)...");
-                bevy_mesh.compute_smooth_normals();
+            if indices.len() < 3 {
+                eprintln!("  [跳过] 图元缺少有效三角形索引！");
+                continue;
             }
 
-            bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-            bevy_mesh.insert_indices(Indices::U32(indices));
+            // 构造符合 Bevy 规范的纯净 Mesh (严格白名单：Position, Normal, UV_0；必须先写入索引再算平滑法线)
+            let bevy_mesh = build_single_bevy_mesh(positions, normals, uvs, indices);
 
             let vertex_ao = if ao_config.is_active() {
                 let t_ao = Instant::now();
@@ -776,19 +1000,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AssetPath::default(),
             ))?;
 
-            // 确定目标输出路径
+            // 确定目标输出路径（多图元未指定 .meshlet_mesh 后缀时强制作为目录并自动建目录，防止把所有图元反复覆盖写进同一个无后缀文件）
+            let safe_mesh_name = scene::sanitize_filename(mesh_name);
             let out_file_path = if let Some(ref out) = args.output {
-                if out.is_dir() {
+                let explicit_meshlet_file =
+                    out.extension().and_then(|e| e.to_str()) == Some("meshlet_mesh");
+                if out.is_dir() || (total_primitives > 1 && !explicit_meshlet_file) {
+                    if out.is_file() {
+                        return Err(format!(
+                            "输出路径 '{}' 已是普通文件而非目录（多图元导出需要目录或以 .meshlet_mesh 结尾的文件路径）；请先删除该文件或传入 --scene",
+                            out.display()
+                        )
+                        .into());
+                    }
+                    std::fs::create_dir_all(out)?;
                     if total_primitives > 1 {
-                        out.join(format!("{}_{}_{}.meshlet_mesh", input_stem, mesh_name, prim_idx))
+                        out.join(format!("{}_{}_{}.meshlet_mesh", input_stem, safe_mesh_name, prim_idx))
                     } else {
                         out.join(format!("{}.meshlet_mesh", input_stem))
                     }
                 } else {
+                    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
                     out.clone()
                 }
             } else if total_primitives > 1 {
-                input_dir.join(format!("{}_{}_{}.meshlet_mesh", input_stem, mesh_name, prim_idx))
+                input_dir.join(format!("{}_{}_{}.meshlet_mesh", input_stem, safe_mesh_name, prim_idx))
             } else {
                 input_dir.join(format!("{}.meshlet_mesh", input_stem))
             };
@@ -812,4 +1050,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=======================================================");
 
     Ok(())
+}
+
+fn build_single_bevy_mesh(
+    positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+) -> Mesh {
+    let mut bevy_mesh =
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    bevy_mesh.insert_indices(Indices::U32(indices));
+
+    if let Some(normals) = normals {
+        bevy_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    } else {
+        println!("  [提示] 自动计算平滑法线 (compute_smooth_normals)...");
+        bevy_mesh.compute_smooth_normals();
+    }
+    bevy_mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_mesh_computes_smooth_normals_when_missing() {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let indices = vec![0, 1, 2];
+
+        let mesh = build_single_bevy_mesh(positions, None, uvs, indices);
+        let normals = mesh
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .and_then(|a| a.as_float3())
+            .expect("smooth normals should be populated");
+        assert_eq!(normals.len(), 3);
+        for n in normals {
+            assert!((n[2] - 1.0).abs() < 1e-4, "expected +Z normal, got {n:?}");
+        }
+    }
 }

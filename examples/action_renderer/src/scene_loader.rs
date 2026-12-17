@@ -22,7 +22,35 @@ use bevy::{
 };
 use serde::Deserialize;
 
-use crate::streaming::{ChunkMesh3dItem, ChunkMeshletItem, SceneChunk};
+use crate::{
+    lod_loader::Mesh3dLodAsset,
+    streaming::{
+        classify_stream_tier, ChunkMesh3dItem, ChunkMeshletItem, FarMaterialMode, HlodCluster,
+        HlodConfig, HlodPartRuntime, HlodState, OcclusionRoom, RoomOcclusionConfig, SceneChunk,
+        StreamTier,
+    },
+};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SceneHlodPart {
+    pub mesh: String,
+    pub material_id: u32,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SceneHlodCluster {
+    pub id: String,
+    #[serde(default)]
+    pub mode: String,
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    pub switch_distance: f32,
+    pub parts: Vec<SceneHlodPart>,
+    pub child_chunks: Vec<String>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SceneLightingZone {
@@ -71,6 +99,8 @@ pub struct MeshletSceneManifest {
     pub irradiance_resolution: Option<[u32; 3]>,
     #[serde(default)]
     pub lighting_zones: Vec<SceneLightingZone>,
+    #[serde(default)]
+    pub hlod_clusters: Vec<SceneHlodCluster>,
 }
 
 fn default_hdri_strength() -> f32 {
@@ -177,6 +207,12 @@ pub struct SceneMeshletInstance {
     pub dynamic: bool,
     #[serde(default = "default_true")]
     pub cast_shadows: bool,
+    #[serde(default)]
+    pub stream_tier: Option<String>,
+    #[serde(default)]
+    pub cull_dist: Option<f32>,
+    #[serde(default)]
+    pub hlod_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -197,6 +233,12 @@ pub struct SceneMesh3dInstance {
     pub lod_distances: Vec<f32>,
     #[serde(default = "default_true")]
     pub cast_shadows: bool,
+    #[serde(default)]
+    pub stream_tier: Option<String>,
+    #[serde(default)]
+    pub cull_dist: Option<f32>,
+    #[serde(default)]
+    pub hlod_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -272,6 +314,14 @@ pub struct MeshletSceneConfig {
     pub vlm_active: bool,
     /// 即使启用了 VLM 也强制静态物体继续投射实时 CSM 阴影（默认 false 以最大化 60fps 性能）
     pub static_realtime_shadows: bool,
+    /// 场景 PBR 贴图各向异性采样上限（1..=16）
+    pub anisotropy_clamp: u16,
+    /// 是否将植被/叶片类 AlphaBlend 材质在运行期转为 AlphaMask（开启深度写入以消除树叶透明过绘）
+    pub foliage_alpha_mask: bool,
+    /// 实际生效的平行光阴影级联数（VLM 模式下会自动收窄为 1，供 HUD 准确展示）
+    pub effective_shadow_cascades: usize,
+    /// 阴影滤波方式简短标签（供 HUD 展示）
+    pub shadow_filter_label: String,
 }
 
 /// 挂在场景局部光源（Point/Spot）上，供运行时按相机距离平滑渐入/渐出激活，避免硬切换跳变
@@ -297,19 +347,135 @@ pub struct PendingSceneMipmaps {
     generated_count: usize,
 }
 
+/// 当远景 `ColorOnly` 材质本身未设漫反射染色（`base_color ≈ [1,1,1]`，颜色全在贴图中）时，
+/// 依据材质名与金属度推算接近真实表面主色调的线性颜色，防止远景地标变为刺眼纯白纸模。
+pub(crate) fn resolve_far_color_only_tint(mat: &SceneMaterial) -> Color {
+    let [r, g, b, a] = mat.base_color;
+    if r < 0.94 || g < 0.94 || b < 0.94 {
+        return Color::linear_rgba(r, g, b, a);
+    }
+    if mat.base_color_texture.is_none() {
+        return Color::linear_rgba(r, g, b, a);
+    }
+    let low = mat.name.to_ascii_lowercase();
+    let [tr, tg, tb] = if ["copper", "verdigris", "patina", "oxidised", "roof"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        [0.24, 0.40, 0.34]
+    } else if ["gold", "brass", "bronze", "gilt", "ornament"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        [0.54, 0.41, 0.19]
+    } else if [
+        "foliage", "leaf", "leaves", "grass", "moss", "ivy", "plant", "bush", "tree", "vine",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        [0.16, 0.25, 0.12]
+    } else if ["iron", "dark", "black", "slate", "steel", "frame", "metal"]
+        .iter()
+        .any(|k| low.contains(k))
+        || (mat.metallic_roughness_texture.is_none() && mat.metallic >= 0.6)
+    {
+        [0.20, 0.21, 0.23]
+    } else if ["wood", "timber", "bark", "plank"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        [0.28, 0.19, 0.12]
+    } else if ["tarp", "awning", "fabric", "cloth"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        [0.46, 0.39, 0.30]
+    } else {
+        [0.42, 0.38, 0.33]
+    };
+    Color::linear_rgba(tr, tg, tb, a)
+}
+
+/// 当远景 `AlbedoOnly`/`ColorOnly` 剥离了 `metallic_roughness_texture` 时，
+/// 避免 glTF 2.0 `metallicFactor = 1.0 + mr_tex(B=0)` 的石材被当成纯金属（漫反射=0，黑灰剪影）。
+pub(crate) fn resolve_far_metallic_roughness(mat: &SceneMaterial) -> (f32, f32) {
+    if mat.metallic_roughness_texture.is_none() {
+        return (mat.metallic, mat.roughness);
+    }
+    let low = mat.name.to_ascii_lowercase();
+    const METAL_KEYWORDS: &[&str] = &[
+        "gold", "brass", "bronze", "copper", "iron", "steel", "metal", "chrome", "silver",
+        "gilt", "armor", "armour", "blade", "chain", "bell", "lantern", "chandeliers",
+    ];
+    const NON_METAL_KEYWORDS: &[&str] = &[
+        "stone", "marble", "limestone", "brick", "wall", "floor", "cobble", "plaster",
+        "stucco", "wood", "timber", "bark", "foliage", "leaf", "leaves", "grass", "moss",
+        "dirt", "soil", "cloth", "fabric", "curtain", "drape", "awning", "tarp",
+    ];
+    let explicit_non_metal = NON_METAL_KEYWORDS.iter().any(|k| low.contains(k));
+    let explicit_metal = METAL_KEYWORDS.iter().any(|k| low.contains(k));
+    if explicit_metal
+        && (!explicit_non_metal
+            || ["gold", "brass", "bronze", "gilt", "copper"]
+                .iter()
+                .any(|k| low.contains(k)))
+    {
+        (0.70, mat.roughness.clamp(0.32, 0.52))
+    } else {
+        (0.0, mat.roughness.clamp(0.75, 0.92))
+    }
+}
+
+/// 判断 `AlphaMode::Blend` 材质是否适合在运行期安全降级为 `AlphaMode::Mask`（植被叶片/灌木）。
+/// 玻璃、水面、布料、帘幕、霓虹光效等真半透明材质一律排除，保持原混合模式。
+pub(crate) fn is_foliage_blend_to_mask_candidate(
+    mat_name: &str,
+    base_color_tex: Option<&str>,
+) -> bool {
+    const EXCLUDES: &[&str] = &[
+        "glass", "window", "water", "ice", "crystal", "lens", "mirror", "curtain", "drape",
+        "fabric", "cloth", "banner", "flag", "awning", "tarp", "silk", "carpet", "veil", "smoke",
+        "fog", "glow", "flame", "fire", "light", "lamp",
+    ];
+    const FOLIAGE_KEYWORDS: &[&str] = &[
+        "leaf", "leaves", "foliage", "tree", "bush", "vine", "ivy", "grass", "plant", "branch",
+        "fern", "hedge", "canopy", "thorn", "flower", "moss", "shrub", "bough", "pine", "cypress",
+        "olive", "weed", "palm", "bark",
+    ];
+
+    let name_low = mat_name.to_ascii_lowercase();
+    let tex_low = base_color_tex
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if EXCLUDES
+        .iter()
+        .any(|k| name_low.contains(k) || tex_low.contains(k))
+    {
+        return false;
+    }
+    FOLIAGE_KEYWORDS
+        .iter()
+        .any(|k| name_low.contains(k) || tex_low.contains(k))
+}
+
 struct LoadedMaterialEntry {
     handle: Handle<StandardMaterial>,
     ref_count: usize,
     _textures: Vec<Handle<Image>>,
 }
 
-/// 按区块引用计数延迟加载与释放的材质+贴图池，防止千张以上贴图场景启动时全部常驻显存
+/// 按区块引用计数延迟加载与释放的材质+贴图池（支持完整 PBR 与远景省贴图双态句柄），防止千张以上贴图场景启动时全部常驻显存
 #[derive(Resource, Default)]
 pub struct ChunkMaterialPool {
     prefix: String,
     specs: Vec<SceneMaterial>,
     fallback: Handle<StandardMaterial>,
+    anisotropy_clamp: u16,
+    foliage_alpha_mask: bool,
     loaded: HashMap<u32, LoadedMaterialEntry>,
+    loaded_far: HashMap<(u32, FarMaterialMode), LoadedMaterialEntry>,
+    loaded_hlod: HashMap<u32, LoadedMaterialEntry>,
 }
 
 impl ChunkMaterialPool {
@@ -321,53 +487,101 @@ impl ChunkMaterialPool {
         self.loaded.len()
     }
 
+    pub fn active_far_material_count(&self) -> usize {
+        self.loaded_far.len()
+    }
+
     pub fn active_texture_count(&self) -> usize {
-        self.loaded.values().map(|e| e._textures.len()).sum()
+        let mut uniq: HashSet<AssetId<Image>> = HashSet::new();
+        for e in self
+            .loaded
+            .values()
+            .chain(self.loaded_far.values())
+            .chain(self.loaded_hlod.values())
+        {
+            for h in &e._textures {
+                uniq.insert(h.id());
+            }
+        }
+        uniq.len()
     }
 
     pub fn fallback_handle(&self) -> Handle<StandardMaterial> {
         self.fallback.clone()
     }
 
-    pub fn acquire(
-        &mut self,
-        mat_id: u32,
+    fn build_material_entry(
+        prefix: &str,
+        mat: &SceneMaterial,
+        far_mode: Option<FarMaterialMode>,
+        force_skip_vlm: bool,
+        anisotropy_clamp: u16,
+        foliage_alpha_mask: bool,
         asset_server: &AssetServer,
         standard_materials: &mut Assets<StandardMaterial>,
         pending_mips: &mut PendingSceneMipmaps,
-    ) -> Handle<StandardMaterial> {
-        if let Some(entry) = self.loaded.get_mut(&mat_id) {
-            entry.ref_count += 1;
-            return entry.handle.clone();
-        }
-        let Some(mat) = self.specs.get(mat_id as usize) else {
-            return self.fallback.clone();
-        };
-
+    ) -> LoadedMaterialEntry {
         let mut kept_textures = Vec::new();
         let mut load_opt = |rel: Option<&String>, role: TextureMipRole| -> Option<Handle<Image>> {
             let p = rel?;
             let h = load_scene_texture(
                 asset_server,
                 pending_mips,
-                &format!("{}{p}", self.prefix),
+                &format!("{prefix}{p}"),
                 role,
                 &mat.wrap_mode,
+                anisotropy_clamp,
             );
             kept_textures.push(h.clone());
             Some(h)
         };
 
-        let base_color_texture = load_opt(mat.base_color_texture.as_ref(), TextureMipRole::SrgbColor);
-        let normal_map_texture = load_opt(mat.normal_texture.as_ref(), TextureMipRole::NormalMap);
-        let metallic_roughness_texture =
-            load_opt(mat.metallic_roughness_texture.as_ref(), TextureMipRole::LinearData);
-        let occlusion_texture = load_opt(mat.occlusion_texture.as_ref(), TextureMipRole::LinearData);
-        let emissive_texture = load_opt(mat.emissive_texture.as_ref(), TextureMipRole::SrgbColor);
+        let load_albedo = far_mode != Some(FarMaterialMode::ColorOnly);
+        let load_pbr_detail = far_mode.is_none() || far_mode == Some(FarMaterialMode::Full);
+
+        let base_color_texture = if load_albedo {
+            load_opt(mat.base_color_texture.as_ref(), TextureMipRole::SrgbColor)
+        } else {
+            None
+        };
+        let normal_map_texture = if load_pbr_detail {
+            load_opt(mat.normal_texture.as_ref(), TextureMipRole::NormalMap)
+        } else {
+            None
+        };
+        let metallic_roughness_texture = if load_pbr_detail {
+            load_opt(
+                mat.metallic_roughness_texture.as_ref(),
+                TextureMipRole::LinearData,
+            )
+        } else {
+            None
+        };
+        let occlusion_texture = if load_pbr_detail {
+            load_opt(mat.occlusion_texture.as_ref(), TextureMipRole::LinearData)
+        } else {
+            None
+        };
+        let emissive_texture = if load_albedo {
+            load_opt(mat.emissive_texture.as_ref(), TextureMipRole::SrgbColor)
+        } else {
+            None
+        };
 
         let alpha_mode = match mat.alpha_mode.as_str() {
             "Mask" => AlphaMode::Mask(mat.alpha_cutoff),
-            "Blend" => AlphaMode::Blend,
+            "Blend" => {
+                if foliage_alpha_mask
+                    && is_foliage_blend_to_mask_candidate(
+                        &mat.name,
+                        mat.base_color_texture.as_deref(),
+                    )
+                {
+                    AlphaMode::Mask(mat.alpha_cutoff.clamp(0.35, 0.55))
+                } else {
+                    AlphaMode::Blend
+                }
+            }
             _ => AlphaMode::Opaque,
         };
         let uv_transform = mat.uv_transform.map_or(Affine2::IDENTITY, |t| {
@@ -378,15 +592,27 @@ impl ChunkMaterialPool {
             )
         });
 
-        let handle = standard_materials.add(StandardMaterial {
-            base_color: Color::linear_rgba(
+        let resolved_base_color = if far_mode == Some(FarMaterialMode::ColorOnly) {
+            resolve_far_color_only_tint(mat)
+        } else {
+            Color::linear_rgba(
                 mat.base_color[0],
                 mat.base_color[1],
                 mat.base_color[2],
                 mat.base_color[3],
-            ),
-            metallic: mat.metallic,
-            perceptual_roughness: mat.roughness,
+            )
+        };
+
+        let (resolved_metallic, resolved_roughness) = if load_pbr_detail {
+            (mat.metallic, mat.roughness)
+        } else {
+            resolve_far_metallic_roughness(mat)
+        };
+
+        let handle = standard_materials.add(StandardMaterial {
+            base_color: resolved_base_color,
+            metallic: resolved_metallic,
+            perceptual_roughness: resolved_roughness,
             emissive: LinearRgba::rgb(mat.emissive[0], mat.emissive[1], mat.emissive[2]),
             alpha_mode,
             base_color_texture,
@@ -405,18 +631,113 @@ impl ChunkMaterialPool {
             reflectance: mat.reflectance,
             flip_normal_map_y: mat.flip_normal_map_y,
             uv_transform,
+            lightmap_exposure: if force_skip_vlm || mat.name.starts_with("__hlod_") {
+                -1.0
+            } else {
+                1.0
+            },
             ..default()
         });
 
-        self.loaded.insert(
-            mat_id,
-            LoadedMaterialEntry {
-                handle: handle.clone(),
-                ref_count: 1,
-                _textures: kept_textures,
-            },
+        LoadedMaterialEntry {
+            handle,
+            ref_count: 1,
+            _textures: kept_textures,
+        }
+    }
+
+    pub fn acquire(
+        &mut self,
+        mat_id: u32,
+        asset_server: &AssetServer,
+        standard_materials: &mut Assets<StandardMaterial>,
+        pending_mips: &mut PendingSceneMipmaps,
+    ) -> Handle<StandardMaterial> {
+        if let Some(entry) = self.loaded.get_mut(&mat_id) {
+            entry.ref_count += 1;
+            return entry.handle.clone();
+        }
+        let Some(mat) = self.specs.get(mat_id as usize) else {
+            return self.fallback.clone();
+        };
+        let entry = Self::build_material_entry(
+            &self.prefix,
+            mat,
+            None,
+            false,
+            self.anisotropy_clamp,
+            self.foliage_alpha_mask,
+            asset_server,
+            standard_materials,
+            pending_mips,
         );
-        handle
+        let h = entry.handle.clone();
+        self.loaded.insert(mat_id, entry);
+        h
+    }
+
+    pub fn acquire_hlod(
+        &mut self,
+        mat_id: u32,
+        asset_server: &AssetServer,
+        standard_materials: &mut Assets<StandardMaterial>,
+        pending_mips: &mut PendingSceneMipmaps,
+    ) -> Handle<StandardMaterial> {
+        if let Some(entry) = self.loaded_hlod.get_mut(&mat_id) {
+            entry.ref_count += 1;
+            return entry.handle.clone();
+        }
+        let Some(mat) = self.specs.get(mat_id as usize) else {
+            return self.fallback.clone();
+        };
+        let entry = Self::build_material_entry(
+            &self.prefix,
+            mat,
+            None,
+            true,
+            self.anisotropy_clamp,
+            self.foliage_alpha_mask,
+            asset_server,
+            standard_materials,
+            pending_mips,
+        );
+        let h = entry.handle.clone();
+        self.loaded_hlod.insert(mat_id, entry);
+        h
+    }
+
+    pub fn acquire_far(
+        &mut self,
+        mat_id: u32,
+        mode: FarMaterialMode,
+        asset_server: &AssetServer,
+        standard_materials: &mut Assets<StandardMaterial>,
+        pending_mips: &mut PendingSceneMipmaps,
+    ) -> Handle<StandardMaterial> {
+        if mode == FarMaterialMode::Full {
+            return self.acquire(mat_id, asset_server, standard_materials, pending_mips);
+        }
+        if let Some(entry) = self.loaded_far.get_mut(&(mat_id, mode)) {
+            entry.ref_count += 1;
+            return entry.handle.clone();
+        }
+        let Some(mat) = self.specs.get(mat_id as usize) else {
+            return self.fallback.clone();
+        };
+        let entry = Self::build_material_entry(
+            &self.prefix,
+            mat,
+            Some(mode),
+            false,
+            self.anisotropy_clamp,
+            self.foliage_alpha_mask,
+            asset_server,
+            standard_materials,
+            pending_mips,
+        );
+        let h = entry.handle.clone();
+        self.loaded_far.insert((mat_id, mode), entry);
+        h
     }
 
     pub fn release(&mut self, mat_id: u32) {
@@ -426,6 +747,20 @@ impl ChunkMaterialPool {
                 return;
             }
             self.loaded.remove(&mat_id);
+        }
+    }
+
+    pub fn release_far(&mut self, mat_id: u32, mode: FarMaterialMode) {
+        if mode == FarMaterialMode::Full {
+            self.release(mat_id);
+            return;
+        }
+        if let Some(entry) = self.loaded_far.get_mut(&(mat_id, mode)) {
+            if entry.ref_count > 1 {
+                entry.ref_count -= 1;
+                return;
+            }
+            self.loaded_far.remove(&(mat_id, mode));
         }
     }
 }
@@ -479,12 +814,14 @@ fn load_scene_texture(
     asset_uri: &str,
     role: TextureMipRole,
     wrap_mode: &[String; 2],
+    anisotropy_clamp: u16,
 ) -> Handle<Image> {
     let lower = asset_uri.to_ascii_lowercase();
     let is_gpu_compressed = lower.ends_with(".ktx2") || lower.ends_with(".dds");
     let is_srgb = matches!(role, TextureMipRole::SrgbColor);
     let wrap_u = parse_wrap_mode(&wrap_mode[0]);
     let wrap_v = parse_wrap_mode(&wrap_mode[1]);
+    let clamped_aniso = anisotropy_clamp.clamp(1, 16);
     let handle: Handle<Image> = asset_server
         .load_builder()
         .with_settings(move |s: &mut ImageLoaderSettings| {
@@ -500,7 +837,7 @@ fn load_scene_texture(
             desc.address_mode_w = wrap_u;
             desc.set_filter(ImageFilterMode::Linear);
             desc.mipmap_filter = ImageFilterMode::Linear;
-            desc.anisotropy_clamp = 4;
+            desc.anisotropy_clamp = clamped_aniso;
             s.sampler = ImageSampler::Descriptor(desc);
         })
         .load(asset_uri.to_string());
@@ -531,6 +868,7 @@ struct ChunkAccumulator {
     aabb_min: Vec3,
     aabb_max: Vec3,
     has_bounds: bool,
+    custom_load_distance: Option<f32>,
     meshlets: Vec<ChunkMeshletItem>,
     mesh3ds: Vec<ChunkMesh3dItem>,
 }
@@ -546,16 +884,29 @@ impl ChunkAccumulator {
             self.aabb_max = self.aabb_max.max(max);
         }
     }
+
+    fn note_cull_dist(&mut self, cull: Option<f32>) {
+        if let Some(d) = cull.filter(|v| *v > 0.0) {
+            self.custom_load_distance = Some(
+                self.custom_load_distance
+                    .map_or(d, |cur| cur.max(d)),
+            );
+        }
+    }
 }
 
 fn setup_meshlet_scene(
     mut commands: Commands,
-    _asset_server: Res<AssetServer>,
+    asset_server: Res<AssetServer>,
     mut standard_materials: ResMut<Assets<StandardMaterial>>,
     mut material_pool: ResMut<ChunkMaterialPool>,
-    config: Res<MeshletSceneConfig>,
+    mut room_occlusion: ResMut<RoomOcclusionConfig>,
+    hlod_config: Res<HlodConfig>,
+    mut config: ResMut<MeshletSceneConfig>,
 ) {
     let prefix = format!("{}://", config.asset_source);
+    material_pool.anisotropy_clamp = config.anisotropy_clamp.clamp(1, 16);
+    material_pool.foliage_alpha_mask = config.foliage_alpha_mask;
 
     if let Some(manifest_path) =
         find_manifest_path(&config.scene_dir, config.manifest_file.as_deref())
@@ -582,8 +933,29 @@ fn setup_meshlet_scene(
         material_pool.specs = manifest.materials.clone();
         material_pool.fallback = fallback_mat;
         material_pool.loaded.clear();
+        material_pool.loaded_far.clear();
+        material_pool.loaded_hlod.clear();
+        if config.foliage_alpha_mask {
+            let converted = manifest
+                .materials
+                .iter()
+                .filter(|m| {
+                    m.alpha_mode == "Blend"
+                        && is_foliage_blend_to_mask_candidate(
+                            &m.name,
+                            m.base_color_texture.as_deref(),
+                        )
+                })
+                .count();
+            if converted > 0 {
+                info!(
+                    "植被透明优化: 已将 {} 个树叶/植物 Blend 材质转为 AlphaMask（开启深度写入，消除半透明过绘）",
+                    converted
+                );
+            }
+        }
 
-        let mut chunk_map: HashMap<String, ChunkAccumulator> = HashMap::new();
+        let mut chunk_map: HashMap<(String, StreamTier), ChunkAccumulator> = HashMap::new();
         let mut meshlet_scene_min = Vec3::splat(f32::INFINITY);
         let mut meshlet_scene_max = Vec3::splat(f32::NEG_INFINITY);
         let mut has_meshlet_bounds = false;
@@ -636,10 +1008,26 @@ fn setup_meshlet_scene(
             };
             let world_center = (wmin + wmax) * 0.5;
             let ext = (wmax - wmin).max(Vec3::ZERO);
+            let world_diag = ext.length();
             let importance_score = 2.0 * (ext.x * ext.y + ext.y * ext.z + ext.z * ext.x);
+            let mat_name = manifest
+                .materials
+                .get(inst.material_id as usize)
+                .map(|m| m.name.as_str())
+                .unwrap_or("");
+            let tier = classify_stream_tier(
+                inst.stream_tier.as_deref(),
+                false,
+                false,
+                &inst.name,
+                &inst.mesh,
+                mat_name,
+                world_diag,
+            );
 
-            let acc = chunk_map.entry(inst.chunk.clone()).or_default();
+            let acc = chunk_map.entry((inst.chunk.clone(), tier)).or_default();
             acc.expand_bounds(wmin, wmax);
+            acc.note_cull_dist(inst.cull_dist);
             acc.meshlets.push(ChunkMeshletItem {
                 asset_path: format!("{prefix}{}", inst.mesh),
                 proxy_asset_path,
@@ -648,6 +1036,7 @@ fn setup_meshlet_scene(
                 material: None,
                 transform: tf,
                 cast_shadows,
+                dynamic: inst.dynamic,
                 file_size_bytes,
                 world_center,
                 world_aabb_min: wmin,
@@ -682,8 +1071,24 @@ fn setup_meshlet_scene(
                 && inst.cast_shadows
                 && static_casts_realtime_shadow
                 && (config.foliage_shadows || (!is_transparent && !mat_is_non_opaque));
-            let acc = chunk_map.entry(inst.chunk.clone()).or_default();
+            let world_diag = (wmax - wmin).max(Vec3::ZERO).length();
+            let mat_name = manifest
+                .materials
+                .get(inst.material_id as usize)
+                .map(|m| m.name.as_str())
+                .unwrap_or("");
+            let tier = classify_stream_tier(
+                inst.stream_tier.as_deref(),
+                true,
+                is_transparent,
+                &inst.name,
+                &inst.mesh,
+                mat_name,
+                world_diag,
+            );
+            let acc = chunk_map.entry((inst.chunk.clone(), tier)).or_default();
             acc.expand_bounds(wmin, wmax);
+            acc.note_cull_dist(inst.cull_dist);
             acc.mesh3ds.push(ChunkMesh3dItem {
                 name: inst.name.clone(),
                 asset_path: format!("{prefix}{}", inst.mesh),
@@ -691,43 +1096,203 @@ fn setup_meshlet_scene(
                 material: None,
                 transform: tf,
                 lod_distances: inst.lod_distances.clone(),
+                cull_dist: inst.cull_dist,
                 is_transparent,
                 cast_shadows,
                 lod_asset: None,
                 lods_spawned: false,
+                evicted_cooldown: 0.0,
             });
         }
 
-        // 4. 生成所有 SceneChunk 实体交由 StreamingPlugin 统一流送调度
+        // 4. 生成按 `(chunk, StreamTier)` 拆桶的 SceneChunk 实体交由 StreamingPlugin 分级流送调度
+        //    若存在 HLOD 集群且未禁用 --no-hlod，预先生成 HlodCluster 实体并建立 child_chunks 互斥映射
+        let mut hlod_cluster_entities: Vec<Entity> = Vec::new();
+        let mut hlod_child_children: Vec<Vec<Entity>> = Vec::new();
+        let mut hlod_child_lookup: HashMap<String, (usize, Entity, f32)> = HashMap::new();
+        if hlod_config.enabled && !manifest.hlod_clusters.is_empty() {
+            hlod_cluster_entities.reserve(manifest.hlod_clusters.len());
+            hlod_child_children.resize_with(manifest.hlod_clusters.len(), Vec::new);
+            for (c_idx, hc) in manifest.hlod_clusters.iter().enumerate() {
+                let c_ent = commands.spawn_empty().id();
+                hlod_cluster_entities.push(c_ent);
+                for ch_name in &hc.child_chunks {
+                    hlod_child_lookup.insert(ch_name.clone(), (c_idx, c_ent, hc.switch_distance));
+                }
+            }
+        }
+
         let chunk_count = chunk_map.len();
-        for (chunk_name, mut acc) in chunk_map {
+        for ((base_chunk, tier), mut acc) in chunk_map {
             // 区块内部按世界包围盒表面积降序排序：保证大墙面、地面、主柱、穹顶优先于小雕花/碎件加载
             acc.meshlets
                 .sort_by(|a, b| b.importance_score.total_cmp(&a.importance_score));
-            commands.spawn((
-                Name::new(format!("Chunk:{chunk_name}")),
-                SceneChunk {
-                    chunk_name,
-                    aabb_min: if acc.has_bounds { acc.aabb_min } else { Vec3::ZERO },
-                    aabb_max: if acc.has_bounds { acc.aabb_max } else { Vec3::ZERO },
-                    meshlets: acc.meshlets,
-                    mesh3ds: acc.mesh3ds,
-                    meshlet_handles: HashMap::new(),
-                    mesh3d_handles: HashMap::new(),
-                    active_material_ids: HashSet::new(),
-                    acquired_materials: HashMap::new(),
-                    mesh3d_active_material_ids: HashSet::new(),
-                    mesh3d_acquired_materials: HashMap::new(),
-                    spawned_entities: Vec::new(),
-                    spawned_mesh3d_entities: Vec::new(),
-                    loaded: false,
-                    mesh3d_loaded: false,
-                    pending_meshlet_cursor: 0,
-                    pending_mesh3d_load_cursor: 0,
-                    out_of_range_timer: 0.0,
-                    mesh3d_out_of_range_timer: 0.0,
-                },
-            ));
+            let chunk_label = format!("{}::{}", base_chunk, tier.short_label());
+            let hlod_binding = hlod_child_lookup.get(&chunk_label).copied();
+            let ch_ent = commands
+                .spawn((
+                    Name::new(format!("Chunk:{chunk_label}")),
+                    SceneChunk {
+                        chunk_name: chunk_label,
+                        tier,
+                        custom_load_distance: acc.custom_load_distance,
+                        material_level: FarMaterialMode::Full,
+                        aabb_min: if acc.has_bounds { acc.aabb_min } else { Vec3::ZERO },
+                        aabb_max: if acc.has_bounds { acc.aabb_max } else { Vec3::ZERO },
+                        meshlets: acc.meshlets,
+                        mesh3ds: acc.mesh3ds,
+                        meshlet_handles: HashMap::new(),
+                        mesh3d_handles: HashMap::new(),
+                        active_material_ids: HashSet::new(),
+                        acquired_materials: HashMap::new(),
+                        mesh3d_active_material_ids: HashSet::new(),
+                        mesh3d_acquired_materials: HashMap::new(),
+                        spawned_entities: Vec::new(),
+                        spawned_entity_mats: Vec::new(),
+                        spawned_mesh3d_entities: Vec::new(),
+                        loaded: false,
+                        mesh3d_loaded: false,
+                        pending_meshlet_cursor: 0,
+                        pending_mesh3d_load_cursor: 0,
+                        out_of_range_timer: 0.0,
+                        mesh3d_out_of_range_timer: 0.0,
+                        budget_evict_cooldown: 0.0,
+                        evicted_cam_pos: None,
+                        consecutive_budget_evicts: 0,
+                        mesh3d_evict_cooldown: 0.0,
+                        consecutive_mesh3d_evicts: 0,
+                        mesh3d_stable_secs: 0.0,
+                        estimated_mesh3d_tris: 0,
+                        visibility_occluded: false,
+                        hlod_cluster: hlod_binding.map(|(_, e, _)| e),
+                        hlod_switch_distance: hlod_binding.map(|(_, _, d)| d),
+                        hlod_hidden: hlod_binding.is_some(),
+                        hlod_preload_requested: false,
+                    },
+                ))
+                .id();
+            if let Some((c_idx, _, _)) = hlod_binding {
+                hlod_child_children[c_idx].push(ch_ent);
+            }
+        }
+
+        if hlod_config.enabled && !manifest.hlod_clusters.is_empty() {
+            for ((hc, c_ent), child_chunks) in manifest
+                .hlod_clusters
+                .iter()
+                .zip(hlod_cluster_entities.into_iter())
+                .zip(hlod_child_children.into_iter())
+            {
+                let mut parts = Vec::with_capacity(hc.parts.len());
+                for p in &hc.parts {
+                    let norm_mesh = p.mesh.replace('\\', "/");
+                    let mesh_asset_path = format!("{prefix}{norm_mesh}");
+                    let mesh_handle = asset_server.load::<Mesh3dLodAsset>(mesh_asset_path);
+                    parts.push(HlodPartRuntime {
+                        mesh_handle,
+                        material_id: p.material_id,
+                        base_translation: Vec3::from_array(p.translation),
+                        rotation: Quat::from_xyzw(
+                            p.rotation[0],
+                            p.rotation[1],
+                            p.rotation[2],
+                            p.rotation[3],
+                        )
+                        .normalize(),
+                        scale: Vec3::from_array(p.scale),
+                        spawned_entity: None,
+                        tri_count: 0,
+                    });
+                }
+                commands.entity(c_ent).insert((
+                    Name::new(format!("HlodCluster:{}", hc.id)),
+                    HlodCluster {
+                        id: hc.id.clone(),
+                        aabb_min: Vec3::from_array(hc.aabb_min),
+                        aabb_max: Vec3::from_array(hc.aabb_max),
+                        switch_distance: hc.switch_distance.max(8.0),
+                        state: HlodState::ShowingHlod,
+                        parts,
+                        child_chunks,
+                    },
+                ));
+            }
+            info!(
+                "已挂载 {} 个 HLOD 远景集群 (switch_dist_scale={:.2})",
+                manifest.hlod_clusters.len(),
+                hlod_config.distance_scale,
+            );
+        }
+
+        // 4.5. 解析室内外 Room/Portal 可视区标记（或为 FullZorah 自动注册 ThroneRoom 室内外门洞遮挡盒）
+        room_occlusion.rooms.clear();
+        room_occlusion.active_room = None;
+        room_occlusion.occluded_chunk_count = 0;
+        let mut parsed_rooms: Vec<OcclusionRoom> = Vec::new();
+        let mut parsed_portals: Vec<(Vec3, Vec3)> = Vec::new();
+        for marker in &manifest.gameplay_markers {
+            let is_room = marker.tag == "VIS_ROOM"
+                || (marker.tag == "GAME_SPAWN" && marker.spawn_group.eq_ignore_ascii_case("VIS_ROOM"));
+            let is_portal = marker.tag == "VIS_PORTAL"
+                || (marker.tag == "GAME_SPAWN" && marker.spawn_group.eq_ignore_ascii_case("VIS_PORTAL"));
+            if !is_room && !is_portal {
+                continue;
+            }
+            let center = Vec3::from_array(marker.translation);
+            let half = Vec3::from_array(marker.scale).abs().max(Vec3::ONE) * 0.5;
+            if is_room {
+                parsed_rooms.push(OcclusionRoom {
+                    name: marker.name.clone(),
+                    bounds_min: center - half,
+                    bounds_max: center + half,
+                    portals: Vec::new(),
+                });
+            } else {
+                parsed_portals.push((center - half, center + half));
+            }
+        }
+        if !parsed_rooms.is_empty() {
+            for (pmin, pmax) in parsed_portals {
+                let pc = (pmin + pmax) * 0.5;
+                if let Some(room) = parsed_rooms.iter_mut().min_by(|a, b| {
+                    let ac = (a.bounds_min + a.bounds_max) * 0.5;
+                    let bc = (b.bounds_min + b.bounds_max) * 0.5;
+                    ac.distance_squared(pc).total_cmp(&bc.distance_squared(pc))
+                }) {
+                    room.portals.push((pmin, pmax));
+                }
+            }
+            room_occlusion.rooms = parsed_rooms;
+        } else {
+            let is_zorah = manifest.source_file.to_ascii_lowercase().contains("zorah")
+                || manifest_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("zorah");
+            if is_zorah
+                && has_meshlet_bounds
+                && meshlet_scene_min.x < -30.0
+                && meshlet_scene_max.x > 20.0
+            {
+                room_occlusion.rooms.push(OcclusionRoom {
+                    name: "ThroneRoom".to_string(),
+                    bounds_min: Vec3::new(-62.0, -2.0, -24.0),
+                    bounds_max: Vec3::new(-18.5, 45.0, 24.0),
+                    portals: vec![(Vec3::new(-19.5, 0.0, -7.0), Vec3::new(-14.0, 12.0, 7.0))],
+                });
+            }
+        }
+        if room_occlusion.enabled && !room_occlusion.rooms.is_empty() {
+            info!(
+                "已启用室内外 Room/Portal 遮挡剔除: {} 个室内区 ({})",
+                room_occlusion.rooms.len(),
+                room_occlusion
+                    .rooms
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         // 5. 生成清单中的 Gameplay 标记点，并推导高空/偏置场景的初始相机推荐机位
@@ -858,6 +1423,7 @@ fn setup_meshlet_scene(
                         } else {
                             config.shadow_cascades.clamp(1, 4)
                         };
+                        config.effective_shadow_cascades = num_cascades;
                         let max_dist = if hybrid_near_rt {
                             config.first_cascade_distance.clamp(8.0, 18.0)
                         } else if char_only_csm {
@@ -1083,6 +1649,7 @@ fn setup_meshlet_scene(
                         material: Some(default_mat.clone()),
                         transform: Transform::default(),
                         cast_shadows: config.shadows_enabled,
+                        dynamic: false,
                         file_size_bytes,
                         world_center: Vec3::ZERO,
                         world_aabb_min: Vec3::splat(-10.0),
@@ -1098,6 +1665,9 @@ fn setup_meshlet_scene(
             Name::new("Chunk:fallback"),
             SceneChunk {
                 chunk_name: "fallback".to_string(),
+                tier: StreamTier::Architecture,
+                custom_load_distance: None,
+                material_level: FarMaterialMode::Full,
                 aabb_min: Vec3::splat(-10.0),
                 aabb_max: Vec3::splat(10.0),
                 meshlets: items,
@@ -1109,6 +1679,7 @@ fn setup_meshlet_scene(
                 mesh3d_active_material_ids: HashSet::new(),
                 mesh3d_acquired_materials: HashMap::new(),
                 spawned_entities: Vec::new(),
+                spawned_entity_mats: Vec::new(),
                 spawned_mesh3d_entities: Vec::new(),
                 loaded: false,
                 mesh3d_loaded: false,
@@ -1116,6 +1687,18 @@ fn setup_meshlet_scene(
                 pending_mesh3d_load_cursor: 0,
                 out_of_range_timer: 0.0,
                 mesh3d_out_of_range_timer: 0.0,
+                budget_evict_cooldown: 0.0,
+                evicted_cam_pos: None,
+                consecutive_budget_evicts: 0,
+                mesh3d_evict_cooldown: 0.0,
+                consecutive_mesh3d_evicts: 0,
+                mesh3d_stable_secs: 0.0,
+                estimated_mesh3d_tris: 0,
+                visibility_occluded: false,
+                hlod_cluster: None,
+                hlod_switch_distance: None,
+                hlod_hidden: false,
+                hlod_preload_requested: false,
             },
         ));
         spawn_default_light(&mut commands, config.shadows_enabled, &config);
@@ -1563,5 +2146,77 @@ mod tests {
         assert_eq!(orm_img.texture_descriptor.mip_level_count, 2);
         let orm_mip1 = &orm_img.data.as_ref().unwrap()[36..40];
         assert_eq!(orm_mip1, &[100, 200, 50, 255]);
+    }
+
+    #[test]
+    fn test_far_color_only_tint_avoids_pure_white_for_textured_stone_and_copper() {
+        let make_mat = |name: &str, base: [f32; 4], has_tex: bool, metallic: f32| SceneMaterial {
+            id: 0,
+            name: name.to_string(),
+            base_color: base,
+            metallic,
+            roughness: 0.5,
+            emissive: [0.0; 3],
+            alpha_mode: "Opaque".to_string(),
+            alpha_cutoff: 0.5,
+            base_color_texture: has_tex.then(|| "tex.ktx2".to_string()),
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+            double_sided: false,
+            wrap_mode: default_wrap_pair(),
+            unlit: false,
+            ior: 1.5,
+            reflectance: 0.5,
+            flip_normal_map_y: false,
+            uv_transform: None,
+        };
+
+        let stone = resolve_far_color_only_tint(&make_mat(
+            "MI_Limestone_Wall_A1",
+            [1.0, 1.0, 1.0, 1.0],
+            true,
+            0.0,
+        ))
+        .to_linear();
+        assert!(stone.red < 0.6 && stone.green < 0.6 && stone.blue < 0.6);
+
+        let copper = resolve_far_color_only_tint(&make_mat(
+            "MI_Metal_Copper_RoofOxidised_A1",
+            [1.0, 1.0, 1.0, 1.0],
+            true,
+            0.8,
+        ))
+        .to_linear();
+        assert!(copper.green > copper.red && copper.blue > copper.red);
+
+        // glTF 2.0 metallicFactor=1.0 + MR 贴图在剥离 MR 后不能使石材变成 metallic=1.0 剪影
+        let mut stone_mr = make_mat("MI_Courtyard_Arch_Limestone", [1.0, 1.0, 1.0, 1.0], true, 1.0);
+        stone_mr.metallic_roughness_texture = Some("mr.ktx2".to_string());
+        assert_eq!(resolve_far_metallic_roughness(&stone_mr).0, 0.0);
+        let stone_mr_tint = resolve_far_color_only_tint(&stone_mr).to_linear();
+        assert!(stone_mr_tint.red > 0.35, "Textured stone must stay warm stone, not dark metal");
+
+        let mut gold_mr = make_mat("MI_Courtyard_Gold_Trim", [1.0, 1.0, 1.0, 1.0], true, 1.0);
+        gold_mr.metallic_roughness_texture = Some("gold_mr.ktx2".to_string());
+        assert!(resolve_far_metallic_roughness(&gold_mr).0 >= 0.65);
+    }
+
+    #[test]
+    fn test_foliage_blend_to_mask_candidate() {
+        assert!(is_foliage_blend_to_mask_candidate(
+            "MI_Sponza_Tree_Leaves",
+            Some("textures/sponza_tree_foliage_bc.ktx2")
+        ));
+        assert!(is_foliage_blend_to_mask_candidate("Ivy_Leaves_Mat", None));
+        assert!(!is_foliage_blend_to_mask_candidate(
+            "MI_Red_Curtain_Fabric",
+            Some("textures/curtain_cloth.ktx2")
+        ));
+        assert!(!is_foliage_blend_to_mask_candidate(
+            "Window_Glass_Clear",
+            None
+        ));
     }
 }

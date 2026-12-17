@@ -10,8 +10,8 @@
 //! 3. 提取 PBR 材质（含 `alpha_mode` / `alpha_cutoff`）、贴图与 `KHR_lights_punctual` 灯光，
 //!    输出统一的 `<stem>.meshlet_scene.json` 清单。
 
-use std::collections::HashMap;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,15 +23,23 @@ use bevy_asset::{AssetPath, RenderAssetUsages};
 use bevy_math::{Mat3, Mat4, Quat, Vec3};
 use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy_pbr::experimental::meshlet::{MeshletMesh, MeshletMeshBuildOptions, MeshletMeshSaver};
-use bevy_tasks::{AsyncComputeTaskPool, ParallelSlice};
+use bevy_tasks::{AsyncComputeTaskPool, ParallelSlice, ParallelSliceMut, TaskPool};
 use meshopt::{simplify, simplify_sloppy, simplify_with_attributes_and_locks, SimplifyOptions, VertexDataAdapter};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::ao_baker::{bake_vertex_ao, AoBakeConfig, AoBvh, AoOccluderCollector};
 use crate::gltf_stream::{ImageSourceRef, MeshViewCache, StreamingGltf};
+use crate::hlod_baker::{
+    bake_hlod_clusters_from_inputs, bake_hlod_from_manifest_with_manual,
+    classify_hlod_stream_tier, decode_textures_rgba, is_hlod_ignored_placeholder,
+    HlodBakeConfig, HlodInputMesh, HlodSharedGeometry, HlodTextureColorSampler, HlodTierKind,
+    ManualHlodProxyInput, SceneHlodCluster,
+};
 use crate::lod_mesh::{
-    build_mesh3d_lod_asset, parse_lod_distances, parse_lod_ratios, save_mesh3d_lod_asset,
+    build_mesh3d_lod_asset, build_mesh3d_lod_asset_with_options, compact_mesh3d_to_lod0,
+    infer_lod_ratios_from_filename, load_mesh3d_lod0_geometry, load_mesh3d_lod_asset,
+    parse_lod_distances, parse_lod_ratios, save_mesh3d_lod_asset, Mesh3dLodBuildOptions,
 };
 use crate::probe_baker::ProbeBakeConfig;
 use crate::texture_export::SemanticTextureExporter;
@@ -108,6 +116,9 @@ pub struct MeshletSceneManifest {
     /// 多 Zone 分区光照描述（非空时覆盖单区烘焙与运行时热切换）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lighting_zones: Vec<SceneLightingZone>,
+    /// 区块合并 HLOD 远景集群（自动网格分格 + Blender 手工分组/Proxy 代理）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hlod_clusters: Vec<SceneHlodCluster>,
 }
 
 fn default_hdri_strength() -> f32 {
@@ -215,6 +226,12 @@ pub struct SceneMeshletInstance {
     pub dynamic: bool,
     #[serde(default = "default_true")]
     pub cast_shadows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_dist: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlod_group: Option<String>,
 }
 
 /// 标准 `Mesh3d` 多级 LOD 实例描述（植物/玻璃/半透明/剔除件）
@@ -234,6 +251,10 @@ pub struct SceneMesh3dInstance {
     pub lod_distances: Vec<f32>,
     #[serde(default = "default_true")]
     pub cast_shadows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_dist: Option<f32>,
 }
 
 /// 从 glTF `KHR_lights_punctual` 提取的灯光描述
@@ -282,6 +303,12 @@ struct InheritedNodeTags {
     vlm_shadow: Option<bool>,
     vlm_occluder_only: bool,
     meshlet_foliage: bool,
+    stream_tier: Option<String>,
+    cull_dist: Option<f32>,
+    hlod_group: Option<String>,
+    hlod_dist: Option<f32>,
+    hlod_tris: Option<usize>,
+    hlod_exclude: bool,
 }
 
 impl Default for InheritedNodeTags {
@@ -296,7 +323,30 @@ impl Default for InheritedNodeTags {
             vlm_shadow: None,
             vlm_occluder_only: false,
             meshlet_foliage: false,
+            stream_tier: None,
+            cull_dist: None,
+            hlod_group: None,
+            hlod_dist: None,
+            hlod_tris: None,
+            hlod_exclude: false,
         }
+    }
+}
+
+fn normalize_stream_tier(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "auto" => None,
+        "landmark" => Some("Landmark".to_string()),
+        "architecture" | "arch" => Some("Architecture".to_string()),
+        "prop" => Some("Prop".to_string()),
+        "small" => Some("Small".to_string()),
+        "foliage" | "foliage_near" => Some("Foliage".to_string()),
+        "foliage_far" => Some("Foliage_Far".to_string()),
+        _ => Some(trimmed.to_string()),
     }
 }
 
@@ -339,6 +389,11 @@ struct StaticBatch {
     tri_count: usize,
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
+    cull_dist: Option<f32>,
+    hlod_group: Option<String>,
+    hlod_dist: Option<f32>,
+    hlod_tris: Option<usize>,
+    hlod_exclude: bool,
 }
 
 impl Default for StaticBatch {
@@ -351,6 +406,11 @@ impl Default for StaticBatch {
             tri_count: 0,
             aabb_min: [f32::INFINITY; 3],
             aabb_max: [f32::NEG_INFINITY; 3],
+            cull_dist: None,
+            hlod_group: None,
+            hlod_dist: None,
+            hlod_tris: None,
+            hlod_exclude: false,
         }
     }
 }
@@ -399,6 +459,10 @@ pub struct SceneExportOptions<'a> {
     pub detail_boost_rules: &'a [(Regex, usize, f32)],
     pub max_prim_tris: usize,
     pub proxy_max_tris: usize,
+    pub rebuild_proxies: bool,
+    pub proxy_boost_rules: &'a [(Regex, usize)],
+    pub proxy_boost_only: bool,
+    pub zone_filter: &'a [String],
     pub resume: bool,
     pub zone_size: f32,
     pub zone_overlap: f32,
@@ -410,6 +474,7 @@ pub struct SceneExportOptions<'a> {
     pub sun_color: Option<[f32; 3]>,
     pub sun_illuminance: Option<f32>,
     pub foliage_lod_dists: Option<&'a [f32]>,
+    pub hlod: HlodBakeConfig,
 }
 
 #[derive(Clone)]
@@ -469,8 +534,55 @@ struct CachedPrimGeom {
     indices: Vec<u32>,
 }
 
-type StaticBatchGroupKey = (String, u32, bool, StaticBatchVlmMode, bool);
-type StaticBatchKey = (String, u32, bool, StaticBatchVlmMode, bool, usize);
+struct PendingStaticMergeJob {
+    node_name: String,
+    positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    active_worlds: Vec<Mat4>,
+    is_foliage: bool,
+    can_use_fast_sloppy: bool,
+    rule_ratio: Option<f32>,
+    effective_max_prim: Option<usize>,
+    simplify_profile: SimplifyProfile,
+    chunk_tag: String,
+    stream_tier: Option<String>,
+    mat_id: u32,
+    cast_shadows: bool,
+    batch_vlm_mode: StaticBatchVlmMode,
+    cull_dist: Option<f32>,
+    hlod_group: Option<String>,
+    hlod_dist: Option<f32>,
+    hlod_tris: Option<usize>,
+    hlod_exclude: bool,
+}
+
+struct ProcessedStaticMerge {
+    positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    local_center: Vec3,
+    removed_deg: usize,
+    did_simplify: bool,
+    warn_msg: Option<String>,
+    active_worlds: Vec<Mat4>,
+    is_foliage: bool,
+    chunk_tag: String,
+    stream_tier: Option<String>,
+    mat_id: u32,
+    cast_shadows: bool,
+    batch_vlm_mode: StaticBatchVlmMode,
+    cull_dist: Option<f32>,
+    hlod_group: Option<String>,
+    hlod_dist: Option<f32>,
+    hlod_tris: Option<usize>,
+    hlod_exclude: bool,
+}
+
+type StaticBatchGroupKey = (String, Option<String>, u32, bool, StaticBatchVlmMode, bool);
+type StaticBatchKey = (String, Option<String>, u32, bool, StaticBatchVlmMode, bool, usize);
 
 struct SceneContext<'a> {
     gltf: &'a StreamingGltf,
@@ -489,6 +601,8 @@ struct SceneContext<'a> {
     vlm_unique_geoms: HashMap<(usize, usize, bool), Arc<VlmUniqueGeometry>>,
     vlm_placements: Vec<VlmPlacement>,
     pending_jobs: Vec<PendingAssetJob>,
+    pending_static_merges: Vec<PendingStaticMergeJob>,
+    pending_static_merge_tris: usize,
     /// 当前活跃静态批次序号：Key = (chunk_id, material_id, cast_shadows, vlm_mode, foliage_mode)
     active_batch_seq: HashMap<StaticBatchGroupKey, usize>,
     /// 静态 Meshlet 合并池：Key = (chunk_id, material_id, cast_shadows, vlm_mode, foliage_mode, batch_seq)
@@ -499,6 +613,9 @@ struct SceneContext<'a> {
     /// 标准 Mesh3d LOD 资产去重缓存：Key = (mesh_index, prim_index, ratios_signature)，Value = (rel_path, aabb_min, aabb_max, local_center)
     mesh3d_assets_cache: HashMap<(usize, usize, String), (String, [f32; 3], [f32; 3], [f32; 3])>,
     mesh3d_instances: Vec<SceneMesh3dInstance>,
+    hlod_inputs: Vec<HlodInputMesh>,
+    manual_hlod_proxies: Vec<ManualHlodProxyInput>,
+    hlod_allowed_tiers: std::collections::HashSet<HlodTierKind>,
     lights: Vec<SceneLight>,
     gameplay_markers: Vec<SceneGameplayMarker>,
     skipped_non_opaque: Vec<SkippedPrimitiveInfo>,
@@ -632,6 +749,8 @@ fn presimplify_geometry(
     let mut attrs: Vec<[f32; 5]> = Vec::with_capacity(positions.len());
     let mut p_min = [f32::INFINITY; 3];
     let mut p_max = [f32::NEG_INFINITY; 3];
+    let mut uv_min = [f32::INFINITY; 2];
+    let mut uv_max = [f32::NEG_INFINITY; 2];
     for i in 0..positions.len() {
         let p = positions[i];
         for c in 0..3 {
@@ -640,6 +759,12 @@ fn presimplify_geometry(
         }
         let n = resolved_normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
         let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+        if uv[0].is_finite() && uv[1].is_finite() {
+            uv_min[0] = uv_min[0].min(uv[0]);
+            uv_min[1] = uv_min[1].min(uv[1]);
+            uv_max[0] = uv_max[0].max(uv[0]);
+            uv_max[1] = uv_max[1].max(uv[1]);
+        }
         attrs.push([n[0], n[1], n[2], uv[0], uv[1]]);
     }
     let attr_floats: &[f32] = bytemuck::cast_slice(&attrs);
@@ -652,6 +777,13 @@ fn presimplify_geometry(
     let diag = (dx * dx + dy * dy + dz * dz).sqrt();
     let unit_scale = if diag.is_finite() && diag > 1e-4 {
         (diag / 8.0).clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let uv_span_u = (uv_max[0] - uv_min[0]).max(0.0);
+    let uv_span_v = (uv_max[1] - uv_min[1]).max(0.0);
+    let uv_span = if uv_span_u.is_finite() && uv_span_v.is_finite() {
+        uv_span_u.max(uv_span_v).max(1.0)
     } else {
         1.0
     };
@@ -696,37 +828,121 @@ fn presimplify_geometry(
     }
 
     let simplified = if profile == SimplifyProfile::Proxy {
-        // 建筑远景代理：优先保拓扑（弱化 UV/法线权重，否则 [-8,10] 量级的平铺 UV 会让误差度量卡死、面数降不下去），
-        // 仍高于目标时退化为仅位置的简化，最后用 sloppy 聚类兜底；仅用于 >18m 的远景基础层。
+        // 按几何包围盒对角线与 UV 跨度自适应归一化 UV 权重：
+        // 既防止 [-8, 10] 平铺/UDIM UV 锁死减面，又始终保持 uv_w > 0 以激活 meshopt 内部的 Kind_Seam UV 接缝保护，严禁跨 UV 岛拉丝或 sloppy 破洞。
+        let uv_norm = (diag.max(0.5) / uv_span).clamp(0.03, 1.0);
+        let uv_w1 = (0.50 * uv_norm).max(0.04);
+        let uv_w2 = (0.28 * uv_norm).max(0.025);
+        let err1 = (0.045 * unit_scale).clamp(0.015, 0.08);
+        let err2 = (0.12 * unit_scale).clamp(0.04, 0.14);
         let mut s = simplify_with_attributes_and_locks(
             &indices,
             &vertex_adapter,
             attr_floats,
-            &[0.3, 0.3, 0.3, 0.02, 0.02],
+            &[0.40, 0.40, 0.40, uv_w1, uv_w1],
             attr_stride,
             &locks,
             target_indices,
-            f32::MAX,
-            SimplifyOptions::LockBorder | SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+            err1,
+            SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
             None,
         );
-        if s.len() < 12 || s.len() > target_indices.saturating_mul(3) / 2 {
-            let s2 = simplify(
+        if s.len() < 12 || s.len() > target_indices.saturating_mul(13) / 10 {
+            let s2 = simplify_with_attributes_and_locks(
                 &indices,
                 &vertex_adapter,
+                attr_floats,
+                &[0.22, 0.22, 0.22, uv_w2, uv_w2],
+                attr_stride,
+                &locks,
                 target_indices,
-                f32::MAX,
-                SimplifyOptions::LockBorder | SimplifyOptions::Permissive,
+                err2,
+                SimplifyOptions::LockBorder
+                    | SimplifyOptions::Permissive
+                    | SimplifyOptions::ErrorAbsolute,
                 None,
             );
             if s2.len() >= 12 && (s.len() < 12 || s2.len() < s.len()) {
                 s = s2;
             }
         }
-        if s.len() > target_indices.saturating_mul(2) {
-            let sloppy = simplify_sloppy(&indices, &vertex_adapter, target_indices, f32::MAX, None);
-            if sloppy.len() >= 12 && sloppy.len() < s.len() {
-                s = sloppy;
+        // Stage 3: 先在保留 >= 88% 主体表面积的前提下剥离零碎高密雕花/栏杆微岛，
+        // 若仍超出目标 1.8x 再做一次有界开放边（仍保 UV 接缝）简化，避免 25-45cm 墙体撕裂与 3-14.6MB 代理膨胀
+        if s.len() < 12 || s.len() > target_indices.saturating_mul(9) / 5 {
+            if s.len() >= 12 {
+                let pruned = prune_proxy_micro_components(
+                    &positions,
+                    &s,
+                    (target_tris * 3 / 2).max(12),
+                    0.88,
+                );
+                if pruned.len() >= 12 && pruned.len() < s.len() {
+                    s = pruned;
+                }
+            }
+            if s.len() < 12 || s.len() > target_indices.saturating_mul(2) {
+                let err3 = (0.16 * unit_scale).clamp(0.05, 0.18);
+                let src3: &[u32] = if s.len() >= 12 { &s } else { &indices };
+                let s3 = simplify_with_attributes_and_locks(
+                    src3,
+                    &vertex_adapter,
+                    attr_floats,
+                    &[0.16, 0.16, 0.16, uv_w2, uv_w2],
+                    attr_stride,
+                    &locks,
+                    target_indices,
+                    err3,
+                    SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+                    None,
+                );
+                if s3.len() >= 12 && (s.len() < 12 || s3.len() < s.len()) {
+                    s = s3;
+                }
+            }
+        }
+        // Stage 4: Proxy 硬三角面上限（最高 18K），防止极端雕花/喷泉栅格产生 >3MB 伴随代理挤爆 Base 820MB
+        let hard_proxy_tris = target_tris
+            .saturating_mul(5)
+            .div_ceil(2)
+            .max(target_tris + 1_500)
+            .min(18_000);
+        if s.len() >= 12 && s.len() / 3 > hard_proxy_tris {
+            let err4 = (0.28 * unit_scale).clamp(0.10, 0.30);
+            let s4 = simplify_with_attributes_and_locks(
+                &s,
+                &vertex_adapter,
+                attr_floats,
+                &[0.12, 0.12, 0.12, uv_w2, uv_w2],
+                attr_stride,
+                &locks,
+                hard_proxy_tris * 3,
+                err4,
+                SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+                None,
+            );
+            if s4.len() >= 12 && s4.len() < s.len() {
+                s = s4;
+            }
+            if s.len() / 3 > hard_proxy_tris {
+                // 若大量平铺 UV 接缝锁死属性简化（导致 2~5MB 肥胖静态合批 Proxy），解除 UV 锁做一次无穿孔拓扑简化
+                let s4_geom = simplify(
+                    &s,
+                    &vertex_adapter,
+                    hard_proxy_tris * 3,
+                    err4,
+                    SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+                    None,
+                );
+                if s4_geom.len() >= 12 && s4_geom.len() < s.len() {
+                    s = s4_geom;
+                }
+            }
+            if s.len() / 3 > hard_proxy_tris {
+                let pruned_hard =
+                    prune_proxy_micro_components(&positions, &s, hard_proxy_tris, 0.85);
+                if pruned_hard.len() >= 12 && pruned_hard.len() < s.len() {
+                    s = pruned_hard;
+                }
             }
         }
         s
@@ -811,6 +1027,118 @@ fn dsu_union(parent: &mut [u32], a: usize, b: usize) {
         } else {
             parent[ra] = rb as u32;
         }
+    }
+}
+
+/// 按连通岛表面积降序剥离装饰性零碎微岛（如高密栅栏倒刺、铆钉、浮雕碎块），
+/// 严格保证主墙体/主结构壳体完整留存且留存总面积 >= `min_keep_area_ratio`。
+fn prune_proxy_micro_components(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    target_tris: usize,
+    min_keep_area_ratio: f32,
+) -> Vec<u32> {
+    let vert_count = positions.len();
+    let tri_count = indices.len() / 3;
+    if tri_count <= target_tris || tri_count <= 4 || vert_count == 0 {
+        return indices.to_vec();
+    }
+
+    let mut parent: Vec<u32> = (0..vert_count as u32).collect();
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+            dsu_union(&mut parent, i0, i1);
+            dsu_union(&mut parent, i0, i2);
+        }
+    }
+
+    let mut spatial_anchor: HashMap<[i64; 3], usize> = HashMap::with_capacity(vert_count);
+    for (vi, p) in positions.iter().enumerate() {
+        let key = [
+            (p[0] * 10_000.0).round() as i64,
+            (p[1] * 10_000.0).round() as i64,
+            (p[2] * 10_000.0).round() as i64,
+        ];
+        if let Some(&first_vi) = spatial_anchor.get(&key) {
+            dsu_union(&mut parent, first_vi, vi);
+        } else {
+            spatial_anchor.insert(key, vi);
+        }
+    }
+
+    struct ProxyComp {
+        tris: Vec<[u32; 3]>,
+        area: f64,
+    }
+    let mut comp_map: HashMap<usize, ProxyComp> = HashMap::new();
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            continue;
+        }
+        let root = dsu_find(&mut parent, i0);
+        let p0 = Vec3::from_array(positions[i0]);
+        let p1 = Vec3::from_array(positions[i1]);
+        let p2 = Vec3::from_array(positions[i2]);
+        let area = 0.5 * (p1 - p0).cross(p2 - p0).length() as f64;
+        let entry = comp_map.entry(root).or_insert_with(|| ProxyComp {
+            tris: Vec::new(),
+            area: 0.0,
+        });
+        entry.tris.push([tri[0], tri[1], tri[2]]);
+        if area.is_finite() {
+            entry.area += area;
+        }
+    }
+
+    if comp_map.len() <= 1 {
+        return indices.to_vec();
+    }
+
+    let mut comps: Vec<ProxyComp> = comp_map.into_values().collect();
+    let orig_area: f64 = comps.iter().map(|c| c.area).sum();
+    if orig_area <= 1e-9 {
+        return indices.to_vec();
+    }
+
+    // 主壳体按面积降序排前，零碎高密装饰小岛排尾
+    comps.sort_by(|a, b| {
+        b.area
+            .total_cmp(&a.area)
+            .then_with(|| b.tris.len().cmp(&a.tris.len()))
+    });
+
+    // 仅允许剥离物理面积 <= 0.04 m^2（约 20cm x 20cm）的真正微碎饰件，且严守总面积保留下限，
+    // 严禁对模块化石砖/拱顶藻井批量删块导致“瑞士奶酪”孔洞。
+    const MAX_PRUNABLE_ISLAND_AREA_M2: f64 = 0.04;
+    let min_keep_area = orig_area * (min_keep_area_ratio as f64);
+    let mut total_tris: usize = comps.iter().map(|c| c.tris.len()).sum();
+    let mut kept_area = orig_area;
+    while comps.len() > 1 && total_tris > target_tris {
+        let Some(tail) = comps.last() else {
+            break;
+        };
+        if tail.area <= MAX_PRUNABLE_ISLAND_AREA_M2 && (kept_area - tail.area) >= min_keep_area {
+            if let Some(dropped) = comps.pop() {
+                total_tris = total_tris.saturating_sub(dropped.tris.len());
+                kept_area -= dropped.area;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(total_tris * 3);
+    for c in comps {
+        for t in c.tris {
+            out.extend_from_slice(&t);
+        }
+    }
+    if out.len() < 3 {
+        indices.to_vec()
+    } else {
+        out
     }
 }
 
@@ -910,7 +1238,7 @@ fn decimate_foliage_components(
     });
 
     let keep_ratio = (target_tris as f64 / tri_count as f64).clamp(0.02, 1.0);
-    let leaf_scale = (1.0f32 / (keep_ratio as f32)).powf(0.20).clamp(1.0, 1.20);
+    let leaf_scale = (1.0f32 / (keep_ratio as f32)).powf(0.45).clamp(1.0, 2.25);
     let mut acc = 0.5f64;
     let mut kept_indices_flag = vec![false; comps.len()];
     let mut kept_any = false;
@@ -933,10 +1261,11 @@ fn decimate_foliage_components(
             continue;
         }
         let centroid = comp.centroid;
+        let scale_this_comp = leaf_scale > 1.001 && comp.tris.len() < 120;
         for tri in &comp.tris {
             for &vi_u32 in tri {
                 let vi = vi_u32 as usize;
-                if leaf_scale > 1.001 && !scaled_verts[vi] {
+                if scale_this_comp && !scaled_verts[vi] {
                     scaled_verts[vi] = true;
                     let p = Vec3::from_array(positions[vi]);
                     positions[vi] = (centroid + (p - centroid) * leaf_scale).to_array();
@@ -954,7 +1283,148 @@ fn decimate_foliage_components(
     (cp, cn, cu, ci, true)
 }
 
-/// 仅供离线代理烘焙使用的超强体素聚类简化 (`simplify_sloppy`)：不受拓扑断裂/开放边卡死限制
+/// 按批次世界尺寸与原始三角数自适应分配伴随代理面数：小件降载、大建筑/墙柱批次保持足够轮廓与 UV 结构避免近景破片。
+pub(crate) fn compute_adaptive_proxy_tris(
+    base_proxy_tris: usize,
+    orig_tris: usize,
+    world_diag: f32,
+    is_merged_batch: bool,
+) -> usize {
+    if base_proxy_tris == 0 || orig_tris <= base_proxy_tris {
+        return base_proxy_tris;
+    }
+    if !is_merged_batch && world_diag < 2.5 {
+        return (base_proxy_tris / 2).max(1_200);
+    }
+    if !is_merged_batch && world_diag < 6.0 {
+        return (base_proxy_tris * 3 / 4).max(2_000);
+    }
+    let size_mult = (world_diag / 8.0).clamp(0.85, 1.60);
+    let density_mult = if orig_tris > 60_000 { 1.15 } else { 1.0 };
+    let scaled = ((base_proxy_tris as f32) * size_mult * density_mult).round() as usize;
+    let hard_cap = (base_proxy_tris.saturating_mul(2))
+        .min(9_000)
+        .max(base_proxy_tris);
+    let min_cap = (base_proxy_tris * 3 / 4).max(1_500);
+    scaled.clamp(min_cap, hard_cap)
+}
+
+/// 在通用伴随代理面数基础上，为大型乔木/灌木树冠植被以及高密浮雕建筑件（如拱券/柱身）提供保底面数，
+/// 避免远看树冠成碎点或中景镂空浮雕拱券被压成 4%~6% 筛子。
+pub(crate) fn compute_adaptive_proxy_tris_for_kind(
+    base_proxy_tris: usize,
+    orig_tris: usize,
+    world_diag: f32,
+    is_merged_batch: bool,
+    is_foliage: bool,
+) -> usize {
+    let base = compute_adaptive_proxy_tris(base_proxy_tris, orig_tris, world_diag, is_merged_batch);
+    if base == 0 || orig_tris <= base {
+        return base;
+    }
+    if is_foliage {
+        if world_diag >= 3.5 {
+            let floor = (base_proxy_tris.saturating_mul(3) / 2).clamp(6_500, 9_500);
+            base.max(floor).min(orig_tris)
+        } else if world_diag >= 1.8 {
+            let floor = base_proxy_tris.clamp(4_000, 7_000);
+            base.max(floor).min(orig_tris)
+        } else {
+            base
+        }
+    } else if orig_tris >= 40_000 {
+        let min_ratio_tris = ((orig_tris as f32) * 0.12).round() as usize;
+        let dense_floor = min_ratio_tris.clamp(6_000, 11_000).min(orig_tris);
+        base.max(dense_floor)
+    } else {
+        base
+    }
+}
+
+/// 判断 `Opaque + double_sided` 图元是否确实为植物/树叶（排除建筑 Placeholder、楼板、穹顶、门柱等被误标为植被）。
+pub(crate) fn is_true_foliage_candidate(
+    node_name: &str,
+    mesh_name: &str,
+    mat_name: &str,
+) -> bool {
+    let n_low = node_name.to_ascii_lowercase();
+    let m_low = mesh_name.to_ascii_lowercase();
+    let mat_low = mat_name.to_ascii_lowercase();
+    const STRONG_NON_FOLIAGE: &[&str] =
+        &["placeholder", "ornament", "kite_frame", "awning", "tarp"];
+    if STRONG_NON_FOLIAGE
+        .iter()
+        .any(|kw| n_low.contains(kw) || m_low.contains(kw) || mat_low.contains(kw))
+    {
+        return false;
+    }
+    const FOLIAGE_KWS: &[&str] = &[
+        "leaf",
+        "leaves",
+        "foliage",
+        "ivy",
+        "tree",
+        "bush",
+        "plant",
+        "fern",
+        "grass",
+        "flower",
+        "vine",
+        "branch",
+        "hedge",
+        "shrub",
+        "cypress",
+        "weed",
+        "moss",
+        "clover",
+        "petal",
+        "palm",
+        "strelitzia",
+        "howea",
+        "bark",
+        "trunk",
+        "frond",
+        "reed",
+        "bamboo",
+    ];
+    // 材质显式为植物/叶片（如攀墙常青藤 MI_Ivy_Leaves）时优先识别为植被
+    if FOLIAGE_KWS.iter().any(|kw| mat_low.contains(kw)) {
+        return true;
+    }
+    const ARCH_EXCLUDES: &[&str] = &[
+        "floor",
+        "wall",
+        "ceiling",
+        "dome",
+        "column",
+        "pillar",
+        "arch",
+        "door",
+        "gate",
+        "window",
+        "stairs",
+        "stair",
+        "roof",
+        "plinth",
+        "throne",
+        "statue",
+        "fountain",
+        "pavement",
+        "sewer",
+        "part0_",
+    ];
+    if ARCH_EXCLUDES
+        .iter()
+        .any(|kw| n_low.contains(kw) || m_low.contains(kw) || mat_low.contains(kw))
+    {
+        return false;
+    }
+    FOLIAGE_KWS
+        .iter()
+        .any(|kw| n_low.contains(kw) || m_low.contains(kw))
+}
+
+/// 仅供 `--vlm-only` 快速几何降采样使用：优先保拓扑 `simplify`（4cm 绝对误差），仅极度密集且卡死时使用有界 `simplify_sloppy`（8cm）
 fn simplify_proxy_sloppy(
     positions: Vec<[f32; 3]>,
     normals: Option<Vec<[f32; 3]>>,
@@ -972,7 +1442,20 @@ fn simplify_proxy_sloppy(
         return (positions, normals, uvs, indices, false);
     };
     let target_indices = (target_tris.max(4) * 3).min(indices.len());
-    let simplified = simplify_sloppy(&indices, &vertex_adapter, target_indices, f32::MAX, None);
+    let mut simplified = simplify(
+        &indices,
+        &vertex_adapter,
+        target_indices,
+        0.04,
+        SimplifyOptions::LockBorder | SimplifyOptions::Permissive | SimplifyOptions::ErrorAbsolute,
+        None,
+    );
+    if simplified.len() < 12 || simplified.len() > target_indices.saturating_mul(2) {
+        let sloppy = simplify_sloppy(&indices, &vertex_adapter, target_indices, 0.08, None);
+        if sloppy.len() >= 12 && (simplified.len() < 12 || sloppy.len() < simplified.len()) {
+            simplified = sloppy;
+        }
+    }
     if simplified.len() < 3 || simplified.len() >= indices.len() {
         return (positions, normals, uvs, indices, false);
     }
@@ -980,7 +1463,7 @@ fn simplify_proxy_sloppy(
     (cp, cn, cu, ci, true)
 }
 
-fn transform_local_aabb(local_min: [f32; 3], local_max: [f32; 3], world: &Mat4) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn transform_local_aabb(local_min: [f32; 3], local_max: [f32; 3], world: &Mat4) -> ([f32; 3], [f32; 3]) {
     let mut wmin = [f32::INFINITY; 3];
     let mut wmax = [f32::NEG_INFINITY; 3];
     for ix in 0..2 {
@@ -1154,20 +1637,227 @@ fn flush_pending_jobs(jobs: &mut Vec<PendingAssetJob>) -> Result<(), Box<dyn std
     Ok(())
 }
 
+fn process_static_merge_job(job: &mut PendingStaticMergeJob) -> ProcessedStaticMerge {
+    let raw_positions = std::mem::take(&mut job.positions);
+    let raw_normals = job.normals.take();
+    let raw_uvs = std::mem::take(&mut job.uvs);
+    let raw_indices = std::mem::take(&mut job.indices);
+    let active_worlds = std::mem::take(&mut job.active_worlds);
+    let orig_tris = raw_indices.len() / 3;
+    let ref_world = active_worlds.first().copied().unwrap_or(Mat4::IDENTITY);
+    let (mut positions, mut normals, mut uvs, mut indices, removed_deg) =
+        sanitize_primitive_geometry(
+            raw_positions,
+            raw_normals,
+            raw_uvs,
+            raw_indices,
+            &ref_world,
+            job.is_foliage,
+        );
+    let kept_tris = indices.len() / 3;
+    let warn_msg = if orig_tris > 0 && (kept_tris == 0 || removed_deg * 2 >= orig_tris) {
+        let linear = Mat3::from_mat4(ref_world);
+        let max_scale = linear
+            .x_axis
+            .length()
+            .max(linear.y_axis.length())
+            .max(linear.z_axis.length());
+        Some(format!(
+            "  [警告] 节点 '{}' 原有 {} 个三角面，清洗后剩 {} 面 (world_scale={:.4})",
+            job.node_name, orig_tris, kept_tris, max_scale
+        ))
+    } else {
+        None
+    };
+
+    let mut did_simplify = false;
+    if indices.len() >= 3 {
+        let cur_tris = indices.len() / 3;
+        let mut target_tris = job
+            .rule_ratio
+            .map(|r| ((cur_tris as f32 * r).round() as usize).max(16))
+            .unwrap_or(cur_tris);
+        if let Some(eff_max) = job.effective_max_prim
+            && target_tris > eff_max
+        {
+            target_tris = eff_max;
+        }
+        if target_tris < cur_tris {
+            let (sp, sn, su, si, did) = if job.can_use_fast_sloppy {
+                simplify_proxy_sloppy(positions, normals, uvs, indices, target_tris)
+            } else {
+                presimplify_geometry(
+                    positions,
+                    normals,
+                    uvs,
+                    indices,
+                    target_tris,
+                    job.is_foliage,
+                    job.simplify_profile,
+                )
+            };
+            positions = sp;
+            normals = sn;
+            uvs = su;
+            indices = si;
+            did_simplify = did;
+        }
+    }
+
+    let (local_min, local_max) = if !positions.is_empty() && indices.len() >= 3 {
+        compute_local_aabb(&positions)
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+    let local_center = (Vec3::from_array(local_min) + Vec3::from_array(local_max)) * 0.5;
+
+    ProcessedStaticMerge {
+        positions,
+        normals,
+        uvs,
+        indices,
+        local_center,
+        removed_deg,
+        did_simplify,
+        warn_msg,
+        active_worlds,
+        is_foliage: job.is_foliage,
+        chunk_tag: std::mem::take(&mut job.chunk_tag),
+        stream_tier: job.stream_tier.take(),
+        mat_id: job.mat_id,
+        cast_shadows: job.cast_shadows,
+        batch_vlm_mode: job.batch_vlm_mode,
+        cull_dist: job.cull_dist,
+        hlod_group: job.hlod_group.take(),
+        hlod_dist: job.hlod_dist,
+        hlod_tris: job.hlod_tris,
+        hlod_exclude: job.hlod_exclude,
+    }
+}
+
+fn flush_pending_static_merges(ctx: &mut SceneContext<'_>) {
+    if ctx.pending_static_merges.is_empty() {
+        return;
+    }
+    let mut jobs = std::mem::take(&mut ctx.pending_static_merges);
+    ctx.pending_static_merge_tris = 0;
+    let pool = AsyncComputeTaskPool::get();
+    let results: Vec<ProcessedStaticMerge> = jobs
+        .par_chunk_map_mut(pool, 1, |_, chunk| {
+            chunk
+                .iter_mut()
+                .map(process_static_merge_job)
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+
+    for res in results {
+        ctx.degenerate_tris_removed += res.removed_deg;
+        if let Some(msg) = res.warn_msg {
+            println!("{msg}");
+        }
+        if res.did_simplify {
+            ctx.presimplified_prims += 1;
+        }
+        if res.indices.len() < 3 {
+            ctx.degenerate_prims_skipped += 1;
+            continue;
+        }
+        let prim_tris = res.indices.len() / 3;
+        for inst_world in &res.active_worlds {
+            let world_center = inst_world.transform_point3(res.local_center);
+            let base_chunk =
+                compute_chunk_id(world_center, &res.chunk_tag, ctx.options.grid_size);
+            let effective_chunk =
+                apply_hlod_chunk_namespace(base_chunk, res.hlod_group.as_deref());
+            let group_key = (
+                effective_chunk.clone(),
+                res.stream_tier.clone(),
+                res.mat_id,
+                res.cast_shadows,
+                res.batch_vlm_mode,
+                res.is_foliage,
+            );
+            let seq_entry = ctx.active_batch_seq.entry(group_key).or_insert(0);
+            if ctx.options.max_batch_tris > 0 {
+                let cur_key = (
+                    effective_chunk.clone(),
+                    res.stream_tier.clone(),
+                    res.mat_id,
+                    res.cast_shadows,
+                    res.batch_vlm_mode,
+                    res.is_foliage,
+                    *seq_entry,
+                );
+                if let Some(existing) = ctx.static_batches.get(&cur_key) {
+                    let existing_tris = existing.indices.len() / 3;
+                    if existing_tris > 0
+                        && existing_tris + prim_tris > ctx.options.max_batch_tris
+                    {
+                        *seq_entry += 1;
+                    }
+                }
+            }
+            let batch_key = (
+                effective_chunk,
+                res.stream_tier.clone(),
+                res.mat_id,
+                res.cast_shadows,
+                res.batch_vlm_mode,
+                res.is_foliage,
+                *seq_entry,
+            );
+            let batch_entry = ctx.static_batches.entry(batch_key).or_default();
+            if let Some(cd) = res.cull_dist {
+                batch_entry.cull_dist =
+                    Some(batch_entry.cull_dist.map_or(cd, |prev| prev.max(cd)));
+            }
+            if batch_entry.hlod_group.is_none() {
+                batch_entry.hlod_group = res.hlod_group.clone();
+            }
+            if let Some(hd) = res.hlod_dist {
+                batch_entry.hlod_dist = Some(batch_entry.hlod_dist.map_or(hd, |p| p.max(hd)));
+            }
+            if let Some(ht) = res.hlod_tris {
+                batch_entry.hlod_tris = Some(batch_entry.hlod_tris.map_or(ht, |p| p.max(ht)));
+            }
+            if res.hlod_exclude {
+                batch_entry.hlod_exclude = true;
+            }
+            append_to_static_batch(
+                batch_entry,
+                *inst_world,
+                &res.positions,
+                res.normals.as_deref(),
+                &res.uvs,
+                &res.indices,
+            );
+            ctx.total_primitives_merged += 1;
+        }
+    }
+}
+
 pub fn run_scene_export(
     gltf: &StreamingGltf,
     options: &SceneExportOptions<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let document = &gltf.document;
+    let skip_regular_assets = options.vlm_only || options.hlod.hlod_only;
     std::fs::create_dir_all(options.out_dir)?;
-    if !options.vlm_only {
+    if !skip_regular_assets {
         let meshes_dir = options.out_dir.join("meshes");
         std::fs::create_dir_all(&meshes_dir)?;
+    }
+    if options.hlod.enabled {
+        let hlod_dir = options.out_dir.join("hlod");
+        std::fs::create_dir_all(&hlod_dir)?;
     }
 
     // 1. 准备语义感知贴图导出器（支持外部 .ktx2 / .dds 零重压缩直通 + KTX2 Mip 裁顶）
     let img_count = document.images().count();
-    let export_textures_active = options.export_textures && !options.vlm_only && img_count > 0;
+    let export_textures_active = options.export_textures && !skip_regular_assets && img_count > 0;
     let tex_exporter = SemanticTextureExporter::with_streaming(
         gltf,
         options.out_dir,
@@ -1227,6 +1917,13 @@ pub fn run_scene_export(
         }
     }
 
+    let hlod_allowed_tiers: std::collections::HashSet<HlodTierKind> = options
+        .hlod
+        .tiers
+        .iter()
+        .filter_map(|t| HlodTierKind::from_filter_str(t))
+        .collect();
+
     let mut ctx = SceneContext {
         gltf,
         mesh_cache: MeshViewCache::default(),
@@ -1244,12 +1941,17 @@ pub fn run_scene_export(
         vlm_unique_geoms: HashMap::new(),
         vlm_placements: Vec::new(),
         pending_jobs: Vec::new(),
+        pending_static_merges: Vec::new(),
+        pending_static_merge_tris: 0,
         active_batch_seq: HashMap::new(),
         static_batches: HashMap::new(),
         dynamic_assets_cache: HashMap::new(),
         dynamic_instances: Vec::new(),
         mesh3d_assets_cache: HashMap::new(),
         mesh3d_instances: Vec::new(),
+        hlod_inputs: Vec::new(),
+        manual_hlod_proxies: Vec::new(),
+        hlod_allowed_tiers,
         lights: Vec::new(),
         gameplay_markers: Vec::new(),
         skipped_non_opaque: Vec::new(),
@@ -1300,9 +2002,13 @@ pub fn run_scene_export(
             )?;
         }
     }
+    flush_pending_static_merges(&mut ctx);
     flush_pending_jobs(&mut ctx.pending_jobs)?;
     ctx.mesh_cache.clear();
     ctx.prim_geom_cache.clear();
+    ctx.prim_geom_cache.shrink_to_fit();
+    ctx.vlm_unique_geoms.clear();
+    ctx.vlm_unique_geoms.shrink_to_fit();
     let _ = std::io::stdout().flush();
 
     apply_cli_sun_override(&mut ctx.lights, options);
@@ -1353,8 +2059,12 @@ pub fn run_scene_export(
     sorted_keys.sort();
 
     let static_batch_rel_path = |key: &StaticBatchKey| -> String {
-        let (chunk, mat_id, cast_shadows, vlm_mode, foliage_mode, batch_seq) = key;
+        let (chunk, stream_tier, mat_id, cast_shadows, vlm_mode, foliage_mode, batch_seq) = key;
         let safe_chunk = sanitize_filename(chunk);
+        let tier_tag = match stream_tier.as_deref() {
+            Some(t) => format!("_tier_{}", sanitize_filename(&t.to_ascii_lowercase())),
+            None => String::new(),
+        };
         let shadow_tag = if *cast_shadows { "" } else { "_noshadow" };
         let vlm_tag = match vlm_mode {
             StaticBatchVlmMode::Normal => "",
@@ -1363,8 +2073,15 @@ pub fn run_scene_export(
         };
         let foliage_tag = if *foliage_mode { "_foliage" } else { "" };
         format!(
-            "meshes/{}_chunk_{}_mat_{}{}{}{}_b{}.meshlet_mesh",
-            options.input_stem, safe_chunk, mat_id, shadow_tag, vlm_tag, foliage_tag, batch_seq
+            "meshes/{}_chunk_{}{}_mat_{}{}{}{}_b{}.meshlet_mesh",
+            options.input_stem,
+            safe_chunk,
+            tier_tag,
+            mat_id,
+            shadow_tag,
+            vlm_tag,
+            foliage_tag,
+            batch_seq
         )
     };
     let proxy_path_for = |rel_path: &str| -> String {
@@ -1374,9 +2091,87 @@ pub fn run_scene_export(
         )
     };
 
-    if options.vlm.enabled || options.ao.is_active() {
+    // 全量 --scene 导出时不提前把数万实例化网格与静态批次塞进 hlod_inputs（防止 16GB OOM），
+    // 改由 [5/5] 写出清单后经 bake_hlod_from_manifest_with_manual 流式解包执行；仅 --hlod-only 直接读内存批次
+    if options.hlod.enabled && options.hlod.hlod_only {
         for key in &sorted_keys {
-            if key.3 == StaticBatchVlmMode::Excluded && !options.ao.is_active() {
+            let (chunk, stream_tier, mat_id, cast_shadows, vlm_mode, foliage_mode, batch_seq) =
+                key;
+            if *foliage_mode {
+                continue;
+            }
+            let Some(batch) = ctx.static_batches.get_mut(key) else {
+                continue;
+            };
+            if batch.tri_count == 0 || batch.hlod_exclude {
+                continue;
+            }
+            let safe_chunk = sanitize_filename(chunk);
+            let shadow_tag = if *cast_shadows { "" } else { "_noshadow" };
+            let vlm_tag = match vlm_mode {
+                StaticBatchVlmMode::Normal => "",
+                StaticBatchVlmMode::OccluderOnly => "_occ",
+                StaticBatchVlmMode::Excluded => "_novlm",
+            };
+            let inst_name = format!(
+                "static_{}_mat_{}{}{}_b{}",
+                safe_chunk, mat_id, shadow_tag, vlm_tag, batch_seq
+            );
+            let rel_mesh_path = static_batch_rel_path(key);
+            let mat_name = ctx
+                .materials
+                .get(*mat_id as usize)
+                .map(|m| m.name.as_str())
+                .unwrap_or("");
+            let world_diag = (Vec3::from_array(batch.aabb_max) - Vec3::from_array(batch.aabb_min))
+                .max(Vec3::ZERO)
+                .length();
+            let tier_kind = classify_hlod_stream_tier(
+                stream_tier.as_deref(),
+                false,
+                false,
+                &inst_name,
+                &rel_mesh_path,
+                mat_name,
+                world_diag,
+            );
+            if !ctx.hlod_allowed_tiers.is_empty() && !ctx.hlod_allowed_tiers.contains(&tier_kind) {
+                continue;
+            }
+            let tier_short = tier_kind.short_label().to_string();
+            let chunk_label = format!("{}::{}", chunk, tier_short);
+            let geom = Arc::new(HlodSharedGeometry {
+                positions: std::mem::take(&mut batch.positions),
+                normals: std::mem::take(&mut batch.normals),
+                uvs: std::mem::take(&mut batch.uvs),
+                indices: std::mem::take(&mut batch.indices),
+            });
+            ctx.hlod_inputs.push(HlodInputMesh {
+                chunk_label,
+                tier_short_label: tier_short,
+                instance_name: inst_name,
+                hlod_group: batch.hlod_group.clone(),
+                hlod_dist: batch.hlod_dist,
+                hlod_target_tris: batch.hlod_tris,
+                material_id: *mat_id,
+                world: Mat4::IDENTITY,
+                geom,
+                world_aabb_min: batch.aabb_min,
+                world_aabb_max: batch.aabb_max,
+            });
+        }
+    }
+
+    let needs_any_static_ao = !options.vlm_only
+        && !options.hlod.hlod_only
+        && options.ao.is_active()
+        && sorted_keys
+            .iter()
+            .any(|k| !already_exists_non_empty(&options.out_dir.join(static_batch_rel_path(k)), options.resume));
+
+    if !options.hlod.hlod_only && (options.vlm_only || needs_any_static_ao) && (options.vlm.enabled || options.ao.is_active()) {
+        for key in &sorted_keys {
+            if key.4 == StaticBatchVlmMode::Excluded && !options.ao.is_active() {
                 continue;
             }
             let rel_path = static_batch_rel_path(key);
@@ -1391,7 +2186,7 @@ pub fn run_scene_export(
                         }));
                 let mat_info = ctx
                     .vlm_materials
-                    .get(key.1 as usize)
+                    .get(key.2 as usize)
                     .copied()
                     .unwrap_or(VlmMaterialInfo {
                         diffuse_albedo: [0.5, 0.5, 0.5],
@@ -1424,19 +2219,14 @@ pub fn run_scene_export(
                     uv_tf: None,
                     alpha_mask_id: u32::MAX,
                     alpha_cutoff: 0.5,
-                    occluder_only: key.3 == StaticBatchVlmMode::OccluderOnly,
+                    occluder_only: key.4 == StaticBatchVlmMode::OccluderOnly,
                     transmission_pass_prob: 0.0,
                 });
             }
         }
     }
 
-    if !options.vlm_only {
-        let needs_any_static_ao = options.ao.is_active()
-            && sorted_keys
-                .iter()
-                .any(|k| !already_exists_non_empty(&options.out_dir.join(static_batch_rel_path(k)), options.resume));
-
+    if !options.vlm_only && !options.hlod.hlod_only {
         let global_ao_bvh: Option<AoBvh> = if needs_any_static_ao {
             let t_bvh = Instant::now();
             let mut ao_placements: Vec<VlmPlacement> = ctx
@@ -1481,7 +2271,8 @@ pub fn run_scene_export(
         let mut static_jobs: Vec<PendingAssetJob> = Vec::new();
         for key in &sorted_keys {
             let mut batch = ctx.static_batches.remove(key).unwrap();
-            let (chunk, mat_id, cast_shadows, vlm_mode, foliage_mode, batch_seq) = key;
+            let (chunk, stream_tier, mat_id, cast_shadows, vlm_mode, foliage_mode, batch_seq) =
+                key;
             let tri_count = batch.tri_count;
             if tri_count == 0 {
                 continue;
@@ -1500,14 +2291,25 @@ pub fn run_scene_export(
             let foliage_tag = if *foliage_mode { "_foliage" } else { "" };
             let rel_mesh_path = static_batch_rel_path(key);
             let abs_mesh_path = options.out_dir.join(&rel_mesh_path);
-            let needs_proxy = options.proxy_max_tris > 0
-                && tri_count > options.proxy_max_tris.saturating_mul(3) / 2;
+            let batch_diag = (Vec3::from_array(batch.aabb_max) - Vec3::from_array(batch.aabb_min))
+                .max(Vec3::ZERO)
+                .length();
+            let eff_proxy_tris = compute_adaptive_proxy_tris_for_kind(
+                options.proxy_max_tris,
+                tri_count,
+                batch_diag,
+                true,
+                *foliage_mode,
+            );
+            let needs_proxy =
+                eff_proxy_tris > 0 && tri_count > eff_proxy_tris.saturating_mul(3) / 2;
             let rel_proxy_path = needs_proxy.then(|| proxy_path_for(&rel_mesh_path));
             let build_detail = !already_exists_non_empty(&abs_mesh_path, options.resume);
+            let proxy_resume = options.resume && !options.rebuild_proxies;
             let build_proxy = rel_proxy_path
                 .as_deref()
-                .filter(|p| !already_exists_non_empty(&options.out_dir.join(p), options.resume))
-                .map(|p| (options.out_dir.join(p), options.proxy_max_tris));
+                .filter(|p| !already_exists_non_empty(&options.out_dir.join(p), proxy_resume))
+                .map(|p| (options.out_dir.join(p), eff_proxy_tris));
 
             let batch_center =
                 (Vec3::from_array(batch.aabb_min) + Vec3::from_array(batch.aabb_max)) * 0.5;
@@ -1521,6 +2323,50 @@ pub fn run_scene_export(
                 batch.aabb_max[1] - batch_center.y,
                 batch.aabb_max[2] - batch_center.z,
             ];
+
+            if options.vlm.enabled
+                && !needs_any_static_ao
+                && key.4 != StaticBatchVlmMode::Excluded
+            {
+                let mat_info = ctx
+                    .vlm_materials
+                    .get(*mat_id as usize)
+                    .copied()
+                    .unwrap_or(VlmMaterialInfo {
+                        diffuse_albedo: [0.5, 0.5, 0.5],
+                        emissive: [0.0, 0.0, 0.0],
+                        double_sided: false,
+                    });
+                let geom = if !build_detail && build_proxy.is_none() {
+                    batch.uvs.clear();
+                    batch.uvs.shrink_to_fit();
+                    Arc::new(VlmUniqueGeometry {
+                        positions: std::mem::take(&mut batch.positions),
+                        normals: std::mem::take(&mut batch.normals),
+                        uvs: None,
+                        indices: std::mem::take(&mut batch.indices),
+                    })
+                } else {
+                    Arc::new(VlmUniqueGeometry {
+                        positions: batch.positions.clone(),
+                        normals: batch.normals.clone(),
+                        uvs: None,
+                        indices: batch.indices.clone(),
+                    })
+                };
+                ctx.vlm_placements.push(VlmPlacement {
+                    geom,
+                    world: None,
+                    aabb_min: batch.aabb_min,
+                    aabb_max: batch.aabb_max,
+                    mat_info,
+                    uv_tf: None,
+                    alpha_mask_id: u32::MAX,
+                    alpha_cutoff: 0.5,
+                    occluder_only: key.4 == StaticBatchVlmMode::OccluderOnly,
+                    transmission_pass_prob: 0.0,
+                });
+            }
 
             if build_detail || build_proxy.is_some() {
                 let vertex_ao = if build_detail {
@@ -1580,9 +2426,14 @@ pub fn run_scene_export(
                 aabb_max: local_aabb_max,
                 dynamic: false,
                 cast_shadows: *cast_shadows,
+                stream_tier: stream_tier.clone(),
+                cull_dist: batch.cull_dist,
+                hlod_group: batch.hlod_group.clone(),
             });
         }
         flush_pending_jobs(&mut static_jobs)?;
+        ctx.static_batches.clear();
+        ctx.static_batches.shrink_to_fit();
 
         if ctx.foliage_meshlet_assets > 0 {
             println!(
@@ -1592,17 +2443,24 @@ pub fn run_scene_export(
         }
 
         final_meshlet_instances.extend(ctx.dynamic_instances);
+    } else if options.hlod.hlod_only {
+        ctx.static_batches.clear();
+        println!("\n[4/5] 仅烘焙 HLOD 模式 (--hlod-only)，已跳过 MeshletMesh/LOD 与 VLM/AO 构建。");
     } else {
         ctx.static_batches.clear();
         println!("\n[4/5] 仅烘焙 VLM 模式 (--vlm-only)，已跳过 MeshletMesh/LOD 与顶点 AO 构建。");
     }
 
     // 4. 提取场景 World HDRI 配置（CLI --hdri 优先，其次 glTF scene.extras / 旁路 JSON）并打包
-    let world_hdri = extract_and_bundle_world_hdri(document, options);
+    let world_hdri = if !options.hlod.hlod_only {
+        extract_and_bundle_world_hdri(document, options)
+    } else {
+        None
+    };
 
     // 4.5 离线烘焙静态表面 VLM + 一体化 3D Irradiance 探针（支持单区与多 Zone 分区热切换 + 粗糙代理减面）
     ctx.vlm_unique_geoms.clear();
-    let mut lighting_out = if options.vlm.enabled && !ctx.vlm_placements.is_empty() {
+    let mut lighting_out = if !options.hlod.hlod_only && options.vlm.enabled && !ctx.vlm_placements.is_empty() {
         bake_vlm_and_probes_for_scene(
             &mut ctx.vlm_placements,
             &ctx.vlm_alpha_masks,
@@ -1631,7 +2489,22 @@ pub fn run_scene_export(
             existing_manifest.irradiance_bounds_min = lighting_out.irradiance_bounds_min;
             existing_manifest.irradiance_bounds_max = lighting_out.irradiance_bounds_max;
             existing_manifest.irradiance_resolution = lighting_out.irradiance_resolution;
-            existing_manifest.lighting_zones = lighting_out.lighting_zones.clone();
+            if !options.zone_filter.is_empty() && !lighting_out.lighting_zones.is_empty() {
+                let mut zone_map: HashMap<String, SceneLightingZone> = existing_manifest
+                    .lighting_zones
+                    .into_iter()
+                    .filter(|z| options.out_dir.join(&z.vlm_file).is_file())
+                    .map(|z| (z.id.clone(), z))
+                    .collect();
+                for z in &lighting_out.lighting_zones {
+                    zone_map.insert(z.id.clone(), z.clone());
+                }
+                let mut merged_zones: Vec<SceneLightingZone> = zone_map.into_values().collect();
+                merged_zones.sort_by(|a, b| a.id.cmp(&b.id));
+                existing_manifest.lighting_zones = merged_zones;
+            } else {
+                existing_manifest.lighting_zones = lighting_out.lighting_zones.clone();
+            }
             if world_hdri.is_some() {
                 existing_manifest.world_hdri = world_hdri.clone();
             }
@@ -1673,48 +2546,120 @@ pub fn run_scene_export(
         return Ok(());
     }
 
+    // 4.8 区块合并 HLOD 离线简化与烘焙（仅 --hlod-only 直接吃内存输入；普通 --scene 等 [5/5] 写出清单且释放内存后再流式运行）
+    let mut hlod_clusters = if options.hlod.enabled && options.hlod.hlod_only {
+        let mut eff_hlod = options.hlod.clone();
+        if eff_hlod.sun_dir_to_light.is_none()
+            && let Some(dir_light) = ctx.lights.iter().find(|l| l.kind == "Directional")
+        {
+            let q = Quat::from_array(dir_light.rotation);
+            let rot = if q.length_squared() > 1e-6 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            eff_hlod.sun_dir_to_light = Some((rot * Vec3::Z).normalize_or(Vec3::Y).to_array());
+        }
+        let sampler = HlodTextureColorSampler::build_for_materials(options.out_dir, &ctx.materials);
+        let clusters = bake_hlod_clusters_from_inputs(
+            options.out_dir,
+            options.input_stem,
+            &mut ctx.materials,
+            &ctx.hlod_inputs,
+            &ctx.manual_hlod_proxies,
+            &eff_hlod,
+            &sampler,
+        )?;
+        ctx.hlod_inputs.clear();
+        ctx.hlod_inputs.shrink_to_fit();
+        clusters
+    } else {
+        Vec::new()
+    };
+
+    if options.hlod.hlod_only {
+        let manifest_path = options
+            .out_dir
+            .join(format!("{}.meshlet_scene.json", options.input_stem));
+        if manifest_path.is_file()
+            && let Ok(existing_bytes) = std::fs::read(&manifest_path)
+            && let Ok(mut existing_manifest) =
+                serde_json::from_slice::<MeshletSceneManifest>(&existing_bytes)
+        {
+            existing_manifest.materials = ctx.materials;
+            existing_manifest.hlod_clusters = hlod_clusters;
+            let json_str = serde_json::to_string_pretty(&existing_manifest)?;
+            std::fs::write(&manifest_path, json_str)?;
+            println!(
+                "\n[5/5] 已无损更新现有场景清单 (v3) HLOD 集群 ({} 个): {}",
+                existing_manifest.hlod_clusters.len(),
+                manifest_path.display()
+            );
+        } else {
+            println!(
+                "\n[5/5] 输出目录未找到现有清单 {}，已仅生成 hlod/*.mesh3d_lod 资产 ({} 个集群)。",
+                manifest_path.display(),
+                hlod_clusters.len()
+            );
+        }
+        return Ok(());
+    }
+
     // 5. 写入场景清单 JSON (v3)
     println!("\n[5/5] 正在生成场景清单 (.meshlet_scene.json v3)...");
     let manifest_path = options
         .out_dir
         .join(format!("{}.meshlet_scene.json", options.input_stem));
-    if !options.vlm.enabled
+    if (!options.vlm.enabled || !options.hlod.enabled)
         && manifest_path.is_file()
         && let Ok(existing_bytes) = std::fs::read(&manifest_path)
         && let Ok(existing_manifest) =
             serde_json::from_slice::<MeshletSceneManifest>(&existing_bytes)
     {
-        if let Some(ref rel_vlm) = existing_manifest.vlm_file
-            && options.out_dir.join(rel_vlm).is_file()
-        {
-            lighting_out.vlm_file = Some(rel_vlm.clone());
+        if !options.vlm.enabled {
+            if let Some(ref rel_vlm) = existing_manifest.vlm_file
+                && options.out_dir.join(rel_vlm).is_file()
+            {
+                lighting_out.vlm_file = Some(rel_vlm.clone());
+            }
+            if let Some(ref rel_irr) = existing_manifest.irradiance_file
+                && options.out_dir.join(rel_irr).is_file()
+            {
+                lighting_out.irradiance_file = Some(rel_irr.clone());
+                lighting_out.irradiance_bounds_min = existing_manifest.irradiance_bounds_min;
+                lighting_out.irradiance_bounds_max = existing_manifest.irradiance_bounds_max;
+                lighting_out.irradiance_resolution = existing_manifest.irradiance_resolution;
+            }
+            let valid_zones: Vec<SceneLightingZone> = existing_manifest
+                .lighting_zones
+                .into_iter()
+                .filter(|z| options.out_dir.join(&z.vlm_file).is_file())
+                .collect();
+            if !valid_zones.is_empty() {
+                lighting_out.lighting_zones = valid_zones;
+            }
+            if lighting_out.vlm_file.is_some()
+                || lighting_out.irradiance_file.is_some()
+                || !lighting_out.lighting_zones.is_empty()
+            {
+                println!(
+                    "  [--no-vlm] 已保留磁盘现有 VLM / 3D Irradiance / LightingZones 引用 (vlm={:?}, irr={:?}, zones={})",
+                    lighting_out.vlm_file,
+                    lighting_out.irradiance_file,
+                    lighting_out.lighting_zones.len()
+                );
+            }
         }
-        if let Some(ref rel_irr) = existing_manifest.irradiance_file
-            && options.out_dir.join(rel_irr).is_file()
-        {
-            lighting_out.irradiance_file = Some(rel_irr.clone());
-            lighting_out.irradiance_bounds_min = existing_manifest.irradiance_bounds_min;
-            lighting_out.irradiance_bounds_max = existing_manifest.irradiance_bounds_max;
-            lighting_out.irradiance_resolution = existing_manifest.irradiance_resolution;
-        }
-        let valid_zones: Vec<SceneLightingZone> = existing_manifest
-            .lighting_zones
-            .into_iter()
-            .filter(|z| options.out_dir.join(&z.vlm_file).is_file())
-            .collect();
-        if !valid_zones.is_empty() {
-            lighting_out.lighting_zones = valid_zones;
-        }
-        if lighting_out.vlm_file.is_some()
-            || lighting_out.irradiance_file.is_some()
-            || !lighting_out.lighting_zones.is_empty()
-        {
-            println!(
-                "  [--no-vlm] 已保留磁盘现有 VLM / 3D Irradiance / LightingZones 引用 (vlm={:?}, irr={:?}, zones={})",
-                lighting_out.vlm_file,
-                lighting_out.irradiance_file,
-                lighting_out.lighting_zones.len()
-            );
+        if !options.hlod.enabled && !existing_manifest.hlod_clusters.is_empty() {
+            let valid_clusters: Vec<SceneHlodCluster> = existing_manifest
+                .hlod_clusters
+                .into_iter()
+                .filter(|c| c.parts.iter().all(|p| options.out_dir.join(&p.mesh).is_file()))
+                .collect();
+            if !valid_clusters.is_empty() {
+                println!("  已保留磁盘现有 HLOD 集群引用 ({} 个)", valid_clusters.len());
+                hlod_clusters = valid_clusters;
+            }
         }
     }
 
@@ -1739,35 +2684,61 @@ pub fn run_scene_export(
         irradiance_bounds_max: lighting_out.irradiance_bounds_max,
         irradiance_resolution: lighting_out.irradiance_resolution,
         lighting_zones: lighting_out.lighting_zones,
+        hlod_clusters,
     };
 
     let json_str = serde_json::to_string_pretty(&manifest)?;
     std::fs::write(&manifest_path, json_str)?;
 
+    let inst_total = manifest.meshlet_instances.len();
+    let m3d_total = manifest.mesh3d_instances.len();
+    let mat_total = manifest.materials.len();
+    let light_total = manifest.lights.len();
+    let gm_total = manifest.gameplay_markers.len();
+    let hlod_total = manifest.hlod_clusters.len();
+    let world_hdri_log = manifest.world_hdri.clone();
+    let vlm_log = manifest.vlm_file.clone();
+    let irr_log = manifest.irradiance_file.clone();
+    let zones_total = manifest.lighting_zones.len();
+    let manual_hlod_proxies = ctx.manual_hlod_proxies;
+    drop(manifest);
+
     println!("\n=======================================================");
     println!("场景导出完成！(Manifest v3)");
     println!("  清单文件: {}", manifest_path.display());
-    println!("  Meshlet 实例总数: {}", manifest.meshlet_instances.len());
-    println!("  Mesh3d LOD 实例总数: {}", manifest.mesh3d_instances.len());
-    println!("  去重材质总数: {}", manifest.materials.len());
-    println!("  提取灯光总数: {}", manifest.lights.len());
-    println!("  Gameplay 标记点数: {}", manifest.gameplay_markers.len());
-    if let Some(hdri) = &manifest.world_hdri {
+    println!("  Meshlet 实例总数: {}", inst_total);
+    println!("  Mesh3d LOD 实例总数: {}", m3d_total);
+    println!("  去重材质总数: {}", mat_total);
+    println!("  提取灯光总数: {}", light_total);
+    println!("  Gameplay 标记点数: {}", gm_total);
+    if hlod_total > 0 {
+        println!("  HLOD 远景集群: {} 个", hlod_total);
+    }
+    if let Some(hdri) = &world_hdri_log {
         println!(
             "  World HDRI: {} (strength={:.2}, yaw={:.1}°)",
             hdri.image, hdri.strength, hdri.yaw_degrees
         );
     }
-    if let Some(vlm) = &manifest.vlm_file {
+    if let Some(vlm) = &vlm_log {
         println!("  Virtual Lightmap: {}", vlm);
     }
-    if let Some(irr) = &manifest.irradiance_file {
+    if let Some(irr) = &irr_log {
         println!("  Irradiance Volume: {}", irr);
     }
-    if !manifest.lighting_zones.is_empty() {
-        println!("  多 Zone 光照分区: {} 个", manifest.lighting_zones.len());
+    if zones_total > 0 {
+        println!("  多 Zone 光照分区: {} 个", zones_total);
     }
     println!("=======================================================");
+
+    if options.hlod.enabled && !options.hlod.hlod_only {
+        bake_hlod_from_manifest_with_manual(
+            &manifest_path,
+            options.out_dir,
+            &options.hlod,
+            &manual_hlod_proxies,
+        )?;
+    }
 
     Ok(())
 }
@@ -1822,6 +2793,29 @@ fn resolve_node_tags(node: &gltf::Node, parent: &InheritedNodeTags) -> Inherited
     {
         out.meshlet_foliage = foliage;
     }
+    if let Some(tier) = val.get("bevy_stream_tier").and_then(|v| v.as_str()) {
+        out.stream_tier = normalize_stream_tier(tier);
+    }
+    if let Some(cd) = val.get("bevy_cull_dist").and_then(|v| v.as_f64()) {
+        let v = cd as f32;
+        out.cull_dist = (v > 0.0 && v.is_finite()).then_some(v);
+    }
+    if let Some(hg) = val.get("bevy_hlod_group").and_then(|v| v.as_str()) {
+        let trimmed = hg.trim();
+        out.hlod_group = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(hd) = val.get("bevy_hlod_dist").and_then(|v| v.as_f64()) {
+        let v = hd as f32;
+        out.hlod_dist = (v > 0.0 && v.is_finite()).then_some(v);
+    }
+    if let Some(ht) = val.get("bevy_hlod_tris").and_then(|v| v.as_u64())
+        && ht > 0
+    {
+        out.hlod_tris = Some(ht as usize);
+    }
+    if let Some(ex) = val.get("bevy_hlod_exclude").and_then(|v| v.as_bool()) {
+        out.hlod_exclude = ex;
+    }
     out
 }
 
@@ -1852,6 +2846,7 @@ fn count_node_prims(
 
     if tags.bevy_tag != "GAME_COLLIDER"
         && tags.bevy_tag != "GAME_SPAWN"
+        && tags.bevy_tag != "HLOD_PROXY"
         && let Some(mesh) = node.mesh()
     {
         let inst_count = match gltf.read_node_gpu_instances(node) {
@@ -1961,7 +2956,7 @@ fn sanitize_primitive_geometry(
     (new_positions, new_normals, new_uvs, new_indices, removed)
 }
 
-fn sanitize_filename(raw: &str) -> String {
+pub(crate) fn sanitize_filename(raw: &str) -> String {
     raw.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -1971,6 +2966,14 @@ fn sanitize_filename(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+#[inline]
+fn apply_hlod_chunk_namespace(base_chunk: String, hlod_group: Option<&str>) -> String {
+    match hlod_group.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(grp) => format!("hg_{}_{}", sanitize_filename(grp), base_chunk),
+        None => base_chunk,
+    }
 }
 
 fn visit_node(
@@ -2146,45 +3149,76 @@ fn visit_node(
                 || ctx.options.foliage_meshlet
                 || (alpha_mode == gltf::material::AlphaMode::Opaque
                     && !is_transmissive
-                    && gltf_mat.double_sided());
+                    && gltf_mat.double_sided()
+                    && is_true_foliage_candidate(node_name, mesh_name, mat_name));
 
+            let is_hlod_proxy = tags.bevy_tag == "HLOD_PROXY";
             let prim_usage = ctx
                 .prim_usage_counts
                 .get(&(mesh.index(), prim_idx))
                 .copied()
                 .unwrap_or(1);
-            let route_to_mesh3d = tags.bevy_tag == "MESH3D_LOD"
-                || tags.bevy_tag == "MESH3D_TRANS"
-                || alpha_mode != gltf::material::AlphaMode::Opaque
-                || is_transmissive;
-            let auto_instanced = is_gpu_instanced
-                || (ctx.options.auto_instance_min > 0
-                    && prim_usage >= ctx.options.auto_instance_min
-                    && active_worlds.iter().all(|w| w.determinant() > 1e-12));
+            let route_to_mesh3d = !is_hlod_proxy
+                && (tags.bevy_tag == "MESH3D_LOD"
+                    || tags.bevy_tag == "MESH3D_TRANS"
+                    || alpha_mode != gltf::material::AlphaMode::Opaque
+                    || is_transmissive);
+            let auto_instanced = !is_hlod_proxy
+                && (is_gpu_instanced
+                    || (ctx.options.auto_instance_min > 0
+                        && prim_usage >= ctx.options.auto_instance_min
+                        && active_worlds.iter().all(|w| w.determinant() > 1e-12)));
             let is_dynamic_instance = is_dynamic_by_prefix
                 || tags.bevy_tag == "MESHLET_DYN"
                 || tags.bevy_tag == "MESH3D_DYN"
                 || node.skin().is_some();
-            let will_merge_static = !route_to_mesh3d
+            let will_merge_static = !is_hlod_proxy
+                && !route_to_mesh3d
                 && ctx.options.merge_by_material
                 && !is_dynamic_by_prefix
                 && tags.bevy_tag != "MESHLET_DYN"
                 && !auto_instanced;
 
+            let rule_ratio = ctx
+                .options
+                .presimplify_rules
+                .iter()
+                .find(|(re, _)| {
+                    re.is_match(mesh_name) || re.is_match(node_name) || re.is_match(mat_name)
+                })
+                .map(|(_, r)| *r)
+                .or(ctx.options.presimplify_ratio);
+            let ratio_key = (rule_ratio.unwrap_or(1.0) * 1000.0).round() as u32;
+            let geom_cache_key = (mesh.index(), prim_idx, is_foliage, ratio_key);
+
+            let hlod_candidate_non_merged = ctx.options.hlod.enabled
+                && ctx.options.hlod.hlod_only
+                && !is_hlod_proxy
+                && !route_to_mesh3d
+                && !will_merge_static
+                && !is_dynamic_instance
+                && !is_foliage
+                && !tags.hlod_exclude;
+
             let need_vlm_or_ao_this_prim =
-                (ctx.options.vlm.enabled || (ctx.options.ao.is_active() && !ctx.options.vlm_only))
+                !ctx.options.hlod.hlod_only
+                    && !is_hlod_proxy
+                    && (ctx.options.vlm.enabled || (ctx.options.ao.is_active() && !ctx.options.vlm_only))
                     && !is_dynamic_instance
                     && tags.vlm_shadow != Some(false)
                     && !is_transmissive;
 
             // 快路径：重复实例化 Meshlet 资产 & VLM 代理已缓存时，彻底跳过读取/解压/清洗/减面
-            if !route_to_mesh3d
+            if !is_hlod_proxy
+                && !route_to_mesh3d
                 && !will_merge_static
                 && !ctx.options.vlm_only
+                && !ctx.options.hlod.hlod_only
                 && let Some((rel_mesh_path, rel_proxy_path, aabb_min, aabb_max)) =
                     ctx.dynamic_assets_cache.get(&(mesh.index(), prim_idx, is_foliage)).cloned()
                 && (!need_vlm_or_ao_this_prim
                     || ctx.vlm_unique_geoms.contains_key(&(mesh.index(), prim_idx, false)))
+                && (!hlod_candidate_non_merged || ctx.prim_geom_cache.contains_key(&geom_cache_key))
             {
                 if auto_instanced {
                     ctx.auto_instanced_count += active_worlds.len();
@@ -2217,15 +3251,65 @@ fn visit_node(
                         ctx.vlm_opaque_occluder_prims += active_worlds.len();
                     }
                 }
+                let cached_hlod_geom = if hlod_candidate_non_merged
+                    && let Some(cg) = ctx.prim_geom_cache.get(&geom_cache_key)
+                {
+                    let local_n =
+                        ensure_local_normals(&cg.positions, cg.normals.as_deref(), &cg.indices);
+                    Some(Arc::new(HlodSharedGeometry {
+                        positions: cg.positions.clone(),
+                        normals: local_n,
+                        uvs: cg.uvs.clone(),
+                        indices: cg.indices.clone(),
+                    }))
+                } else {
+                    None
+                };
                 for (inst_idx, inst_world) in active_worlds.iter().enumerate() {
                     let world_center = inst_world.transform_point3(local_center);
-                    let effective_chunk = compute_chunk_id(world_center, &tags.chunk, ctx.options.grid_size);
+                    let base_chunk = compute_chunk_id(world_center, &tags.chunk, ctx.options.grid_size);
+                    let effective_chunk =
+                        apply_hlod_chunk_namespace(base_chunk, tags.hlod_group.as_deref());
                     let (scale, rotation, translation) = inst_world.to_scale_rotation_translation();
                     let inst_name = if active_worlds.len() > 1 {
                         format!("{node_name}__i{inst_idx}")
                     } else {
                         node_name.to_string()
                     };
+                    if let Some(ref shared_geom) = cached_hlod_geom {
+                        let (wmin, wmax) = transform_local_aabb(aabb_min, aabb_max, inst_world);
+                        let world_diag = (Vec3::from_array(wmax) - Vec3::from_array(wmin))
+                            .max(Vec3::ZERO)
+                            .length();
+                        let tier_kind = classify_hlod_stream_tier(
+                            tags.stream_tier.as_deref(),
+                            false,
+                            false,
+                            &inst_name,
+                            &rel_mesh_path,
+                            mat_name,
+                            world_diag,
+                        );
+                        if ctx.hlod_allowed_tiers.is_empty()
+                            || ctx.hlod_allowed_tiers.contains(&tier_kind)
+                        {
+                            let tier_short = tier_kind.short_label().to_string();
+                            let chunk_label = format!("{}::{}", effective_chunk, tier_short);
+                            ctx.hlod_inputs.push(HlodInputMesh {
+                                chunk_label,
+                                tier_short_label: tier_short,
+                                instance_name: inst_name.clone(),
+                                hlod_group: tags.hlod_group.clone(),
+                                hlod_dist: tags.hlod_dist,
+                                hlod_target_tris: tags.hlod_tris,
+                                material_id: mat_id,
+                                world: *inst_world,
+                                geom: Arc::clone(shared_geom),
+                                world_aabb_min: wmin,
+                                world_aabb_max: wmax,
+                            });
+                        }
+                    }
                     ctx.dynamic_instances.push(SceneMeshletInstance {
                         name: inst_name,
                         chunk: effective_chunk,
@@ -2239,26 +3323,333 @@ fn visit_node(
                         aabb_max,
                         dynamic: is_dynamic_instance,
                         cast_shadows: tags.cast_shadows,
+                        stream_tier: tags.stream_tier.clone(),
+                        cull_dist: tags.cull_dist,
+                        hlod_group: tags.hlod_group.clone(),
                     });
                 }
                 continue;
             }
 
-            let rule_ratio = ctx
-                .options
-                .presimplify_rules
-                .iter()
-                .find(|(re, _)| {
-                    re.is_match(mesh_name) || re.is_match(node_name) || re.is_match(mat_name)
-                })
-                .map(|(_, r)| *r)
-                .or(ctx.options.presimplify_ratio);
-            let ratio_key = (rule_ratio.unwrap_or(1.0) * 1000.0).round() as u32;
-            let geom_cache_key = (mesh.index(), prim_idx, is_foliage, ratio_key);
+            // `--resume` 零解压/零简化早退（独立 Meshlet）：磁盘已存在完好高模（且所需代理亦已就绪）时，直接用 glTF accessor AABB 发射实例
+            if ctx.options.resume
+                && !ctx.options.rebuild_proxies
+                && !ctx.options.vlm_only
+                && !ctx.options.hlod.hlod_only
+                && !is_hlod_proxy
+                && !route_to_mesh3d
+                && !will_merge_static
+                && !need_vlm_or_ao_this_prim
+                && !hlod_candidate_non_merged
+                && !is_hidden_light_blocker(mesh_name, node_name)
+                && let Some((aabb_min, aabb_max)) = StreamingGltf::primitive_accessor_aabb(&primitive)
+            {
+                let foliage_tag = if is_foliage { "_foliage" } else { "" };
+                let rel_mesh_path = format!(
+                    "meshes/{}_mesh_{}_prim_{}{}.meshlet_mesh",
+                    ctx.options.input_stem,
+                    mesh.index(),
+                    prim_idx,
+                    foliage_tag
+                );
+                if already_exists_non_empty(&ctx.options.out_dir.join(&rel_mesh_path), true) {
+                    let accessor_tris = primitive
+                        .indices()
+                        .map(|acc| acc.count() / 3)
+                        .unwrap_or_else(|| {
+                            primitive
+                                .get(&gltf::Semantic::Positions)
+                                .map(|acc| acc.count() / 3)
+                                .unwrap_or(0)
+                        });
+                    let (ref_wmin, ref_wmax) =
+                        transform_local_aabb(aabb_min, aabb_max, &active_worlds[0]);
+                    let ref_diag = (Vec3::from_array(ref_wmax) - Vec3::from_array(ref_wmin))
+                        .max(Vec3::ZERO)
+                        .length();
+                    let eff_proxy_tris = compute_adaptive_proxy_tris_for_kind(
+                        ctx.options.proxy_max_tris,
+                        accessor_tris,
+                        ref_diag,
+                        false,
+                        is_foliage,
+                    );
+                    let proxy_rel_candidate = format!(
+                        "meshes/{}_mesh_{}_prim_{}{}_proxy.meshlet_mesh",
+                        ctx.options.input_stem,
+                        mesh.index(),
+                        prim_idx,
+                        foliage_tag
+                    );
+                    let proxy_exists =
+                        already_exists_non_empty(&ctx.options.out_dir.join(&proxy_rel_candidate), true);
+                    let needs_proxy = eff_proxy_tris > 0
+                        && accessor_tris > eff_proxy_tris.saturating_mul(3) / 2;
+                    if !needs_proxy || proxy_exists {
+                        let rel_proxy_path = proxy_exists.then_some(proxy_rel_candidate);
+                        let key = (mesh.index(), prim_idx, is_foliage);
+                        if !ctx.dynamic_assets_cache.contains_key(&key) {
+                            ctx.resumed_assets_skipped += 1;
+                            if is_foliage {
+                                ctx.foliage_meshlet_assets += 1;
+                            }
+                            ctx.dynamic_assets_cache.insert(
+                                key,
+                                (
+                                    rel_mesh_path.clone(),
+                                    rel_proxy_path.clone(),
+                                    aabb_min,
+                                    aabb_max,
+                                ),
+                            );
+                        }
+                        if auto_instanced {
+                            ctx.auto_instanced_count += active_worlds.len();
+                        }
+                        let local_center =
+                            (Vec3::from_array(aabb_min) + Vec3::from_array(aabb_max)) * 0.5;
+                        for (inst_idx, inst_world) in active_worlds.iter().enumerate() {
+                            let world_center = inst_world.transform_point3(local_center);
+                            let base_chunk = compute_chunk_id(
+                                world_center,
+                                &tags.chunk,
+                                ctx.options.grid_size,
+                            );
+                            let effective_chunk =
+                                apply_hlod_chunk_namespace(base_chunk, tags.hlod_group.as_deref());
+                            let (scale, rotation, translation) =
+                                inst_world.to_scale_rotation_translation();
+                            let inst_name = if active_worlds.len() > 1 {
+                                format!("{node_name}__i{inst_idx}")
+                            } else {
+                                node_name.to_string()
+                            };
+                            ctx.dynamic_instances.push(SceneMeshletInstance {
+                                name: inst_name,
+                                chunk: effective_chunk,
+                                mesh: rel_mesh_path.clone(),
+                                proxy_mesh: rel_proxy_path.clone(),
+                                material_id: mat_id,
+                                translation: translation.to_array(),
+                                rotation: rotation.to_array(),
+                                scale: scale.to_array(),
+                                aabb_min,
+                                aabb_max,
+                                dynamic: is_dynamic_instance,
+                                cast_shadows: tags.cast_shadows,
+                                stream_tier: tags.stream_tier.clone(),
+                                cull_dist: tags.cull_dist,
+                                hlod_group: tags.hlod_group.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
 
-            let can_use_fast_sloppy = if ctx.options.vlm_only {
+            // `--resume` 零解压/零抽稀早退（Mesh3d LOD）：磁盘 `.mesh3d_lod` 已存在时直接发射实例
+            if ctx.options.resume
+                && !ctx.options.vlm_only
+                && !ctx.options.hlod.hlod_only
+                && route_to_mesh3d
+                && !is_hlod_proxy
+                && !need_vlm_or_ao_this_prim
+                && !is_hidden_light_blocker(mesh_name, node_name)
+                && let Some((local_min, local_max)) = StreamingGltf::primitive_accessor_aabb(&primitive)
+            {
+                let effective_tag = if tags.bevy_tag == "MESH3D_TRANS"
+                    || is_transmissive
+                    || (tags.bevy_tag != "MESH3D_LOD"
+                        && alpha_mode == gltf::material::AlphaMode::Blend)
+                {
+                    "MESH3D_TRANS"
+                } else {
+                    "MESH3D_LOD"
+                };
+                let default_ratios: &[f32] = if effective_tag == "MESH3D_TRANS" {
+                    &[1.0]
+                } else {
+                    &[1.0, 0.4, 0.15]
+                };
+                let default_dists: &[f32] = if effective_tag == "MESH3D_TRANS" {
+                    &[18.0, 30.0]
+                } else if let Some(custom_foliage) = ctx.options.foliage_lod_dists {
+                    custom_foliage
+                } else {
+                    &[18.0, 45.0, 120.0]
+                };
+                let ratios = parse_lod_ratios(tags.lod_ratios.as_deref(), default_ratios);
+                let lod_distances = parse_lod_distances(tags.lod_dists.as_deref(), default_dists);
+                let ratios_sig = ratios
+                    .iter()
+                    .map(|r| format!("{:.3}", r))
+                    .collect::<Vec<_>>()
+                    .join("_");
+                let cache_key = (mesh.index(), prim_idx, ratios_sig.clone());
+                let rel_path = format!(
+                    "meshes/{}_m3d_{}_{}_{}.mesh3d_lod",
+                    ctx.options.input_stem,
+                    mesh.index(),
+                    prim_idx,
+                    ratios_sig
+                );
+                let cache_hit_or_disk = ctx.mesh3d_assets_cache.contains_key(&cache_key)
+                    || already_exists_non_empty(&ctx.options.out_dir.join(&rel_path), true);
+                if cache_hit_or_disk {
+                    let (rel_mesh_path, aabb_min, aabb_max, recentered) =
+                        if let Some(cached) = ctx.mesh3d_assets_cache.get(&cache_key) {
+                            cached.clone()
+                        } else {
+                            let center =
+                                (Vec3::from_array(local_min) + Vec3::from_array(local_max)) * 0.5;
+                            let aabb_min = [
+                                local_min[0] - center.x,
+                                local_min[1] - center.y,
+                                local_min[2] - center.z,
+                            ];
+                            let aabb_max = [
+                                local_max[0] - center.x,
+                                local_max[1] - center.y,
+                                local_max[2] - center.z,
+                            ];
+                            ctx.resumed_assets_skipped += 1;
+                            let entry = (rel_path, aabb_min, aabb_max, center.to_array());
+                            ctx.mesh3d_assets_cache.insert(cache_key, entry.clone());
+                            entry
+                        };
+                    let local_center =
+                        (Vec3::from_array(local_min) + Vec3::from_array(local_max)) * 0.5;
+                    let center_vec = Vec3::from_array(recentered);
+                    for (inst_idx, inst_world) in active_worlds.iter().enumerate() {
+                        let world_center = inst_world.transform_point3(local_center);
+                        let effective_chunk =
+                            compute_chunk_id(world_center, &tags.chunk, ctx.options.grid_size);
+                        let (scale, rotation, mut translation) =
+                            inst_world.to_scale_rotation_translation();
+                        if center_vec.length_squared() > 1e-6 {
+                            translation += rotation * (scale * center_vec);
+                        }
+                        let inst_name = if active_worlds.len() > 1 {
+                            format!("{node_name}__i{inst_idx}")
+                        } else {
+                            node_name.to_string()
+                        };
+                        ctx.mesh3d_instances.push(SceneMesh3dInstance {
+                            name: inst_name,
+                            chunk: effective_chunk,
+                            tag: effective_tag.to_string(),
+                            mesh: rel_mesh_path.clone(),
+                            material_id: mat_id,
+                            translation: translation.to_array(),
+                            rotation: rotation.to_array(),
+                            scale: scale.to_array(),
+                            aabb_min,
+                            aabb_max,
+                            lod_distances: lod_distances.clone(),
+                            cast_shadows: tags.cast_shadows,
+                            stream_tier: tags.stream_tier.clone(),
+                            cull_dist: tags.cull_dist,
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            // 合并静态图元并行分波路径：仅在主线程读取原始数据，将最耗时的清洗退化面 + presimplify_geometry 分波并行到所有核心
+            if will_merge_static
+                && !is_hlod_proxy
+                && !route_to_mesh3d
+                && !is_hidden_light_blocker(mesh_name, node_name)
+                && !ctx.prim_geom_cache.contains_key(&geom_cache_key)
+            {
+                let Some(raw) = ctx
+                    .gltf
+                    .read_primitive_geometry(&primitive, &mut ctx.mesh_cache)
+                    .map_err(|e| format!("读取图元 {mesh_name}#{prim_idx} 失败: {e}"))?
+                else {
+                    continue;
+                };
+                if raw.indices.len() < 3 {
+                    continue;
+                }
+                let raw_tris = raw.indices.len() / 3;
+                let is_large_architectural_surface = mesh_name.contains("Floor_A")
+                    || mesh_name.contains("Platform_A")
+                    || mesh_name.contains("CupolaInterior")
+                    || mat_name.contains("Floor_MarbleDarkGrey")
+                    || mat_name.contains("CupolaInterior");
+                let detail_boost = ctx
+                    .options
+                    .detail_boost_rules
+                    .iter()
+                    .find(|(re, _, _)| {
+                        re.is_match(mesh_name) || re.is_match(node_name) || re.is_match(mat_name)
+                    })
+                    .map(|(_, max_tris, err_m)| (*max_tris, *err_m));
+                let simplify_profile = match detail_boost {
+                    Some((_, err_m)) => SimplifyProfile::Tight(err_m),
+                    None => SimplifyProfile::Standard,
+                };
+                let effective_max_prim = if ctx.options.max_prim_tris > 0 || detail_boost.is_some() {
+                    Some(if let Some((boost_tris, _)) = detail_boost {
+                        boost_tris.max(ctx.options.max_prim_tris)
+                    } else if is_large_architectural_surface {
+                        ctx.options.max_prim_tris.max(45_000)
+                    } else {
+                        ctx.options.max_prim_tris
+                    })
+                } else {
+                    None
+                };
+                let batch_vlm_mode = if tags.vlm_shadow == Some(false) {
+                    ctx.vlm_excluded_foliage_prims += active_worlds.len();
+                    StaticBatchVlmMode::Excluded
+                } else if tags.vlm_occluder_only {
+                    ctx.vlm_opaque_occluder_prims += active_worlds.len();
+                    StaticBatchVlmMode::OccluderOnly
+                } else {
+                    StaticBatchVlmMode::Normal
+                };
+                ctx.pending_static_merge_tris += raw_tris;
+                ctx.pending_static_merges.push(PendingStaticMergeJob {
+                    node_name: node_name.to_string(),
+                    positions: raw.positions,
+                    normals: raw.normals,
+                    uvs: raw.uvs,
+                    indices: raw.indices,
+                    active_worlds,
+                    is_foliage,
+                    can_use_fast_sloppy: ctx.options.vlm_only || ctx.options.hlod.hlod_only,
+                    rule_ratio,
+                    effective_max_prim,
+                    simplify_profile,
+                    chunk_tag: tags.chunk.clone(),
+                    stream_tier: tags.stream_tier.clone(),
+                    mat_id,
+                    cast_shadows: tags.cast_shadows,
+                    batch_vlm_mode,
+                    cull_dist: tags.cull_dist,
+                    hlod_group: tags.hlod_group.clone(),
+                    hlod_dist: tags.hlod_dist,
+                    hlod_tris: tags.hlod_tris,
+                    hlod_exclude: tags.hlod_exclude,
+                });
+                if ctx.pending_static_merges.len() >= 32
+                    || ctx.pending_static_merge_tris >= 2_500_000
+                {
+                    flush_pending_static_merges(ctx);
+                }
+                continue;
+            }
+
+            let can_use_fast_sloppy = if ctx.options.vlm_only || ctx.options.hlod.hlod_only {
                 true
-            } else if ctx.options.resume && !will_merge_static && !route_to_mesh3d {
+            } else if ctx.options.resume
+                && !ctx.options.rebuild_proxies
+                && !is_hlod_proxy
+                && !will_merge_static
+                && !route_to_mesh3d
+            {
                 let foliage_tag = if is_foliage { "_foliage" } else { "" };
                 let rel_path = format!(
                     "meshes/{}_mesh_{}_prim_{}{}.meshlet_mesh",
@@ -2416,8 +3807,84 @@ fn visit_node(
 
             // 不可见挡光体（SM_*LightBlocker*）：仅作为 VLM 遮挡几何参与光照烘焙，绝不导出可渲染 Meshlet，
             // 否则其 ~2.4 m² 的灰色双面大三角会出现在门洞后方并随 LOD 切换闪烁。
+            if is_hlod_proxy {
+                if ctx.options.hlod.enabled {
+                    let group_name = tags
+                        .hlod_group
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(node_name)
+                        .to_string();
+                    let safe_grp = sanitize_filename(&group_name);
+                    let rel_path = format!(
+                        "hlod/{}_proxy_{}_{}_{}.mesh3d_lod",
+                        ctx.options.input_stem,
+                        safe_grp,
+                        mesh.index(),
+                        prim_idx
+                    );
+                    let abs_path = ctx.options.out_dir.join(&rel_path);
+                    let center = local_center;
+                    let aabb_min = [
+                        local_min[0] - center.x,
+                        local_min[1] - center.y,
+                        local_min[2] - center.z,
+                    ];
+                    let aabb_max = [
+                        local_max[0] - center.x,
+                        local_max[1] - center.y,
+                        local_max[2] - center.z,
+                    ];
+                    if !already_exists_non_empty(&abs_path, ctx.options.resume) {
+                        let mut centered_positions = positions;
+                        if center.length_squared() > 1e-6 {
+                            for p in &mut centered_positions {
+                                p[0] -= center.x;
+                                p[1] -= center.y;
+                                p[2] -= center.z;
+                            }
+                        }
+                        let local_normals =
+                            ensure_local_normals(&centered_positions, normals.as_deref(), &indices);
+                        ctx.pending_jobs.push(PendingAssetJob::Mesh3d {
+                            abs_path,
+                            positions: centered_positions,
+                            normals: local_normals,
+                            uvs,
+                            indices,
+                            ratios: vec![1.0],
+                            debug_name: format!("hlod_proxy_{group_name}#{prim_idx}"),
+                        });
+                        if ctx.pending_jobs.len() >= 16 {
+                            flush_pending_jobs(&mut ctx.pending_jobs)?;
+                        }
+                    } else {
+                        ctx.resumed_assets_skipped += 1;
+                    }
+                    for inst_world in &active_worlds {
+                        let (scale, rotation, mut translation) =
+                            inst_world.to_scale_rotation_translation();
+                        if center.length_squared() > 1e-6 {
+                            translation += rotation * (scale * center);
+                        }
+                        ctx.manual_hlod_proxies.push(ManualHlodProxyInput {
+                            group: group_name.clone(),
+                            mesh: rel_path.clone(),
+                            material_id: mat_id,
+                            translation: translation.to_array(),
+                            rotation: rotation.to_array(),
+                            scale: scale.to_array(),
+                            aabb_min,
+                            aabb_max,
+                            switch_distance: tags.hlod_dist,
+                        });
+                    }
+                }
+                continue;
+            }
+
             if is_hidden_light_blocker(mesh_name, node_name) {
-                if ctx.options.vlm.enabled && !is_transmissive {
+                if !ctx.options.hlod.hlod_only && ctx.options.vlm.enabled && !is_transmissive {
                     let local_n = ensure_local_normals(&positions, normals.as_deref(), &indices);
                     let mat_info = ctx
                         .vlm_materials
@@ -2513,7 +3980,9 @@ fn visit_node(
                 let effective_is_mask =
                     alpha_mode == gltf::material::AlphaMode::Mask || force_lod_alpha_mask;
 
-                if ctx.options.vlm.enabled || (ctx.options.ao.is_active() && !ctx.options.vlm_only) {
+                if !ctx.options.hlod.hlod_only
+                    && (ctx.options.vlm.enabled || (ctx.options.ao.is_active() && !ctx.options.vlm_only))
+                {
                     if vlm_excluded {
                         if ctx.options.vlm.enabled {
                             ctx.vlm_excluded_foliage_prims += active_worlds.len();
@@ -2656,7 +4125,7 @@ fn visit_node(
                     }
                 }
 
-                if ctx.options.vlm_only {
+                if ctx.options.vlm_only || ctx.options.hlod.hlod_only {
                     continue;
                 }
 
@@ -2741,6 +4210,8 @@ fn visit_node(
                         aabb_max,
                         lod_distances: lod_distances.clone(),
                         cast_shadows: tags.cast_shadows,
+                        stream_tier: tags.stream_tier.clone(),
+                        cull_dist: tags.cull_dist,
                     });
                 }
             } else if will_merge_static {
@@ -2756,10 +4227,13 @@ fn visit_node(
                     };
                     for inst_world in &active_worlds {
                         let world_center = inst_world.transform_point3(local_center);
-                        let effective_chunk =
+                        let base_chunk =
                             compute_chunk_id(world_center, &tags.chunk, ctx.options.grid_size);
+                        let effective_chunk =
+                            apply_hlod_chunk_namespace(base_chunk, tags.hlod_group.as_deref());
                         let group_key = (
                             effective_chunk.clone(),
+                            tags.stream_tier.clone(),
                             mat_id,
                             tags.cast_shadows,
                             batch_vlm_mode,
@@ -2769,6 +4243,7 @@ fn visit_node(
                         if ctx.options.max_batch_tris > 0 {
                             let cur_key = (
                                 effective_chunk.clone(),
+                                tags.stream_tier.clone(),
                                 mat_id,
                                 tags.cast_shadows,
                                 batch_vlm_mode,
@@ -2786,14 +4261,32 @@ fn visit_node(
                         }
                         let batch_key = (
                             effective_chunk,
+                            tags.stream_tier.clone(),
                             mat_id,
                             tags.cast_shadows,
                             batch_vlm_mode,
                             is_foliage,
                             *seq_entry,
                         );
+                        let batch_entry = ctx.static_batches.entry(batch_key).or_default();
+                        if let Some(cd) = tags.cull_dist {
+                            batch_entry.cull_dist =
+                                Some(batch_entry.cull_dist.map_or(cd, |prev| prev.max(cd)));
+                        }
+                        if batch_entry.hlod_group.is_none() {
+                            batch_entry.hlod_group = tags.hlod_group.clone();
+                        }
+                        if let Some(hd) = tags.hlod_dist {
+                            batch_entry.hlod_dist = Some(batch_entry.hlod_dist.map_or(hd, |p| p.max(hd)));
+                        }
+                        if let Some(ht) = tags.hlod_tris {
+                            batch_entry.hlod_tris = Some(batch_entry.hlod_tris.map_or(ht, |p| p.max(ht)));
+                        }
+                        if tags.hlod_exclude {
+                            batch_entry.hlod_exclude = true;
+                        }
                         append_to_static_batch(
-                            ctx.static_batches.entry(batch_key).or_default(),
+                            batch_entry,
                             *inst_world,
                             &positions,
                             normals.as_deref(),
@@ -2812,7 +4305,7 @@ fn visit_node(
                         || tags.bevy_tag == "MESH3D_DYN"
                         || node.skin().is_some();
 
-                    if !is_dynamic_instance {
+                    if !is_dynamic_instance && !ctx.options.hlod.hlod_only {
                         if ctx.options.vlm.enabled || (ctx.options.ao.is_active() && !ctx.options.vlm_only) {
                             if tags.vlm_shadow == Some(false) {
                                 if ctx.options.vlm.enabled {
@@ -2868,14 +4361,39 @@ fn visit_node(
                     }
 
                     let key = (mesh.index(), prim_idx, is_foliage);
+                    let foliage_tag = if is_foliage { "_foliage" } else { "" };
+                    let hlod_src_geom = if hlod_candidate_non_merged {
+                        let local_normals =
+                            ensure_local_normals(&positions, normals.as_deref(), &indices);
+                        Some(Arc::new(HlodSharedGeometry {
+                            positions: positions.clone(),
+                            normals: local_normals,
+                            uvs: uvs.clone(),
+                            indices: indices.clone(),
+                        }))
+                    } else {
+                        None
+                    };
                     let (rel_mesh_path, rel_proxy_path, aabb_min, aabb_max) =
-                        if let Some(cached) = ctx.dynamic_assets_cache.get(&key) {
+                        if ctx.options.hlod.hlod_only {
+                            (
+                                format!(
+                                    "meshes/{}_mesh_{}_prim_{}{}.meshlet_mesh",
+                                    ctx.options.input_stem,
+                                    mesh.index(),
+                                    prim_idx,
+                                    foliage_tag
+                                ),
+                                None,
+                                local_min,
+                                local_max,
+                            )
+                        } else if let Some(cached) = ctx.dynamic_assets_cache.get(&key) {
                             cached.clone()
                         } else {
                             if is_foliage {
                                 ctx.foliage_meshlet_assets += 1;
                             }
-                            let foliage_tag = if is_foliage { "_foliage" } else { "" };
                             let rel_path = format!(
                                 "meshes/{}_mesh_{}_prim_{}{}.meshlet_mesh",
                                 ctx.options.input_stem,
@@ -2885,8 +4403,21 @@ fn visit_node(
                             );
                             let abs_path = ctx.options.out_dir.join(&rel_path);
                             let prim_tris_count = indices.len() / 3;
-                            let needs_proxy = ctx.options.proxy_max_tris > 0
-                                && prim_tris_count > ctx.options.proxy_max_tris.saturating_mul(3) / 2;
+                            let (ref_wmin, ref_wmax) =
+                                transform_local_aabb(local_min, local_max, &active_worlds[0]);
+                            let ref_diag =
+                                (Vec3::from_array(ref_wmax) - Vec3::from_array(ref_wmin))
+                                    .max(Vec3::ZERO)
+                                    .length();
+                            let eff_proxy_tris = compute_adaptive_proxy_tris_for_kind(
+                                ctx.options.proxy_max_tris,
+                                prim_tris_count,
+                                ref_diag,
+                                false,
+                                is_foliage,
+                            );
+                            let needs_proxy = eff_proxy_tris > 0
+                                && prim_tris_count > eff_proxy_tris.saturating_mul(3) / 2;
                             let proxy_rel_opt = needs_proxy.then(|| {
                                 format!(
                                     "meshes/{}_mesh_{}_prim_{}{}_proxy.meshlet_mesh",
@@ -2897,10 +4428,13 @@ fn visit_node(
                                 )
                             });
                             let build_detail = !already_exists_non_empty(&abs_path, ctx.options.resume);
+                            let proxy_resume = ctx.options.resume && !ctx.options.rebuild_proxies;
                             let build_proxy = proxy_rel_opt
                                 .as_deref()
-                                .filter(|p| !already_exists_non_empty(&ctx.options.out_dir.join(p), ctx.options.resume))
-                                .map(|p| (ctx.options.out_dir.join(p), ctx.options.proxy_max_tris));
+                                .filter(|p| {
+                                    !already_exists_non_empty(&ctx.options.out_dir.join(p), proxy_resume)
+                                })
+                                .map(|p| (ctx.options.out_dir.join(p), eff_proxy_tris));
                             if build_detail || build_proxy.is_some() {
                                 let local_normals =
                                     ensure_local_normals(&positions, normals.as_deref(), &indices);
@@ -2937,8 +4471,10 @@ fn visit_node(
 
                     for (inst_idx, inst_world) in active_worlds.iter().enumerate() {
                         let world_center = inst_world.transform_point3(local_center);
-                        let effective_chunk =
+                        let base_chunk =
                             compute_chunk_id(world_center, &tags.chunk, ctx.options.grid_size);
+                        let effective_chunk =
+                            apply_hlod_chunk_namespace(base_chunk, tags.hlod_group.as_deref());
                         let (scale, rotation, translation) =
                             inst_world.to_scale_rotation_translation();
                         let inst_name = if active_worlds.len() > 1 {
@@ -2946,20 +4482,60 @@ fn visit_node(
                         } else {
                             node_name.to_string()
                         };
-                        ctx.dynamic_instances.push(SceneMeshletInstance {
-                            name: inst_name,
-                            chunk: effective_chunk,
-                            mesh: rel_mesh_path.clone(),
-                            proxy_mesh: rel_proxy_path.clone(),
-                            material_id: mat_id,
-                            translation: translation.to_array(),
-                            rotation: rotation.to_array(),
-                            scale: scale.to_array(),
-                            aabb_min,
-                            aabb_max,
-                            dynamic: is_dynamic_instance,
-                            cast_shadows: tags.cast_shadows,
-                        });
+                        if let Some(ref shared_geom) = hlod_src_geom {
+                            let (wmin, wmax) =
+                                transform_local_aabb(aabb_min, aabb_max, inst_world);
+                            let world_diag = (Vec3::from_array(wmax) - Vec3::from_array(wmin))
+                                .max(Vec3::ZERO)
+                                .length();
+                            let tier_kind = classify_hlod_stream_tier(
+                                tags.stream_tier.as_deref(),
+                                false,
+                                false,
+                                &inst_name,
+                                &rel_mesh_path,
+                                mat_name,
+                                world_diag,
+                            );
+                            if ctx.hlod_allowed_tiers.is_empty()
+                                || ctx.hlod_allowed_tiers.contains(&tier_kind)
+                            {
+                                let tier_short = tier_kind.short_label().to_string();
+                                let chunk_label = format!("{}::{}", effective_chunk, tier_short);
+                                ctx.hlod_inputs.push(HlodInputMesh {
+                                    chunk_label,
+                                    tier_short_label: tier_short,
+                                    instance_name: inst_name.clone(),
+                                    hlod_group: tags.hlod_group.clone(),
+                                    hlod_dist: tags.hlod_dist,
+                                    hlod_target_tris: tags.hlod_tris,
+                                    material_id: mat_id,
+                                    world: *inst_world,
+                                    geom: Arc::clone(shared_geom),
+                                    world_aabb_min: wmin,
+                                    world_aabb_max: wmax,
+                                });
+                            }
+                        }
+                        if !ctx.options.hlod.hlod_only {
+                            ctx.dynamic_instances.push(SceneMeshletInstance {
+                                name: inst_name,
+                                chunk: effective_chunk,
+                                mesh: rel_mesh_path.clone(),
+                                proxy_mesh: rel_proxy_path.clone(),
+                                material_id: mat_id,
+                                translation: translation.to_array(),
+                                rotation: rotation.to_array(),
+                                scale: scale.to_array(),
+                                aabb_min,
+                                aabb_max,
+                                dynamic: is_dynamic_instance,
+                                cast_shadows: tags.cast_shadows,
+                                stream_tier: tags.stream_tier.clone(),
+                                cull_dist: tags.cull_dist,
+                                hlod_group: tags.hlod_group.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -3031,7 +4607,7 @@ fn get_image_avg_color(
     avg
 }
 
-fn compute_local_aabb(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn compute_local_aabb(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     let (mut aabb_min, mut aabb_max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for p in positions {
         for i in 0..3 {
@@ -3336,6 +4912,50 @@ fn parse_world_hdri_from_scene_extras(scene: &gltf::Scene) -> Option<SceneWorldH
     }
 }
 
+fn bundle_hdri_cfg(
+    mut cfg: SceneWorldHdri,
+    input_dir: Option<&Path>,
+    out_dir: &Path,
+    resume: bool,
+) -> SceneWorldHdri {
+    let src_path = PathBuf::from(&cfg.image);
+    let resolved_src = if src_path.is_file() {
+        Some(src_path)
+    } else if let Some(parent) = input_dir {
+        let rel = parent.join(&cfg.image);
+        rel.is_file().then_some(rel)
+    } else {
+        None
+    };
+
+    if let Some(src) = resolved_src
+        && let Some(file_name) = src.file_name().and_then(|n| n.to_str())
+    {
+        let env_dir = out_dir.join("environment");
+        if std::fs::create_dir_all(&env_dir).is_ok() {
+            let safe_stem = src
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "hdri".to_string());
+            let safe_name = match src.extension().and_then(|e| e.to_str()) {
+                Some(ext) if !ext.is_empty() => format!("{safe_stem}.{}", sanitize_filename(ext)),
+                _ => sanitize_filename(file_name),
+            };
+            let dst = env_dir.join(&safe_name);
+            let rel = format!("environment/{safe_name}");
+            if already_exists_non_empty(&dst, resume) || std::fs::copy(&src, &dst).is_ok() {
+                cfg.image = rel;
+                println!("  -> 已打包 World HDRI: {} (strength={:.2}, yaw={:.1}°)", cfg.image, cfg.strength, cfg.yaw_degrees);
+                return cfg;
+            }
+        }
+    }
+
+    println!("  -> 记录 World HDRI 路径: {}", cfg.image);
+    cfg
+}
+
 fn extract_and_bundle_world_hdri(
     document: &gltf::Document,
     options: &SceneExportOptions,
@@ -3369,43 +4989,13 @@ fn extract_and_bundle_world_hdri(
         }
     }
 
-    let mut cfg = cfg?;
-    let src_path = PathBuf::from(&cfg.image);
-    let resolved_src = if src_path.is_file() {
-        Some(src_path)
-    } else if let Some(parent) = options.input.parent() {
-        let rel = parent.join(&cfg.image);
-        rel.is_file().then_some(rel)
-    } else {
-        None
-    };
-
-    if let Some(src) = resolved_src
-        && let Some(file_name) = src.file_name().and_then(|n| n.to_str())
-    {
-        let env_dir = options.out_dir.join("environment");
-        if std::fs::create_dir_all(&env_dir).is_ok() {
-            let safe_stem = src
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .map(sanitize_filename)
-                .unwrap_or_else(|| "hdri".to_string());
-            let safe_name = match src.extension().and_then(|e| e.to_str()) {
-                Some(ext) if !ext.is_empty() => format!("{safe_stem}.{}", sanitize_filename(ext)),
-                _ => sanitize_filename(file_name),
-            };
-            let dst = env_dir.join(&safe_name);
-            let rel = format!("environment/{safe_name}");
-            if already_exists_non_empty(&dst, options.resume) || std::fs::copy(&src, &dst).is_ok() {
-                cfg.image = rel;
-                println!("  -> 已打包 World HDRI: {} (strength={:.2}, yaw={:.1}°)", cfg.image, cfg.strength, cfg.yaw_degrees);
-                return Some(cfg);
-            }
-        }
-    }
-
-    println!("  -> 记录 World HDRI 路径: {}", cfg.image);
-    Some(cfg)
+    let cfg = cfg?;
+    Some(bundle_hdri_cfg(
+        cfg,
+        options.input.parent(),
+        options.out_dir,
+        options.resume,
+    ))
 }
 
 fn apply_cli_sun_override(lights: &mut Vec<SceneLight>, options: &SceneExportOptions<'_>) {
@@ -4086,17 +5676,8 @@ fn bake_vlm_and_probes_for_scene(
         }
     }
 
-    // 多 Zone 分区烘焙（Scope A 分区热切换）：仅当总面数极大时做宽松全局预裁剪，每个分区保留独立的 vlm_max_tris 代理配额
+    // 多 Zone 分区烘焙（Scope A 分区热切换）：取消易打穿几何的全局 pre-cap，改为逐分区收集 expanded_xz 后独立按 vlm_max_tris 控制精度
     let mut vlm_proxy_cache: HashMap<(usize, usize), Arc<VlmUniqueGeometry>> = HashMap::new();
-    let global_pre_cap = options.vlm_max_tris.saturating_mul(4);
-    if global_pre_cap > 0 {
-        apply_proxy_decimation_sloppy(
-            placements,
-            global_pre_cap,
-            "VLM-Global-PreCap",
-            &mut vlm_proxy_cache,
-        );
-    }
 
     // 多 Zone 分区烘焙（Scope A 分区热切换）
     let mut overall_min_x = f32::INFINITY;
@@ -4168,7 +5749,24 @@ fn bake_vlm_and_probes_for_scene(
             let abs_probe = options.out_dir.join(&rel_probe);
             let sidecar_path = zones_dir.join(format!("{zone_id}.zone.json"));
 
+            let matches_filter = options.zone_filter.is_empty()
+                || options
+                    .zone_filter
+                    .iter()
+                    .any(|f| zone_id.contains(f.as_str()));
+            if !matches_filter {
+                if already_exists_non_empty(&abs_vlm, true)
+                    && sidecar_path.is_file()
+                    && let Ok(bytes) = std::fs::read(&sidecar_path)
+                    && let Ok(cached_zone) = serde_json::from_slice::<SceneLightingZone>(&bytes)
+                {
+                    lighting_zones.push(cached_zone);
+                }
+                continue;
+            }
+
             if options.resume
+                && options.zone_filter.is_empty()
                 && already_exists_non_empty(&abs_vlm, true)
                 && sidecar_path.is_file()
                 && let Ok(bytes) = std::fs::read(&sidecar_path)
@@ -4267,6 +5865,837 @@ fn bake_vlm_and_probes_for_scene(
     }
 }
 
+/// `--rebuild-proxies -i <existing.meshlet_scene.json> -o <out_dir>` 零 glTF 遍历快车道：
+/// 直接从已落盘 `.meshlet_mesh` 分波次并行解包 LOD0 几何，重算 `*_proxy.meshlet_mesh` 并写回清单。
+pub fn rebuild_proxies_from_manifest(
+    manifest_path: &Path,
+    options: &SceneExportOptions<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    let t_start = Instant::now();
+    println!("\n[Proxy-Rebuild] 读取现有清单（跳过 glTF 遍历）: {}", manifest_path.display());
+    let raw_bytes = std::fs::read(manifest_path)?;
+    let mut manifest: MeshletSceneManifest = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("解析清单 JSON 失败: {e}"))?;
+
+    struct UniqueMeshMeta {
+        max_world_diag: f32,
+        is_merged_batch: bool,
+        foliage_mode: bool,
+        boost_tris: Option<usize>,
+    }
+    let mut unique_map: HashMap<String, UniqueMeshMeta> = HashMap::new();
+    for inst in &manifest.meshlet_instances {
+        let tf = Mat4::from_scale_rotation_translation(
+            Vec3::from_array(inst.scale),
+            Quat::from_array(inst.rotation),
+            Vec3::from_array(inst.translation),
+        );
+        let (wmin, wmax) = transform_local_aabb(inst.aabb_min, inst.aabb_max, &tf);
+        let world_diag = (Vec3::from_array(wmax) - Vec3::from_array(wmin))
+            .max(Vec3::ZERO)
+            .length();
+        let rel = inst.mesh.replace('\\', "/");
+        let is_merged = inst.name.starts_with("static_");
+        let is_fol = rel.contains("_foliage");
+        let matched_boost = options
+            .proxy_boost_rules
+            .iter()
+            .filter(|(re, _)| re.is_match(&inst.name) || re.is_match(&rel))
+            .map(|(_, t)| *t)
+            .max();
+        let entry = unique_map.entry(rel).or_insert(UniqueMeshMeta {
+            max_world_diag: world_diag,
+            is_merged_batch: is_merged,
+            foliage_mode: is_fol,
+            boost_tris: matched_boost,
+        });
+        entry.max_world_diag = entry.max_world_diag.max(world_diag);
+        entry.is_merged_batch |= is_merged;
+        entry.foliage_mode |= is_fol;
+        if let Some(bt) = matched_boost {
+            entry.boost_tris = Some(entry.boost_tris.map_or(bt, |cur| cur.max(bt)));
+        }
+    }
+
+    let mut work_list: Vec<(String, f32, bool, bool, Option<usize>)> = unique_map
+        .into_iter()
+        .filter(|(_, m)| !options.proxy_boost_only || m.boost_tris.is_some())
+        .map(|(rel, m)| {
+            (
+                rel,
+                m.max_world_diag,
+                m.is_merged_batch,
+                m.foliage_mode,
+                m.boost_tris,
+            )
+        })
+        .collect();
+    work_list.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let total = work_list.len();
+    println!(
+        "[Proxy-Rebuild{}] 共 {} 个唯一高模 Meshlet 待评估（proxy_max_tris={}），按 32 个/波流式并行重烘...",
+        if options.proxy_boost_only { " [boost-only]" } else { "" },
+        total,
+        options.proxy_max_tris
+    );
+    let _ = std::io::stdout().flush();
+
+    let proxy_resume = options.resume && !options.rebuild_proxies;
+    let pool = AsyncComputeTaskPool::get();
+    let mut proxy_results: HashMap<String, Option<String>> = HashMap::with_capacity(total);
+    let mut built_count = 0usize;
+    let mut done_count = 0usize;
+
+    for wave in work_list.chunks(32) {
+        let wave_res: Vec<Result<(String, Option<String>, bool), String>> = wave
+            .par_chunk_map(pool, 1, |_, chunk| {
+                chunk
+                    .iter()
+                    .map(|(rel_mesh, max_diag, is_merged, foliage_mode, boost_tris)| {
+                        let abs_mesh = options.out_dir.join(rel_mesh);
+                        if !abs_mesh.is_file() {
+                            return Ok((rel_mesh.clone(), None, false));
+                        }
+                        let file = std::fs::File::open(&abs_mesh)
+                            .map_err(|e| format!("打开 {} 失败: {e}", abs_mesh.display()))?;
+                        let mut reader = BufReader::new(file);
+                        let ml = MeshletMesh::load_from_reader(&mut reader)
+                            .map_err(|e| format!("解析 {} 失败: {e}", abs_mesh.display()))?;
+                        let (positions, normals, uvs, indices) = ml.extract_lod0_geometry();
+                        drop(ml);
+                        let tri_count = indices.len() / 3;
+                        let mut eff_proxy_tris = compute_adaptive_proxy_tris_for_kind(
+                            options.proxy_max_tris,
+                            tri_count,
+                            *max_diag,
+                            *is_merged,
+                            *foliage_mode,
+                        );
+                        if let Some(bt) = *boost_tris {
+                            eff_proxy_tris = eff_proxy_tris.max(bt);
+                        }
+                        let needs_proxy = eff_proxy_tris > 0
+                            && tri_count > eff_proxy_tris.saturating_mul(3) / 2;
+                        if !needs_proxy {
+                            return Ok((rel_mesh.clone(), None, false));
+                        }
+                        let rel_proxy = format!(
+                            "{}_proxy.meshlet_mesh",
+                            rel_mesh.strip_suffix(".meshlet_mesh").unwrap_or(rel_mesh)
+                        );
+                        let abs_proxy = options.out_dir.join(&rel_proxy);
+                        if already_exists_non_empty(&abs_proxy, proxy_resume) {
+                            return Ok((rel_mesh.clone(), Some(rel_proxy), false));
+                        }
+                        let (pp, pn_opt, pu, pi, _) = presimplify_geometry(
+                            positions,
+                            Some(normals),
+                            uvs,
+                            indices,
+                            eff_proxy_tris,
+                            *foliage_mode,
+                            SimplifyProfile::Proxy,
+                        );
+                        let pn = ensure_local_normals(&pp, pn_opt.as_deref(), &pi);
+                        let quant = if *foliage_mode {
+                            options.quantization.max(5)
+                        } else {
+                            options.quantization
+                        };
+                        build_and_save_single_meshlet(
+                            &pp,
+                            &pn,
+                            &pu,
+                            &pi,
+                            quant,
+                            *foliage_mode,
+                            None,
+                            &abs_proxy,
+                            &rel_proxy,
+                        )?;
+                        Ok((rel_mesh.clone(), Some(rel_proxy), true))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+
+        for item in wave_res {
+            let (rel, proxy_opt, did_build) =
+                item.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if did_build {
+                built_count += 1;
+            }
+            done_count += 1;
+            proxy_results.insert(rel, proxy_opt);
+        }
+        println!(
+            "  [Proxy-Rebuild] 进度: {}/{} ({:.0}%, 已重生成 {}, 耗时 {:.1}s)",
+            done_count,
+            total,
+            (done_count as f64) * 100.0 / (total.max(1) as f64),
+            built_count,
+            t_start.elapsed().as_secs_f64()
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    for inst in &mut manifest.meshlet_instances {
+        let rel = inst.mesh.replace('\\', "/");
+        if let Some(new_proxy) = proxy_results.get(&rel) {
+            inst.proxy_mesh = new_proxy.clone();
+        }
+    }
+    let out_manifest_path = options.out_dir.join(
+        manifest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("scene.meshlet_scene.json"),
+    );
+    std::fs::write(&out_manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    println!(
+        "\n=======================================================\n[Proxy-Rebuild] 完成！重生成 {} 个 Proxy（总耗时 {:.1}s）\n  更新清单: {}\n=======================================================",
+        built_count,
+        t_start.elapsed().as_secs_f64(),
+        out_manifest_path.display()
+    );
+    Ok(())
+}
+
+/// 按资产语义分类计算 `--rebuild-mesh3d-lods` 的离散植被 LOD 比例与叶片面积补偿配置：
+/// - `GrassEdge` 等高频地面草边条：重面资产激进压低 LOD1/LOD2 上限，释放运行期 `Mesh3d` 面数预算；
+/// - 常规 `AlphaMask` 灌木/乔木植被：适度提高 LOD1/LOD2 保留比并启用叶片面积补偿，防止远近端成浮空碎叶；
+/// - 玻璃/非植被摆件：保持原比例并关闭叶片补偿。
+fn resolve_rebuild_lod_profile(
+    base_ratios: &[f32],
+    lod0_tris: usize,
+    is_grass_edge: bool,
+    is_foliage_mask: bool,
+) -> (Vec<f32>, Mesh3dLodBuildOptions) {
+    let mut ratios = base_ratios.to_vec();
+    if is_grass_edge {
+        let opts = Mesh3dLodBuildOptions {
+            leaf_area_compensation: true,
+            max_leaf_scale: 1.25,
+        };
+        if lod0_tris > 12_000 {
+            if ratios.len() >= 3 {
+                let l2_cap = (10_000.0 / lod0_tris as f32).clamp(0.015, 0.05);
+                let l1_cap = (24_000.0 / lod0_tris as f32).clamp(l2_cap, 0.12);
+                ratios[1] = ratios[1].min(l1_cap);
+                ratios[2] = ratios[2].min(l2_cap);
+            } else if ratios.len() == 2 {
+                let l1_cap = (18_000.0 / lod0_tris as f32).clamp(0.02, 0.12);
+                ratios[1] = ratios[1].min(l1_cap);
+            }
+        }
+        return (ratios, opts);
+    }
+    if is_foliage_mask {
+        let opts = Mesh3dLodBuildOptions {
+            leaf_area_compensation: true,
+            max_leaf_scale: 1.75,
+        };
+        if lod0_tris >= 2_000 {
+            if ratios.len() >= 3 && ratios[1] <= 0.45 && ratios[2] <= 0.20 {
+                ratios[1] = 0.55;
+                ratios[2] = 0.28;
+            } else if ratios.len() == 2 && ratios[1] <= 0.45 {
+                ratios[1] = 0.55;
+            }
+        }
+        return (ratios, opts);
+    }
+    (
+        ratios,
+        Mesh3dLodBuildOptions {
+            leaf_area_compensation: false,
+            max_leaf_scale: 1.0,
+        },
+    )
+}
+
+/// `--rebuild-mesh3d-lods -i <existing.meshlet_scene.json> -o <out_dir>` 零 glTF 遍历快车道：
+/// 从现有 `.mesh3d_lod` 提取 LOD0 并按改进的离散叶片抽稀与面积补偿算法并行重建 LOD1/LOD2 写回磁盘。
+pub fn rebuild_mesh3d_lods_from_manifest(
+    manifest_path: &Path,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    let t_start = Instant::now();
+    println!(
+        "\n[Mesh3d-LOD-Rebuild] 读取现有清单（跳过 glTF 遍历）: {}",
+        manifest_path.display()
+    );
+    let raw_bytes = std::fs::read(manifest_path)?;
+    let manifest: MeshletSceneManifest = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("解析清单 JSON 失败: {e}"))?;
+
+    let mat_by_id: HashMap<u32, &SceneMaterial> =
+        manifest.materials.iter().map(|m| (m.id, m)).collect();
+    let mut meta_map: HashMap<String, (bool, bool)> = HashMap::new();
+    const FOLIAGE_KEYWORDS: [&str; 15] = [
+        "leaf", "leaves", "bush", "tree", "foliage", "hedge", "plant", "flower", "fern", "vine",
+        "ivy", "howea", "dypsis", "dryopteris", "shrub",
+    ];
+    for inst in &manifest.mesh3d_instances {
+        let rel = inst.mesh.replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        let mat = mat_by_id.get(&inst.material_id).copied();
+        let inst_lower = inst.name.to_ascii_lowercase();
+        let mat_lower = mat.map(|m| m.name.to_ascii_lowercase()).unwrap_or_default();
+        let is_grass_edge = inst_lower.contains("grassedge")
+            || inst_lower.contains("grass_edge")
+            || mat_lower.contains("grassedge")
+            || mat_lower.contains("grass_edge");
+        let is_foliage_mask = mat.is_some_and(|m| m.alpha_mode.eq_ignore_ascii_case("Mask"))
+            || FOLIAGE_KEYWORDS
+                .iter()
+                .any(|kw| inst_lower.contains(kw) || mat_lower.contains(kw));
+        let entry = meta_map.entry(rel).or_insert((false, false));
+        entry.0 |= is_grass_edge;
+        entry.1 |= is_foliage_mask;
+    }
+    let mut work_list: Vec<(String, bool, bool)> = meta_map
+        .into_iter()
+        .map(|(rel, (g, f))| (rel, g, f))
+        .collect();
+    work_list.sort_by(|a, b| a.0.cmp(&b.0));
+    let total = work_list.len();
+    println!(
+        "[Mesh3d-LOD-Rebuild] 共 {} 个唯一 .mesh3d_lod 资产，按 32 个/波并行重建多级 LOD...",
+        total
+    );
+    let _ = std::io::stdout().flush();
+
+    let pool = AsyncComputeTaskPool::get();
+    let mut rebuilt_count = 0usize;
+    let mut grass_edge_count = 0usize;
+    let mut foliage_boost_count = 0usize;
+    let mut done_count = 0usize;
+    let mut total_old_lod0 = 0u64;
+    let mut total_old_finest_coarse = 0u64;
+    let mut total_new_finest_coarse = 0u64;
+    let mut reductions: Vec<(usize, String, Vec<usize>, Vec<usize>)> = Vec::new();
+
+    for wave in work_list.chunks(32) {
+        let wave_res: Vec<Result<(String, Vec<usize>, Vec<usize>, bool, bool, bool), String>> = wave
+            .par_chunk_map(pool, 1, |_, chunk| {
+                chunk
+                    .iter()
+                    .map(|(rel_mesh, is_grass_edge, is_foliage_mask)| {
+                        let abs_path = out_dir.join(rel_mesh);
+                        if !abs_path.is_file() {
+                            return Ok((rel_mesh.clone(), Vec::new(), Vec::new(), false, false, false));
+                        }
+                        let asset = load_mesh3d_lod_asset(&abs_path)?;
+                        let old_tris: Vec<usize> =
+                            asset.lod_indices.iter().map(|v| v.len() / 3).collect();
+                        if asset.lod_indices.len() <= 1 || asset.lod_indices[0].len() < 3 {
+                            return Ok((
+                                rel_mesh.clone(),
+                                old_tris.clone(),
+                                old_tris,
+                                false,
+                                false,
+                                false,
+                            ));
+                        }
+                        let base_ratios =
+                            infer_lod_ratios_from_filename(&abs_path, asset.lod_indices.len());
+                        let asset = compact_mesh3d_to_lod0(asset);
+                        let lod0_tris = asset.lod_indices[0].len() / 3;
+                        let (ratios, build_opts) = resolve_rebuild_lod_profile(
+                            &base_ratios,
+                            lod0_tris,
+                            *is_grass_edge,
+                            *is_foliage_mask,
+                        );
+                        let mut rebuilt = build_mesh3d_lod_asset_with_options(
+                            asset.positions,
+                            asset.normals,
+                            asset.uvs,
+                            asset.colors,
+                            &asset.lod_indices[0],
+                            &ratios,
+                            build_opts,
+                        )?;
+                        rebuilt.skip_tangents = asset.skip_tangents;
+                        let new_tris: Vec<usize> =
+                            rebuilt.lod_indices.iter().map(|v| v.len() / 3).collect();
+                        save_mesh3d_lod_asset(&rebuilt, &abs_path)
+                            .map_err(|e| format!("写入 {} 失败: {e}", abs_path.display()))?;
+                        Ok((
+                            rel_mesh.clone(),
+                            old_tris,
+                            new_tris,
+                            true,
+                            *is_grass_edge,
+                            !is_grass_edge && *is_foliage_mask,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+
+        for item in wave_res {
+            let (rel, old_t, new_t, did_rebuild, did_grass, did_foliage) =
+                item.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            done_count += 1;
+            if did_rebuild {
+                rebuilt_count += 1;
+                if did_grass {
+                    grass_edge_count += 1;
+                } else if did_foliage {
+                    foliage_boost_count += 1;
+                }
+                let old_l0 = old_t.first().copied().unwrap_or(0);
+                let old_last = old_t.last().copied().unwrap_or(old_l0);
+                let new_last = new_t.last().copied().unwrap_or(old_l0);
+                total_old_lod0 += old_l0 as u64;
+                total_old_finest_coarse += old_last as u64;
+                total_new_finest_coarse += new_last as u64;
+                let saved = old_last.saturating_sub(new_last);
+                if saved > 0 {
+                    reductions.push((saved, rel, old_t, new_t));
+                }
+            }
+        }
+        println!(
+            "  [Mesh3d-LOD-Rebuild] 进度: {}/{} ({:.0}%, 已重建 {}, 耗时 {:.1}s)",
+            done_count,
+            total,
+            (done_count as f64) * 100.0 / (total.max(1) as f64),
+            rebuilt_count,
+            t_start.elapsed().as_secs_f64()
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    reductions.sort_by(|a, b| b.0.cmp(&a.0));
+    println!(
+        "\n=======================================================\n[Mesh3d-LOD-Rebuild] 完成！重建 {} 个多级 .mesh3d_lod（总耗时 {:.1}s）\n  草边条降面: {} | 植被补偿提密: {} | 汇总最粗 LOD 面数: {} -> {} tris (LOD0 合计: {} tris)\n=======================================================",
+        rebuilt_count,
+        t_start.elapsed().as_secs_f64(),
+        grass_edge_count,
+        foliage_boost_count,
+        total_old_finest_coarse,
+        total_new_finest_coarse,
+        total_old_lod0
+    );
+    for (saved, rel, old_t, new_t) in reductions.into_iter().take(5) {
+        println!(
+            "  Top 减面 -{saved}: {rel} | {:?} -> {:?}",
+            old_t, new_t
+        );
+    }
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+fn avg_rgba_linear_rgb(img: &image::RgbaImage) -> [f32; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut cnt = 0usize;
+    for p in img.pixels() {
+        for c in 0..3 {
+            let s = p.0[c] as f32 / 255.0;
+            let lin = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            sum[c] += lin as f64;
+        }
+        cnt += 1;
+    }
+    if cnt == 0 {
+        [1.0, 1.0, 1.0]
+    } else {
+        [
+            (sum[0] / cnt as f64) as f32,
+            (sum[1] / cnt as f64) as f32,
+            (sum[2] / cnt as f64) as f32,
+        ]
+    }
+}
+
+fn build_alpha_mask_from_rgba(
+    img: &image::RgbaImage,
+    wrap_u: u8,
+    wrap_v: u8,
+) -> VlmAlphaMask {
+    let (w, h) = img.dimensions();
+    let pixels = img.pixels().map(|p| p.0[3]).collect();
+    VlmAlphaMask {
+        width: w,
+        height: h,
+        wrap_u,
+        wrap_v,
+        pixels,
+    }
+}
+
+fn wrap_str_to_vlm_code(mode: &str) -> u8 {
+    match mode {
+        "ClampToEdge" => 1,
+        "MirroredRepeat" => 2,
+        _ => 0,
+    }
+}
+
+/// `--vlm-only -i <existing.meshlet_scene.json> -o <out_dir>` 零 glTF 遍历快车道：
+/// 直接从已落盘 `.meshlet_mesh` + `.mesh3d_lod` 与磁盘贴图流式解包静态阴影投射体，完全跳过 glTF 解压与预简化！
+pub fn bake_vlm_from_manifest(
+    manifest_path: &Path,
+    options: &SceneExportOptions<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    let t_start = Instant::now();
+    println!(
+        "\n[VLM-From-Manifest] 读取现有清单（跳过 glTF 节点遍历与预简化）: {}",
+        manifest_path.display()
+    );
+    let raw_bytes = std::fs::read(manifest_path)?;
+    let mut manifest: MeshletSceneManifest = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("解析清单 JSON 失败: {e}"))?;
+
+    apply_cli_sun_override(&mut manifest.lights, options);
+    let world_hdri = if let Some(hdri_path) = options.hdri_override {
+        Some(bundle_hdri_cfg(
+            SceneWorldHdri {
+                image: hdri_path.to_string_lossy().into_owned(),
+                strength: options.hdri_strength,
+                yaw_degrees: options.hdri_yaw,
+                projection: "equirectangular".to_string(),
+            },
+            manifest_path.parent(),
+            options.out_dir,
+            options.resume,
+        ))
+    } else {
+        manifest.world_hdri.clone()
+    };
+
+    // 1. 预解码 BaseColor 贴图用于材质色溢均值 & 植被 AlphaMask 阴影遮罩
+    let mut albedo_paths: Vec<String> = Vec::new();
+    let mut mask_tex_paths: Vec<String> = Vec::new();
+    for mat in &manifest.materials {
+        if let Some(ref rel) = mat.base_color_texture
+            && !rel.trim().is_empty()
+        {
+            let norm = rel.replace('\\', "/");
+            if options.vlm.alpha_mask_shadows
+                && (mat.alpha_mode == "Mask" || mat.alpha_mode == "Blend")
+            {
+                mask_tex_paths.push(norm.clone());
+            }
+            albedo_paths.push(norm);
+        }
+    }
+    let mask_imgs = decode_textures_rgba(
+        options.out_dir,
+        &mask_tex_paths,
+        options.vlm.alpha_mask_max_size,
+    );
+    let remaining_albedo: Vec<String> = albedo_paths
+        .into_iter()
+        .filter(|p| !mask_imgs.contains_key(p))
+        .collect();
+    let albedo_thumbs = decode_textures_rgba(options.out_dir, &remaining_albedo, 64);
+
+    let vlm_materials: Vec<VlmMaterialInfo> = manifest
+        .materials
+        .iter()
+        .map(|mat| {
+            let avg = mat.base_color_texture.as_deref().and_then(|rel| {
+                let k = rel.replace('\\', "/");
+                mask_imgs
+                    .get(&k)
+                    .or_else(|| albedo_thumbs.get(&k))
+                    .map(avg_rgba_linear_rgb)
+            });
+            VlmMaterialInfo::from_scene_material(mat, avg)
+        })
+        .collect();
+    drop(albedo_thumbs);
+
+    let mut alpha_masks: Vec<VlmAlphaMask> = Vec::new();
+    let mut mat_alpha_mask_ids: Vec<Option<u32>> = vec![None; manifest.materials.len()];
+    if options.vlm.alpha_mask_shadows {
+        let mut mask_cache: HashMap<(String, u8, u8), u32> = HashMap::new();
+        for (mi, mat) in manifest.materials.iter().enumerate() {
+            if mat.alpha_mode != "Mask" && mat.alpha_mode != "Blend" {
+                continue;
+            }
+            if let Some(ref rel) = mat.base_color_texture {
+                let k = rel.replace('\\', "/");
+                if let Some(img) = mask_imgs.get(&k) {
+                    let wu = wrap_str_to_vlm_code(&mat.wrap_mode[0]);
+                    let wv = wrap_str_to_vlm_code(&mat.wrap_mode[1]);
+                    let id = *mask_cache.entry((k, wu, wv)).or_insert_with(|| {
+                        let new_id = alpha_masks.len() as u32;
+                        alpha_masks.push(build_alpha_mask_from_rgba(img, wu, wv));
+                        new_id
+                    });
+                    mat_alpha_mask_ids[mi] = Some(id);
+                }
+            }
+        }
+    }
+    drop(mask_imgs);
+
+    // 2. 并行解包所有参与 VLM 的唯一静态 `.meshlet_mesh`（丢弃 UVs 节省内存）与 shadow `.mesh3d_lod`
+    let mut unique_meshlets: HashSet<String> = HashSet::new();
+    let mut selected_meshlets: Vec<(&SceneMeshletInstance, String)> = Vec::new();
+    for inst in &manifest.meshlet_instances {
+        if inst.dynamic {
+            continue;
+        }
+        let rel = inst.mesh.replace('\\', "/");
+        if inst.name.contains("_novlm") || rel.contains("_novlm") {
+            continue;
+        }
+        let mat_name = manifest
+            .materials
+            .get(inst.material_id as usize)
+            .map(|m| m.name.as_str())
+            .unwrap_or("");
+        if is_hlod_ignored_placeholder(&inst.name, &rel, mat_name) {
+            continue;
+        }
+        if !options.out_dir.join(&rel).is_file() {
+            continue;
+        }
+        unique_meshlets.insert(rel.clone());
+        selected_meshlets.push((inst, rel));
+    }
+
+    let mut unique_m3d_needs_uv: HashMap<String, bool> = HashMap::new();
+    let mut selected_m3ds: Vec<(&SceneMesh3dInstance, String, u32, f32, f32)> = Vec::new();
+    for inst in &manifest.mesh3d_instances {
+        if inst.tag.contains("DYN") || !inst.cast_shadows {
+            continue;
+        }
+        let rel = inst.mesh.replace('\\', "/");
+        if !options.out_dir.join(&rel).is_file() {
+            continue;
+        }
+        let Some(mat) = manifest.materials.get(inst.material_id as usize) else {
+            continue;
+        };
+        let is_trans = inst.tag == "MESH3D_TRANS" || mat.alpha_mode == "Blend";
+        let base_alpha = mat.base_color[3].clamp(0.0, 1.0);
+        let raw_cutoff = if mat.alpha_mode == "Mask" {
+            mat.alpha_cutoff.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pass_prob = if is_trans {
+            (1.0 - base_alpha * 0.72).clamp(0.18, 0.88)
+        } else {
+            0.0
+        };
+        if !is_trans && (base_alpha <= 1e-4 || raw_cutoff > base_alpha) {
+            continue;
+        }
+        let mask_id = mat_alpha_mask_ids
+            .get(inst.material_id as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(u32::MAX);
+        let eff_cutoff = if is_trans {
+            0.5
+        } else {
+            (raw_cutoff / base_alpha).clamp(0.0, 1.001)
+        };
+        let entry = unique_m3d_needs_uv.entry(rel.clone()).or_insert(false);
+        *entry |= mask_id != u32::MAX;
+        selected_m3ds.push((inst, rel, mask_id, eff_cutoff, pass_prob));
+    }
+
+    let pool = AsyncComputeTaskPool::get();
+    let meshlet_list: Vec<String> = unique_meshlets.into_iter().collect();
+    println!(
+        "  [VLM-From-Manifest] 正在并行解包 {} 个唯一 Meshlet 与 {} 个唯一 Mesh3d LOD0 资产...",
+        meshlet_list.len(),
+        unique_m3d_needs_uv.len()
+    );
+    let _ = std::io::stdout().flush();
+
+    let unpacked_meshlets: HashMap<String, Arc<VlmUniqueGeometry>> = meshlet_list
+        .par_chunk_map(pool, 16, |_, chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            for rel in chunk {
+                let abs = options.out_dir.join(rel);
+                if let Ok(file) = std::fs::File::open(&abs) {
+                    let mut reader = BufReader::new(file);
+                    if let Ok(ml) = MeshletMesh::load_from_reader(&mut reader) {
+                        let (positions, normals, _, indices) = ml.extract_lod0_geometry();
+                        if !indices.is_empty() {
+                            out.push((
+                                rel.clone(),
+                                Arc::new(VlmUniqueGeometry {
+                                    positions,
+                                    normals,
+                                    uvs: None,
+                                    indices,
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let m3d_list: Vec<(String, bool)> = unique_m3d_needs_uv.into_iter().collect();
+    let unpacked_m3ds: HashMap<String, Arc<VlmUniqueGeometry>> = m3d_list
+        .par_chunk_map(pool, 16, |_, chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            for (rel, need_uv) in chunk {
+                let abs = options.out_dir.join(rel);
+                if let Ok((positions, normals, uvs, indices)) = load_mesh3d_lod0_geometry(&abs)
+                    && !indices.is_empty()
+                {
+                    out.push((
+                        rel.clone(),
+                        Arc::new(VlmUniqueGeometry {
+                            positions,
+                            normals,
+                            uvs: need_uv.then_some(uvs),
+                            indices,
+                        }),
+                    ));
+                }
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let mut placements = Vec::with_capacity(selected_meshlets.len() + selected_m3ds.len());
+    for (inst, rel) in selected_meshlets {
+        let Some(geom) = unpacked_meshlets.get(&rel) else {
+            continue;
+        };
+        let tf = Mat4::from_scale_rotation_translation(
+            Vec3::from_array(inst.scale),
+            Quat::from_array(inst.rotation),
+            Vec3::from_array(inst.translation),
+        );
+        let (wmin, wmax) = transform_local_aabb(inst.aabb_min, inst.aabb_max, &tf);
+        let mat_info = vlm_materials.get(inst.material_id as usize).copied().unwrap_or(
+            VlmMaterialInfo {
+                diffuse_albedo: [0.5, 0.5, 0.5],
+                emissive: [0.0, 0.0, 0.0],
+                double_sided: false,
+            },
+        );
+        placements.push(VlmPlacement {
+            geom: Arc::clone(geom),
+            world: Some(tf),
+            aabb_min: wmin,
+            aabb_max: wmax,
+            mat_info,
+            uv_tf: None,
+            alpha_mask_id: u32::MAX,
+            alpha_cutoff: 0.5,
+            occluder_only: inst.name.contains("_occ") || rel.contains("_occ"),
+            transmission_pass_prob: 0.0,
+        });
+    }
+    drop(unpacked_meshlets);
+
+    for (inst, rel, mask_id, eff_cutoff, pass_prob) in selected_m3ds {
+        let Some(geom) = unpacked_m3ds.get(&rel) else {
+            continue;
+        };
+        let tf = Mat4::from_scale_rotation_translation(
+            Vec3::from_array(inst.scale),
+            Quat::from_array(inst.rotation),
+            Vec3::from_array(inst.translation),
+        );
+        let (wmin, wmax) = transform_local_aabb(inst.aabb_min, inst.aabb_max, &tf);
+        let mat_opt = manifest.materials.get(inst.material_id as usize);
+        let uv_tf = mat_opt.and_then(|m| m.uv_transform);
+        let mat_info = vlm_materials.get(inst.material_id as usize).copied().unwrap_or(
+            VlmMaterialInfo {
+                diffuse_albedo: [0.5, 0.5, 0.5],
+                emissive: [0.0, 0.0, 0.0],
+                double_sided: true,
+            },
+        );
+        placements.push(VlmPlacement {
+            geom: Arc::clone(geom),
+            world: Some(tf),
+            aabb_min: wmin,
+            aabb_max: wmax,
+            mat_info,
+            uv_tf,
+            alpha_mask_id: mask_id,
+            alpha_cutoff: eff_cutoff,
+            occluder_only: true,
+            transmission_pass_prob: pass_prob,
+        });
+    }
+    drop(unpacked_m3ds);
+
+    println!(
+        "  [VLM-From-Manifest] 解包完成: {} 个摆放实例 (含 {} 个 AlphaMask)，进入 VLM 烘焙 (耗时 {:.1}s)...",
+        placements.len(),
+        alpha_masks.len(),
+        t_start.elapsed().as_secs_f64()
+    );
+    let _ = std::io::stdout().flush();
+
+    let lighting_out = bake_vlm_and_probes_for_scene(
+        &mut placements,
+        &alpha_masks,
+        &manifest.lights,
+        world_hdri.as_ref(),
+        options,
+    );
+    drop(placements);
+    drop(alpha_masks);
+
+    manifest.version = manifest.version.max(3);
+    manifest.world_hdri = world_hdri;
+    manifest.vlm_file = lighting_out.vlm_file;
+    manifest.irradiance_file = lighting_out.irradiance_file;
+    manifest.irradiance_bounds_min = lighting_out.irradiance_bounds_min;
+    manifest.irradiance_bounds_max = lighting_out.irradiance_bounds_max;
+    manifest.irradiance_resolution = lighting_out.irradiance_resolution;
+    if !lighting_out.lighting_zones.is_empty() {
+        manifest.lighting_zones = lighting_out.lighting_zones;
+    }
+
+    let out_manifest_path = options.out_dir.join(
+        manifest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("scene.meshlet_scene.json"),
+    );
+    std::fs::write(&out_manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    println!(
+        "\n=======================================================\n[VLM-From-Manifest] 完成！（总耗时 {:.1}s）\n  更新清单: {}\n  多 Zone 分区数: {}\n=======================================================",
+        t_start.elapsed().as_secs_f64(),
+        out_manifest_path.display(),
+        manifest.lighting_zones.len()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod light_blocker_tests {
     use super::is_hidden_light_blocker;
@@ -4325,6 +6754,184 @@ mod proxy_profile_tests {
         let got = si.len() / 3;
         assert!(did && got < orig / 4, "proxy should shrink a lot: {orig} -> {got}");
         assert!(got <= target * 3, "proxy tris {got} should be near target {target}");
+    }
+
+    #[test]
+    fn proxy_profile_preserves_uv_islands_without_cross_seam_stretching() {
+        // 构造共享 3D 接缝 x=0.5 的左右两个不同 UV 岛网格（左岛 U∈[0,0.4], 右岛 U∈[2.0,2.8]，合计 6400 面），
+        // 验证 Proxy 简化后总面数显著下降且绝不出现跨 UV 岛拉丝三角形。
+        let nx = 40usize;
+        let ny = 40usize;
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+
+        for strip in 0..2usize {
+            let base = pos.len() as u32;
+            let x0 = strip as f32 * 0.5;
+            for iy in 0..=ny {
+                let fy = iy as f32 / ny as f32;
+                for ix in 0..=nx {
+                    let fx = ix as f32 / nx as f32;
+                    let x = x0 + fx * 0.5;
+                    let y = fy;
+                    let z = 0.03 * (x * 12.0).sin() * (y * 12.0).cos();
+                    pos.push([x, y, z]);
+                    norm.push([0.0, 0.0, 1.0]);
+                    let u = if strip == 0 {
+                        fx * 0.4
+                    } else {
+                        2.0 + fx * 0.8
+                    };
+                    uv.push([u, fy]);
+                }
+            }
+            let stride = (nx + 1) as u32;
+            for iy in 0..ny as u32 {
+                for ix in 0..nx as u32 {
+                    let a = base + iy * stride + ix;
+                    let b = a + 1;
+                    let c = a + stride;
+                    let d = c + 1;
+                    idx.extend_from_slice(&[a, b, c, b, d, c]);
+                }
+            }
+        }
+
+        let (_sp, _sn, su, si, did) =
+            presimplify_geometry(pos, Some(norm), uv, idx, 400, false, SimplifyProfile::Proxy);
+        let got_tris = si.len() / 3;
+        assert!(did && got_tris < 1200, "got_tris={got_tris}");
+        for tri in si.chunks_exact(3) {
+            let us = [
+                su[tri[0] as usize][0],
+                su[tri[1] as usize][0],
+                su[tri[2] as usize][0],
+            ];
+            let has_left = us.iter().any(|&u| u < 0.6);
+            let has_right = us.iter().any(|&u| u > 1.8);
+            assert!(
+                !(has_left && has_right),
+                "detected cross-UV-seam stretching triangle: {:?}",
+                us
+            );
+        }
+    }
+
+    #[test]
+    fn is_true_foliage_candidate_rejects_placeholder_and_architecture() {
+        assert!(!super::is_true_foliage_candidate(
+            "SM_Courtyard_2thFloor_A1_1",
+            "SM_Courtyard_2thFloor_A1_1",
+            "Placeholder_a0593caaf096b1bd"
+        ));
+        assert!(!super::is_true_foliage_candidate(
+            "SM_ThroneRoom_MainGate_TreeOrnament_A1_1",
+            "mesh_door_ornament",
+            "MI_Gold"
+        ));
+        assert!(!super::is_true_foliage_candidate(
+            "Awning_01",
+            "mesh_254_prim_0",
+            "M_Tarp_Awning_A1"
+        ));
+        assert!(super::is_true_foliage_candidate(
+            "SM_Bush_A03",
+            "SM_Bush_A03",
+            "MI_Foliage_Bush"
+        ));
+        assert!(super::is_true_foliage_candidate(
+            "SM_LeafPile",
+            "SM_LeafPile",
+            "MI_LeafPile"
+        ));
+        assert!(super::is_true_foliage_candidate(
+            "Mesh_001",
+            "IvyWall",
+            "MI_Ivy_Leaves"
+        ));
+    }
+
+    #[test]
+    fn adaptive_proxy_tris_scales_up_large_batches_and_down_small_props() {
+        let small = super::compute_adaptive_proxy_tris(5000, 12_000, 1.8, false);
+        assert_eq!(small, 2500);
+        let large_batch = super::compute_adaptive_proxy_tris(5000, 120_000, 18.0, true);
+        assert!(
+            (6_500..=9_000).contains(&large_batch),
+            "large architectural batch should receive 6.5k..9k tight proxy budget, got {large_batch}"
+        );
+    }
+
+    #[test]
+    fn adaptive_proxy_tris_for_kind_protects_foliage_and_dense_ornate_arches() {
+        let canopy = super::compute_adaptive_proxy_tris_for_kind(5000, 60_000, 5.0, false, true);
+        assert_eq!(canopy, 7_500);
+
+        let ornate_arch =
+            super::compute_adaptive_proxy_tris_for_kind(5000, 90_000, 3.2, false, false);
+        assert_eq!(ornate_arch, 10_800);
+
+        let huge_pillar =
+            super::compute_adaptive_proxy_tris_for_kind(5000, 150_000, 5.0, false, false);
+        assert_eq!(huge_pillar, 11_000);
+
+        let low_poly_prop =
+            super::compute_adaptive_proxy_tris_for_kind(5000, 12_000, 1.8, false, false);
+        assert_eq!(low_poly_prop, 2_500);
+    }
+
+    #[test]
+    fn proxy_hard_cap_prunes_micro_islands_without_destroying_main_shell() {
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+
+        // 1 个 10m x 10m 完整大墙面 (2 tris, 面积 = 100 m^2)
+        pos.extend_from_slice(&[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ]);
+        norm.extend_from_slice(&[[0.0, 0.0, 1.0]; 4]);
+        uv.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        idx.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+
+        // 6000 个 2cm x 2cm 独立装饰微片 (12,000 tris, 总面积仅 2.4 m^2)
+        for i in 0..6000u32 {
+            let ox = (i % 100) as f32 * 0.09 + 0.1;
+            let oy = (i / 100) as f32 * 0.15 + 0.1;
+            let base = pos.len() as u32;
+            pos.extend_from_slice(&[
+                [ox, oy, 0.05],
+                [ox + 0.02, oy, 0.05],
+                [ox + 0.02, oy + 0.02, 0.05],
+                [ox, oy + 0.02, 0.05],
+            ]);
+            norm.extend_from_slice(&[[0.0, 0.0, 1.0]; 4]);
+            uv.extend_from_slice(&[[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1]]);
+            idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+
+        let (sp, _, _, si, did) =
+            presimplify_geometry(pos, Some(norm), uv, idx, 1_500, false, SimplifyProfile::Proxy);
+        let out_tris = si.len() / 3;
+        assert!(did && out_tris <= 4_000, "expected micro-islands pruned <= 4000 tris, got {out_tris}");
+
+        let mut kept_area = 0.0f32;
+        for tri in si.chunks_exact(3) {
+            let p0 = super::Vec3::from_array(sp[tri[0] as usize]);
+            let p1 = super::Vec3::from_array(sp[tri[1] as usize]);
+            let p2 = super::Vec3::from_array(sp[tri[2] as usize]);
+            kept_area += 0.5 * (p1 - p0).cross(p2 - p0).length();
+        }
+        assert!(
+            kept_area >= 99.0,
+            "100 m^2 main architectural shell must stay intact, kept_area={kept_area:.2}"
+        );
     }
 
     #[test]
@@ -4446,5 +7053,220 @@ mod proxy_profile_tests {
         let mut p2 = vec![make_placement()];
         super::apply_proxy_decimation_sloppy(&mut p2, 350, "test_z2", &mut cache);
         assert_eq!(p2[0].geom.indices.len() / 3, out_tris);
+    }
+
+    #[test]
+    fn stream_tier_normalize_and_manifest_serde_roundtrip() {
+        assert_eq!(super::normalize_stream_tier("Auto"), None);
+        assert_eq!(super::normalize_stream_tier(""), None);
+        assert_eq!(
+            super::normalize_stream_tier("landmark").as_deref(),
+            Some("Landmark")
+        );
+        assert_eq!(
+            super::normalize_stream_tier("arch").as_deref(),
+            Some("Architecture")
+        );
+        assert_eq!(
+            super::normalize_stream_tier("foliage").as_deref(),
+            Some("Foliage")
+        );
+
+        let inst_plain = super::SceneMeshletInstance {
+            name: "wall".into(),
+            chunk: "main".into(),
+            mesh: "meshes/wall.meshlet_mesh".into(),
+            proxy_mesh: None,
+            material_id: 0,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            aabb_min: [-1.0; 3],
+            aabb_max: [1.0; 3],
+            dynamic: false,
+            cast_shadows: true,
+            stream_tier: None,
+            cull_dist: None,
+            hlod_group: None,
+        };
+        let s_plain = serde_json::to_string(&inst_plain).unwrap();
+        assert!(!s_plain.contains("stream_tier"));
+        assert!(!s_plain.contains("cull_dist"));
+
+        let mut inst_tagged = inst_plain;
+        inst_tagged.stream_tier = Some("Landmark".into());
+        inst_tagged.cull_dist = Some(180.0);
+        let s_tagged = serde_json::to_string(&inst_tagged).unwrap();
+        assert!(s_tagged.contains("\"stream_tier\":\"Landmark\""));
+        assert!(s_tagged.contains("\"cull_dist\":180.0"));
+    }
+
+    #[test]
+    fn parallel_static_merge_preserves_batch_geometry_and_counts() {
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+        // 20x20 细分平面（800 正常面）+ 2 个退化零面积三角形
+        let nx = 20usize;
+        for iy in 0..=nx {
+            for ix in 0..=nx {
+                pos.push([ix as f32 * 0.25, 0.0, iy as f32 * 0.25]);
+                nrm.push([0.0, 1.0, 0.0]);
+                uv.push([ix as f32 * 0.1, iy as f32 * 0.1]);
+            }
+        }
+        let stride = (nx + 1) as u32;
+        for iy in 0..nx as u32 {
+            for ix in 0..nx as u32 {
+                let a = iy * stride + ix;
+                let b = a + 1;
+                let c = a + stride;
+                let d = c + 1;
+                idx.extend_from_slice(&[a, b, c, b, d, c]);
+            }
+        }
+        idx.extend_from_slice(&[0, 0, 1, 2, 2, 3]);
+
+        let mut job = super::PendingStaticMergeJob {
+            node_name: "StaticFloor".into(),
+            positions: pos,
+            normals: Some(nrm),
+            uvs: uv,
+            indices: idx,
+            active_worlds: vec![bevy_math::Mat4::IDENTITY],
+            is_foliage: false,
+            can_use_fast_sloppy: false,
+            rule_ratio: Some(0.35),
+            effective_max_prim: Some(320),
+            simplify_profile: super::SimplifyProfile::Standard,
+            chunk_tag: "main".into(),
+            stream_tier: Some("Architecture".into()),
+            mat_id: 0,
+            cast_shadows: true,
+            batch_vlm_mode: super::StaticBatchVlmMode::Normal,
+            cull_dist: None,
+            hlod_group: None,
+            hlod_dist: None,
+            hlod_tris: None,
+            hlod_exclude: false,
+        };
+        let res = super::process_static_merge_job(&mut job);
+
+        assert_eq!(res.removed_deg, 2);
+        assert!(res.did_simplify);
+        let out_tris = res.indices.len() / 3;
+        assert!(out_tris > 0 && out_tris <= 320, "got out_tris={out_tris}");
+        assert!((res.local_center.x - 2.5).abs() < 0.05);
+        assert!((res.local_center.z - 2.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn proxy_never_deletes_modular_arch_blocks_into_swiss_cheese() {
+        // 构造 2,500 块独立的 0.5m x 0.5m 模块化拱顶石板 (5,000 tris, 总面积 625 m^2；单块 0.25 m^2 占比 0.04% < 0.05%)
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+        for iy in 0..50u32 {
+            for ix in 0..50u32 {
+                let x0 = ix as f32 * 0.55;
+                let z0 = iy as f32 * 0.55;
+                let base = pos.len() as u32;
+                pos.extend_from_slice(&[
+                    [x0, 0.0, z0],
+                    [x0 + 0.5, 0.0, z0],
+                    [x0 + 0.5, 0.0, z0 + 0.5],
+                    [x0, 0.0, z0 + 0.5],
+                ]);
+                norm.extend_from_slice(&[[0.0, 1.0, 0.0]; 4]);
+                uv.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+                idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        // 1. 直接验证 prune_proxy_micro_components 严守面积阈值与保留下限，绝不触发 < 0.05% 旁路批量删块
+        let pruned_idx = super::prune_proxy_micro_components(&pos, &idx, 1_500, 0.85);
+        assert_eq!(
+            pruned_idx.len(),
+            idx.len(),
+            "0.25 m^2 modular ceiling tiles must not be pruned into swiss cheese"
+        );
+
+        // 2. 构造 2,500 块 0.8m x 0.25m x 0.8m 3D 拱顶藻井盒体，走完整 SimplifyProfile::Proxy 流程验证面积保底
+        let mut pos3 = Vec::new();
+        let mut norm3 = Vec::new();
+        let mut uv3 = Vec::new();
+        let mut idx3 = Vec::new();
+        for iy in 0..50u32 {
+            for ix in 0..50u32 {
+                let x0 = ix as f32 * 0.85;
+                let z0 = iy as f32 * 0.85;
+                let b = pos3.len() as u32;
+                pos3.extend_from_slice(&[
+                    [x0, 0.0, z0],
+                    [x0 + 0.8, 0.0, z0],
+                    [x0 + 0.8, 0.25, z0],
+                    [x0, 0.25, z0],
+                    [x0, 0.0, z0 + 0.8],
+                    [x0 + 0.8, 0.0, z0 + 0.8],
+                    [x0 + 0.8, 0.25, z0 + 0.8],
+                    [x0, 0.25, z0 + 0.8],
+                ]);
+                for _ in 0..8 {
+                    norm3.push([0.0, 1.0, 0.0]);
+                    uv3.push([0.0, 0.0]);
+                }
+                idx3.extend_from_slice(&[
+                    b, b + 2, b + 1, b, b + 3, b + 2,
+                    b + 4, b + 5, b + 6, b + 4, b + 6, b + 7,
+                    b + 3, b + 7, b + 6, b + 3, b + 6, b + 2,
+                ]);
+            }
+        }
+        let orig_area3: f32 = idx3
+            .chunks_exact(3)
+            .map(|t| {
+                let p0 = super::Vec3::from_array(pos3[t[0] as usize]);
+                let p1 = super::Vec3::from_array(pos3[t[1] as usize]);
+                let p2 = super::Vec3::from_array(pos3[t[2] as usize]);
+                0.5 * (p1 - p0).cross(p2 - p0).length()
+            })
+            .sum();
+        let (sp, _, _, si, _) =
+            presimplify_geometry(pos3, Some(norm3), uv3, idx3, 5_000, false, SimplifyProfile::Proxy);
+        let kept_area3: f32 = si
+            .chunks_exact(3)
+            .map(|t| {
+                let p0 = super::Vec3::from_array(sp[t[0] as usize]);
+                let p1 = super::Vec3::from_array(sp[t[1] as usize]);
+                let p2 = super::Vec3::from_array(sp[t[2] as usize]);
+                0.5 * (p1 - p0).cross(p2 - p0).length()
+            })
+            .sum();
+        assert!(
+            kept_area3 >= orig_area3 * 0.84,
+            "modular 3D arch coffers must retain >=84% surface area: orig={orig_area3:.1}, kept={kept_area3:.1}"
+        );
+    }
+
+    #[test]
+    fn resolve_rebuild_lod_profile_splits_grass_edge_and_foliage_bushes() {
+        let base = [1.0f32, 0.4, 0.15];
+        let (grass_r, grass_opts) = super::resolve_rebuild_lod_profile(&base, 424_333, true, true);
+        let est_l2 = (424_333.0 * grass_r[2]).round() as usize;
+        assert!(
+            (9_800..=10_200).contains(&est_l2),
+            "GrassEdge m3d_878_0 LOD2 target should be ~10k tris, got {est_l2}"
+        );
+        assert!(grass_opts.leaf_area_compensation);
+
+        let (bush_r, bush_opts) = super::resolve_rebuild_lod_profile(&base, 83_418, false, true);
+        assert_eq!(bush_r, vec![1.0, 0.55, 0.28]);
+        assert!(bush_opts.leaf_area_compensation);
+        assert!((bush_opts.max_leaf_scale - 1.75).abs() < 1e-4);
+
+        let (glass_r, glass_opts) = super::resolve_rebuild_lod_profile(&base, 1_000, false, false);
+        assert_eq!(glass_r, base);
+        assert!(!glass_opts.leaf_area_compensation);
     }
 }

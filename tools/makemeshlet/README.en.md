@@ -42,7 +42,7 @@ Print the built-in CLI help:
 
 ### 1.1 Optional GUI Frontend (`makemeshlet-gui`)
 
-If you prefer a desktop UI with drag-and-drop `.glb`/`.gltf` input, parameter presets, and live console/stage progress output without typing CLI commands, enable the `gui` feature to build both binaries:
+If you prefer a desktop UI with drag-and-drop `.glb`/`.gltf` input, parameter presets, and live console/stage progress output without typing CLI commands, enable the `gui` feature to build both binaries. The GUI parameter panel covers every CLI option shown by `--help` (cropping/filtering, presimplification, probes, HDRI/sun overrides, multi-zone baking, resume, etc.), and the bottom bar shows a copyable equivalent command line:
 
 ```powershell
 cargo build --release --package makemeshlet --features gui --bins

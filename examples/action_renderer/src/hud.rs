@@ -12,26 +12,29 @@ use std::collections::HashMap;
 
 use bevy::{
     camera::visibility::VisibilityRange,
+    camera_controller::free_camera::{FreeCamera, FreeCameraState},
     diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     ecs::system::SystemParam,
     light::{DirectionalLightShadowMap, IrradianceVolume},
     pbr::{
         experimental::meshlet::{MeshletLodSettings, MeshletMesh, MeshletMesh3d},
-        AoDebugView,
+        AoDebugView, VirtualLightmap,
     },
     prelude::*,
 };
 
 use crate::{
     irradiance::IrradianceConfig,
+    scalability::{BottleneckKind, ResolvedScalability, ScalabilityGovernor},
     scene_loader::{ChunkMaterialPool, MeshletSceneConfig},
     skybox::{SkyboxConfig, SkyboxStatus},
     streaming::{
-        CameraMotionState, DetailBudgetTracker, Mesh3dLodTris, MeshletBudgetTracker, SceneChunk,
+        CameraMotionState, DetailBudgetTracker, HlodMeshTag, HlodStatus, Mesh3dLodTris,
+        MeshletBudgetTracker, RoomOcclusionConfig, SceneChunk, StreamProgressStatus, StreamTier,
     },
-    vlm::VlmStatus,
-    apply_render_scale, AutoMeshletLod, DynamicRenderScale, RenderResolutionConfig,
-    ScaledRenderTarget,
+    vlm::{classify_vlm_quality_label, VlmStatus},
+    apply_render_scale, AutoMeshletLod, CameraSpeedConfig, DynamicRenderScale,
+    RenderResolutionConfig, ScaledRenderTarget,
 };
 
 #[derive(Component)]
@@ -39,6 +42,18 @@ struct HudRoot;
 
 #[derive(Component)]
 struct HudText;
+
+#[derive(Component)]
+struct HudBaseBarFill;
+
+#[derive(Component)]
+struct HudBaseBarLabel;
+
+#[derive(Component)]
+struct HudDetailBarFill;
+
+#[derive(Component)]
+struct HudDetailBarLabel;
 
 #[derive(Resource)]
 struct HudRefreshTimer(Timer);
@@ -73,6 +88,7 @@ impl Plugin for HudPlugin {
                     cycle_ao_debug_view,
                     toggle_auto_meshlet_lod,
                     toggle_dynamic_render_scale,
+                    toggle_camera_speed_preset,
                     adjust_meshlet_lod_error,
                     update_auto_meshlet_lod,
                     update_dynamic_render_scale,
@@ -129,6 +145,8 @@ fn spawn_hud(mut commands: Commands) {
                 top: Val::Px(8.0),
                 left: Val::Px(8.0),
                 max_width: Val::Percent(97.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
                 padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
                 ..default()
             },
@@ -142,7 +160,99 @@ fn spawn_hud(mut commands: Commands) {
                 TextFont::from_font_size(14.0),
                 TextColor(Color::srgb(0.92, 0.96, 1.0)),
             ));
+            parent
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Node {
+                            width: Val::Px(220.0),
+                            height: Val::Px(10.0),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.15, 0.19, 0.26, 0.95)),
+                    ))
+                    .with_children(|track| {
+                        track.spawn((
+                            HudBaseBarFill,
+                            Node {
+                                width: Val::Percent(0.0),
+                                height: Val::Percent(100.0),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.29, 0.87, 0.50)),
+                        ));
+                    });
+                    row.spawn((
+                        HudBaseBarLabel,
+                        Text::new("Base: --"),
+                        TextFont::from_font_size(12.0),
+                        TextColor(Color::srgb(0.84, 0.90, 0.96)),
+                    ));
+                });
+            parent
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Node {
+                            width: Val::Px(220.0),
+                            height: Val::Px(10.0),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.15, 0.19, 0.26, 0.95)),
+                    ))
+                    .with_children(|track| {
+                        track.spawn((
+                            HudDetailBarFill,
+                            Node {
+                                width: Val::Percent(0.0),
+                                height: Val::Percent(100.0),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.29, 0.87, 0.50)),
+                        ));
+                    });
+                    row.spawn((
+                        HudDetailBarLabel,
+                        Text::new("Detail: --"),
+                        TextFont::from_font_size(12.0),
+                        TextColor(Color::srgb(0.84, 0.90, 0.96)),
+                    ));
+                });
         });
+}
+
+fn toggle_camera_speed_preset(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut speed_cfg: ResMut<CameraSpeedConfig>,
+    mut cam_query: Query<(&mut FreeCamera, &mut FreeCameraState), With<Camera3d>>,
+) {
+    if !keys.just_pressed(KeyCode::KeyC) {
+        return;
+    }
+    speed_cfg.cycle_next();
+    let (walk, run, scroll) = speed_cfg.active_speeds();
+    for (mut cam, mut state) in &mut cam_query {
+        cam.walk_speed = walk;
+        cam.run_speed = run;
+        cam.scroll_factor = scroll;
+        state.speed_multiplier = 1.0;
+    }
+    info!(
+        "相机速度预设切换 -> {} (walk={:.1}m/s, run={:.1}m/s)",
+        speed_cfg.label(),
+        walk,
+        run
+    );
 }
 
 fn toggle_hud_visibility(
@@ -307,14 +417,17 @@ fn adjust_meshlet_lod_error(
     timer.0.set_elapsed(duration);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_auto_meshlet_lod(
     time: Res<Time>,
     mut timer: ResMut<AutoLodTimer>,
     diagnostics: Res<DiagnosticsStore>,
-    vlm_status: Res<VlmStatus>,
+    mut vlm_status: ResMut<VlmStatus>,
     motion: Res<CameraMotionState>,
     mut auto_lod: ResMut<AutoMeshletLod>,
     mut lod_settings: ResMut<MeshletLodSettings>,
+    mut governor: ResMut<ScalabilityGovernor>,
+    mut vlm: Option<ResMut<VirtualLightmap>>,
 ) {
     if !auto_lod.enabled || vlm_status.uploading {
         return;
@@ -340,8 +453,40 @@ fn update_auto_meshlet_lod(
         let frame_ms = frame_ms_f64 as f32;
         if (0.5..=250.0).contains(&frame_ms) {
             let target_ms = 1000.0 / auto_lod.target_fps.max(24.0);
+            let gov_changed = governor.update_probe(
+                timer.0.duration().as_secs_f32(),
+                frame_ms,
+                target_ms,
+                auto_lod.current_scale,
+            );
+            if gov_changed && let Some(ref mut vlm_res) = vlm {
+                let (next_dir, next_dual) = governor.effective_vlm_distances();
+                let applied_dir = if vlm_res.has_directional_gradient {
+                    next_dir
+                } else {
+                    0.0
+                };
+                vlm_res.dir_gi_max_distance = applied_dir;
+                vlm_res.dual_axis_max_distance = next_dual;
+                vlm_status.dir_gi_max_distance = applied_dir;
+                vlm_status.dual_axis_max_distance = next_dual;
+                vlm_status.vlm_quality_label = classify_vlm_quality_label(applied_dir, next_dual);
+                info!(
+                    "ScalabilityGovernor [{}]: VLM 档位={} (DirGI<={:.0}m, DualAxis<={:.0}m)",
+                    governor.bottleneck.short_label(),
+                    governor.vlm_tier,
+                    applied_dir,
+                    next_dual
+                );
+            }
+
             if frame_ms > target_ms * 1.06 {
-                auto_lod.current_scale = (auto_lod.current_scale * 1.15).min(4.5);
+                if governor.bottleneck == BottleneckKind::PixelBound {
+                    // 像素瓶颈时不再继续糊化几何，把 LOD 温和拉回清晰区间，转交 VLM 降载与 DRS 处理
+                    auto_lod.current_scale = (auto_lod.current_scale * 0.88).max(1.15);
+                } else {
+                    auto_lod.current_scale = (auto_lod.current_scale * 1.15).min(4.5);
+                }
             } else if frame_ms < target_ms * 0.86 {
                 auto_lod.current_scale = (auto_lod.current_scale * 0.92).max(1.0);
             }
@@ -366,6 +511,7 @@ fn update_dynamic_render_scale(
     diagnostics: Res<DiagnosticsStore>,
     vlm_status: Res<VlmStatus>,
     auto_lod: Res<AutoMeshletLod>,
+    governor: Res<ScalabilityGovernor>,
     mut drs: ResMut<DynamicRenderScale>,
     mut resolution_cfg: ResMut<RenderResolutionConfig>,
     scaled_target: Option<Res<ScaledRenderTarget>>,
@@ -409,8 +555,10 @@ fn update_dynamic_render_scale(
         if drs.ema_frame_ms > emergency_ms {
             drs.down_pressure_secs += dt * 2.0;
             drs.up_headroom_secs = 0.0;
-        } else if (!auto_lod.enabled || auto_lod.current_scale >= 1.9)
-            && drs.ema_frame_ms > target_ms * 1.16
+        } else if (governor.bottleneck == BottleneckKind::PixelBound
+            || !auto_lod.enabled
+            || auto_lod.current_scale >= 1.9)
+            && drs.ema_frame_ms > target_ms * 1.12
         {
             drs.down_pressure_secs += dt;
             drs.up_headroom_secs = 0.0;
@@ -513,7 +661,7 @@ struct HudGeometryQueries<'w, 's> {
             Option<&'static VisibilityRange>,
             Option<&'static InheritedVisibility>,
         ),
-        With<Mesh3d>,
+        (With<Mesh3d>, Without<HlodMeshTag>),
     >,
 }
 
@@ -529,9 +677,52 @@ struct HudStatusParams<'w> {
     material_pool: Res<'w, ChunkMaterialPool>,
     budget: Res<'w, MeshletBudgetTracker>,
     detail_budget: Res<'w, DetailBudgetTracker>,
+    room_occlusion: Res<'w, RoomOcclusionConfig>,
     vlm_status: Res<'w, VlmStatus>,
     skybox_config: Res<'w, SkyboxConfig>,
     skybox_status: Res<'w, SkyboxStatus>,
+    scalability: Res<'w, ResolvedScalability>,
+    governor: Res<'w, ScalabilityGovernor>,
+    hlod_status: Res<'w, HlodStatus>,
+    progress: Res<'w, StreamProgressStatus>,
+    motion: Res<'w, CameraMotionState>,
+    speed_cfg: Res<'w, CameraSpeedConfig>,
+}
+
+#[derive(SystemParam)]
+struct HudProgressQueries<'w, 's> {
+    base_fill: Query<
+        'w,
+        's,
+        (&'static mut Node, &'static mut BackgroundColor),
+        (With<HudBaseBarFill>, Without<HudDetailBarFill>),
+    >,
+    detail_fill: Query<
+        'w,
+        's,
+        (&'static mut Node, &'static mut BackgroundColor),
+        (With<HudDetailBarFill>, Without<HudBaseBarFill>),
+    >,
+    base_label: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<HudBaseBarLabel>,
+            Without<HudText>,
+            Without<HudDetailBarLabel>,
+        ),
+    >,
+    detail_label: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<HudDetailBarLabel>,
+            Without<HudText>,
+            Without<HudBaseBarLabel>,
+        ),
+    >,
 }
 
 fn update_hud_text(
@@ -543,7 +734,15 @@ fn update_hud_text(
     lights: HudLightQueries,
     geom: HudGeometryQueries,
     root_query: Query<&Visibility, With<HudRoot>>,
-    mut hud_text: Query<&mut Text, With<HudText>>,
+    mut hud_text: Query<
+        &mut Text,
+        (
+            With<HudText>,
+            Without<HudBaseBarLabel>,
+            Without<HudDetailBarLabel>,
+        ),
+    >,
+    mut progress_ui: HudProgressQueries,
 ) {
     let resolution_cfg = &status.resolution_cfg;
     let drs = &status.drs;
@@ -555,9 +754,14 @@ fn update_hud_text(
     let material_pool = &status.material_pool;
     let budget = &status.budget;
     let detail_budget = &status.detail_budget;
+    let room_occlusion = &status.room_occlusion;
     let vlm_status = &status.vlm_status;
     let skybox_config = &status.skybox_config;
     let skybox_status = &status.skybox_status;
+    let scalability = &status.scalability;
+    let governor = &status.governor;
+    let motion = &status.motion;
+    let speed_cfg = &status.speed_cfg;
     // 面板隐藏时跳过统计计算，零额外开销
     if root_query
         .iter()
@@ -593,10 +797,11 @@ fn update_hud_text(
         .count();
     let shadow_line = if scene_config.shadows_enabled && dir_shadow_count > 0 {
         format!(
-            "Shadow: ON {}px @ {:.0}m ({} casc) | Foliage: {}",
+            "Shadow: ON {}px {} @ {:.0}m ({} casc) | Foliage: {}",
             shadow_map.size,
+            scene_config.shadow_filter_label,
             scene_config.shadow_distance,
-            scene_config.shadow_cascades,
+            scene_config.effective_shadow_cascades,
             if scene_config.foliage_shadows {
                 "ON"
             } else {
@@ -631,10 +836,22 @@ fn update_hud_text(
     // 4. Chunk 流送与 Meshlet 统计
     let mut chunk_total = 0usize;
     let mut chunk_loaded = 0usize;
+    let mut tier_l = 0usize;
+    let mut tier_a = 0usize;
+    let mut tier_p = 0usize;
+    let mut tier_s = 0usize;
+    let mut tier_f = 0usize;
     for ch in &geom.chunks {
         chunk_total += 1;
         if ch.loaded {
             chunk_loaded += 1;
+            match ch.tier {
+                StreamTier::Landmark => tier_l += 1,
+                StreamTier::Architecture => tier_a += 1,
+                StreamTier::Prop => tier_p += 1,
+                StreamTier::Small => tier_s += 1,
+                StreamTier::FoliageFar | StreamTier::FoliageNear => tier_f += 1,
+            }
         }
     }
 
@@ -683,7 +900,7 @@ fn update_hud_text(
         }
     }
 
-    let total_poly_estimate = total_meshlet_pool_tris + mesh3d_visible_tris;
+    let total_poly_estimate = total_meshlet_pool_tris + mesh3d_visible_tris + status.hlod_status.active_hlod_tris;
 
     let sky_state = if skybox_status.visible {
         format!(
@@ -702,9 +919,17 @@ fn update_hud_text(
         _ => String::new(),
     };
     let dir_tag = if vlm_status.has_directional_gradient {
-        " [DirGI]"
+        format!(
+            " [DirGI<={:.0}m {}]",
+            vlm_status.dir_gi_max_distance, vlm_status.vlm_quality_label
+        )
+    } else if vlm_status.dual_axis_max_distance > 0.01 {
+        format!(
+            " [Dual<={:.0}m {}]",
+            vlm_status.dual_axis_max_distance, vlm_status.vlm_quality_label
+        )
     } else {
-        ""
+        " [Fast]".to_string()
     };
     let vlm_state = if vlm_status.loaded {
         if vlm_status.shadow_used_tiles > 0 {
@@ -827,24 +1052,147 @@ fn update_hud_text(
         String::new()
     };
 
+    let room_tag = match &room_occlusion.active_room {
+        Some(room_name) => format!(" | Room: {} (occ {}ch)", room_name, room_occlusion.occluded_chunk_count),
+        None if room_occlusion.occluded_chunk_count > 0 => {
+            format!(" | Occ: {}c", room_occlusion.occluded_chunk_count)
+        }
+        None => String::new(),
+    };
+
     let auto_lod_tag = if auto_lod.enabled {
         format!("AutoLOD: ON ({:.0}fps)", auto_lod.target_fps)
     } else {
         "AutoLOD: OFF".to_string()
     };
 
+    let hlod_tag = if status.hlod_status.total_clusters > 0 {
+        format!(
+            " | HLOD: {}/{} ({} tris)",
+            status.hlod_status.active_hlod_clusters,
+            status.hlod_status.total_clusters,
+            format_compact_count(status.hlod_status.active_hlod_tris),
+        )
+    } else {
+        String::new()
+    };
+
+    let (m3d_l, m3d_u, m3d_e, m3d_d) = budget.m3d_telemetry.counts(time.elapsed_secs_f64());
+    let m3d_cap_flag = if status.progress.m3d_blocked {
+        " [CAP]"
+    } else {
+        ""
+    };
+    let m3d_budget_tag = if budget.max_mesh3d_tris > 0 {
+        format!(
+            " | M3D act: {}/{} (res {}) | M3D/m: L{} U{} E{} D{}{}",
+            format_compact_count(budget.active_mesh3d_tris),
+            format_compact_count(budget.max_mesh3d_tris),
+            format_compact_count(budget.resident_mesh3d_tris),
+            m3d_l,
+            m3d_u,
+            m3d_e,
+            m3d_d,
+            m3d_cap_flag,
+        )
+    } else {
+        format!(" | M3D/m: L{} U{} E{} D{}", m3d_l, m3d_u, m3d_e, m3d_d)
+    };
+
+    let prog = &status.progress;
+    let base_pct = if prog.base_total_chunks > 0 {
+        (prog.base_ready_chunks as f32 / prog.base_total_chunks as f32 * 100.0).clamp(0.0, 100.0)
+    } else if prog.base_total_meshlets > 0 {
+        (prog.base_spawned_meshlets as f32 / prog.base_total_meshlets as f32 * 100.0)
+            .clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let base_color = if prog.base_blocked_chunks > 0 && base_pct < 99.9 {
+        Color::srgb(0.97, 0.44, 0.44)
+    } else if base_pct < 99.9 {
+        Color::srgb(0.98, 0.80, 0.08)
+    } else {
+        Color::srgb(0.29, 0.87, 0.50)
+    };
+    for (mut node, mut bg) in &mut progress_ui.base_fill {
+        node.width = Val::Percent(base_pct);
+        *bg = BackgroundColor(base_color);
+    }
+    let area_disp = if prog.area_label.is_empty() {
+        "nearby"
+    } else {
+        prog.area_label.as_str()
+    };
+    let blk_tag = if prog.base_blocked_chunks > 0 {
+        format!(" [BLK {}]", prog.base_blocked_chunks)
+    } else {
+        String::new()
+    };
+    let m3d_bar_tag = if prog.m3d_blocked { " [M3D CAP]" } else { "" };
+    for mut lbl in &mut progress_ui.base_label {
+        lbl.0 = format!(
+            "Area {} [Base]: {}/{} ch | ml {}/{} ({:.0}%){}{}",
+            area_disp,
+            prog.base_ready_chunks,
+            prog.base_total_chunks,
+            prog.base_spawned_meshlets,
+            prog.base_total_meshlets,
+            base_pct,
+            blk_tag,
+            m3d_bar_tag,
+        );
+    }
+
+    let detail_pct = if prog.detail_near_eligible > 0 {
+        (prog.detail_near_active as f32 / prog.detail_near_eligible as f32 * 100.0)
+            .clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let detail_color = if detail_pct >= 95.0 {
+        Color::srgb(0.29, 0.87, 0.50)
+    } else if detail_pct >= 40.0 {
+        Color::srgb(0.98, 0.80, 0.08)
+    } else {
+        Color::srgb(0.98, 0.57, 0.24)
+    };
+    for (mut node, mut bg) in &mut progress_ui.detail_fill {
+        node.width = Val::Percent(detail_pct);
+        *bg = BackgroundColor(detail_color);
+    }
+    for mut lbl in &mut progress_ui.detail_label {
+        lbl.0 = format!(
+            "Detail (near): {}/{} ({:.0}%) | stop: {:.1}s/4.0s",
+            prog.detail_near_active,
+            prog.detail_near_eligible,
+            detail_pct,
+            motion.stationary_secs.min(4.0),
+        );
+    }
+
+    let profile_tag = format!(
+        " | Profile: {}/{} | Gov: {}",
+        scalability.effective_quality.label(),
+        scalability.scene_scale.label(),
+        governor.bottleneck.short_label(),
+    );
+
+    let speed_tag = format!(" | Speed: {:.1}m/s [{}]", motion.speed_mps, speed_cfg.label());
+
     text.0 = format!(
-        "FPS: {:.1} (avg {:.1}) | Frame: {:.1} ms | Res: {} | View: {}\n\
+        "FPS: {:.1} (avg {:.1}) | Frame: {:.1} ms | Res: {} | View: {}{}\n\
          {} | VLM: {}\n\
          Lights: Dir {} (Shadow {}) | Local {}/{} | GI: {} | Sky: {}\n\
-         Chunks: {}/{} | Mats: {}/{} ({} tex) | Meshlet: {} inst, {} clusters ({} pool tris){} | {} | {}\n\
-         Mesh3d LOD: {}/{} visible ({} tris) | Total Pool Tris: {}\n\
-         [F3] HUD  [F4] View  [V] VLM  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [L] AutoLOD  [, / .] LOD-/+ (Shift=Far)  [R] DRS{}",
+         Chunks: {}/{} (L{}/A{}/P{}/S{}/F{}){} | Mats: {}+{}/{} ({} tex) | Meshlet: {} inst, {} clusters ({} pool tris){} | {} | {}\n\
+         Mesh3d LOD: {}/{} visible ({} tris){}{} | Total Pool Tris: {}{}\n\
+         [F3] HUD  [F4] View  [V] VLM  [G] VLMQ  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [L] AutoLOD  [, / .] LOD-/+ (Shift=Far)  [R] DRS  [C] Speed{}",
         fps_cur,
         fps_avg,
         frame_ms,
         res_label,
         debug_view_label,
+        profile_tag,
         shadow_line,
         vlm_state,
         dir_total,
@@ -855,7 +1203,14 @@ fn update_hud_text(
         sky_state,
         chunk_loaded,
         chunk_total,
+        tier_l,
+        tier_a,
+        tier_p,
+        tier_s,
+        tier_f,
+        room_tag,
         material_pool.active_material_count(),
+        material_pool.active_far_material_count(),
         material_pool.total_material_specs(),
         material_pool.active_texture_count(),
         meshlet_inst_count,
@@ -867,7 +1222,10 @@ fn update_hud_text(
         mesh3d_visible_entities,
         mesh3d_total_entities,
         format_compact_count(mesh3d_visible_tris),
+        m3d_budget_tag,
+        hlod_tag,
         format_compact_count(total_poly_estimate),
+        speed_tag,
         view_legend,
     );
 }
