@@ -276,6 +276,9 @@ pub struct StreamingConfig {
     pub detail_budget_bytes: u64,
     /// 每帧最多发起的 Layer 1 异步升格数量
     pub max_detail_upgrades_per_frame: usize,
+    /// 是否启用 4s 细节收敛 SLA（停下 >=0.25s 时突刺 12..=24/帧升级并加速淘汰身后细节）；
+    /// 关闭后取消 4s 突刺/计时上限，按 `max_detail_upgrades_per_frame` 匀速持续加载（游戏内 `[U]` 切换）
+    pub detail_sla_burst: bool,
     /// 运行期非透明 `Mesh3d` LOD 切换距离缩放因子（0.2..=2.0）
     pub mesh3d_lod_scale: f32,
     /// 是否保留 VLM 已覆盖静态 Meshlet 的低清实时太阳阴影投射（默认关闭以防室内门洞漏光与锯齿阴影）
@@ -376,6 +379,7 @@ impl Default for StreamingConfig {
             detail_unload_distance: 28.0,
             detail_budget_bytes: 450 * 1024 * 1024,
             max_detail_upgrades_per_frame: 2,
+            detail_sla_burst: true,
             mesh3d_lod_scale: 1.0,
             static_rt_shadows: false,
         }
@@ -3445,7 +3449,11 @@ fn update_camera_motion_and_detail_streaming(
         motion.angular_vel_dps += (inst_ang - motion.angular_vel_dps) * alpha;
     }
     if motion.speed_mps < 0.8 && motion.angular_vel_dps < 25.0 {
-        motion.stationary_secs = (motion.stationary_secs + dt).min(60.0);
+        motion.stationary_secs = if config.detail_sla_burst {
+            (motion.stationary_secs + dt).min(60.0)
+        } else {
+            motion.stationary_secs + dt
+        };
     } else {
         motion.stationary_secs = 0.0;
     }
@@ -3580,12 +3588,16 @@ fn update_camera_motion_and_detail_streaming(
         }
     }
 
-    // 3. 高速甩头暂缓新升格；移动中低配额保流畅；停下 >=0.25s 突刺优先升级视锥正面高细节以在 <=4s 内完成高精化
-    let adaptive_upgrades = compute_motion_adaptive_detail_upgrades(
-        config.max_detail_upgrades_per_frame,
-        motion.speed_mps,
-        motion.stationary_secs,
-    );
+    // 3. 高速甩头暂缓新升格；开启 4s SLA 时停下 >=0.25s 突刺优先升级，关闭后按固定速率持续加载
+    let adaptive_upgrades = if config.detail_sla_burst {
+        compute_motion_adaptive_detail_upgrades(
+            config.max_detail_upgrades_per_frame,
+            motion.speed_mps,
+            motion.stationary_secs,
+        )
+    } else {
+        config.max_detail_upgrades_per_frame
+    };
     if !vlm_status.uploading
         && motion.angular_vel_dps <= 160.0
         && adaptive_upgrades > 0
@@ -3621,7 +3633,7 @@ fn update_camera_motion_and_detail_streaming(
                     let min_hold = if far_occluded {
                         0.25
                     } else if far_behind {
-                        if motion.stationary_secs >= 0.25 {
+                        if config.detail_sla_burst && motion.stationary_secs >= 0.25 {
                             if far_major_arch { 1.0 } else { 0.5 }
                         } else if far_major_arch {
                             3.0

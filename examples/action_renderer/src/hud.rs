@@ -31,6 +31,7 @@ use crate::{
     streaming::{
         CameraMotionState, DetailBudgetTracker, HlodMeshTag, HlodStatus, Mesh3dLodTris,
         MeshletBudgetTracker, RoomOcclusionConfig, SceneChunk, StreamProgressStatus, StreamTier,
+        StreamingConfig,
     },
     vlm::{classify_vlm_quality_label, VlmStatus},
     apply_render_scale, AutoMeshletLod, CameraSpeedConfig, DynamicRenderScale,
@@ -89,6 +90,7 @@ impl Plugin for HudPlugin {
                     toggle_auto_meshlet_lod,
                     toggle_dynamic_render_scale,
                     toggle_camera_speed_preset,
+                    toggle_detail_sla_limit,
                     adjust_meshlet_lod_error,
                     update_auto_meshlet_lod,
                     update_dynamic_render_scale,
@@ -253,6 +255,27 @@ fn toggle_camera_speed_preset(
         walk,
         run
     );
+}
+
+fn toggle_detail_sla_limit(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut streaming_cfg: ResMut<StreamingConfig>,
+    mut hud_timer: ResMut<HudRefreshTimer>,
+) {
+    if !keys.just_pressed(KeyCode::KeyU) {
+        return;
+    }
+    streaming_cfg.detail_sla_burst = !streaming_cfg.detail_sla_burst;
+    info!(
+        "细节 4s 收敛限制: {}",
+        if streaming_cfg.detail_sla_burst {
+            "ON (停下突刺 12..=24/帧)"
+        } else {
+            "OFF (匀速无限时持续读取)"
+        }
+    );
+    let d = hud_timer.0.duration();
+    hud_timer.0.set_elapsed(d);
 }
 
 fn toggle_hud_visibility(
@@ -687,6 +710,7 @@ struct HudStatusParams<'w> {
     progress: Res<'w, StreamProgressStatus>,
     motion: Res<'w, CameraMotionState>,
     speed_cfg: Res<'w, CameraSpeedConfig>,
+    streaming_config: Res<'w, StreamingConfig>,
 }
 
 #[derive(SystemParam)]
@@ -1161,13 +1185,24 @@ fn update_hud_text(
         node.width = Val::Percent(detail_pct);
         *bg = BackgroundColor(detail_color);
     }
+    let detail_pool_full = detail_budget.budget_enabled
+        && detail_budget.budget_bytes > 0
+        && detail_budget.resident_bytes.saturating_mul(100)
+            >= detail_budget.budget_bytes.saturating_mul(99);
+    let pool_tag = if detail_pool_full { " [POOL FULL]" } else { "" };
+    let stop_tag = if status.streaming_config.detail_sla_burst {
+        format!("{:.1}s/4.0s", motion.stationary_secs.min(4.0))
+    } else {
+        format!("{:.1}s [No 4s]", motion.stationary_secs)
+    };
     for mut lbl in &mut progress_ui.detail_label {
         lbl.0 = format!(
-            "Detail (near): {}/{} ({:.0}%) | stop: {:.1}s/4.0s",
+            "Detail (near): {}/{} ({:.0}%) | stop: {}{}",
             prog.detail_near_active,
             prog.detail_near_eligible,
             detail_pct,
-            motion.stationary_secs.min(4.0),
+            stop_tag,
+            pool_tag,
         );
     }
 
@@ -1186,7 +1221,7 @@ fn update_hud_text(
          Lights: Dir {} (Shadow {}) | Local {}/{} | GI: {} | Sky: {}\n\
          Chunks: {}/{} (L{}/A{}/P{}/S{}/F{}){} | Mats: {}+{}/{} ({} tex) | Meshlet: {} inst, {} clusters ({} pool tris){} | {} | {}\n\
          Mesh3d LOD: {}/{} visible ({} tris){}{} | Total Pool Tris: {}{}\n\
-         [F3] HUD  [F4] View  [V] VLM  [G] VLMQ  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [L] AutoLOD  [, / .] LOD-/+ (Shift=Far)  [R] DRS  [C] Speed{}",
+         [F3] HUD  [F4] View  [V] VLM  [G] VLMQ  [; / '] VLM±  [Space] GI  [[ / ]] GI±  [B] Sky  [- / =] Env±  [L] AutoLOD  [, / .] LOD-/+ (Shift=Far)  [R] DRS  [C] Speed  [U] 4sLimit{}",
         fps_cur,
         fps_avg,
         frame_ms,

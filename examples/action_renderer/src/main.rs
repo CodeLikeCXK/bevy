@@ -251,6 +251,10 @@ struct Cli {
     #[arg(long, default_value_t = 2)]
     max_detail_upgrades_per_frame: usize,
 
+    /// 关闭 4s 细节收敛突刺限制（按 `--max-detail-upgrades-per-frame` 匀速持续升级；运行期可按 `[U]` 切换）
+    #[arg(long)]
+    no_detail_4s_limit: bool,
+
     /// 运行期 2D `.ktx2` 贴图最大边长上限（像素，0 表示按磁盘原分辨率加载；设为 512 可无需重烘跳过 1024px 顶层 Mip 以节省 ~1GB 显存）
     #[arg(long)]
     runtime_tex_max_size: Option<u32>,
@@ -1273,6 +1277,7 @@ fn main() {
         detail_unload_distance: resolved_detail_unload_distance.max(resolved_detail_distance + 4.0),
         detail_budget_bytes: resolved_detail_budget_mb.saturating_mul(1024 * 1024),
         max_detail_upgrades_per_frame: cli.max_detail_upgrades_per_frame,
+        detail_sla_burst: !cli.no_detail_4s_limit,
         mesh3d_lod_scale: if resolved_mesh3d_lod_scale.is_finite() {
             resolved_mesh3d_lod_scale.clamp(0.2, 2.0)
         } else {
